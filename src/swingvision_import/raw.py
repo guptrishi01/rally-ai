@@ -1,9 +1,12 @@
 """Dataclasses mirroring SwingVision's raw exported rows, pre-transformation.
 
-Only the sheets that map onto Court IQ's match/set/point schema are modeled
-here (Sets, Games, Points) — SwingVision's Shots/Settings sheets carry
-shot-level detail (speed, spin, placement) that nothing in the current schema
-stores yet.
+Confirmed against two real exports: Sets/Games/Points/Settings/Shots/Stats
+all exist, but Points/Games/Stats are empty without a Pro subscription —
+only Sets (final scores) and Shots (full per-shot AI tracking) are
+populated. RawShotRow/RawSettings exist specifically so reconstruct.py can
+build point-level data from Shots when Points is empty; Stats isn't modeled
+at all since nothing in it survives past being a zeroed-out placeholder in
+what we've seen.
 """
 
 from __future__ import annotations
@@ -12,15 +15,35 @@ from dataclasses import dataclass, field
 
 
 @dataclass
+class RawSettings:
+    """Match metadata from SwingVision's "Settings" sheet.
+
+    Attributes:
+        host_name: Display name of the "host" side — the account that
+            recorded the session, always the tracked player (confirmed:
+            "Host Team" held the real user's name in both real exports
+            inspected). Compare RawShotRow.player against this to tell
+            which side hit a given shot.
+        guest_name: Display name of the "guest" side (the opponent).
+    """
+
+    host_name: str
+    guest_name: str
+
+
+@dataclass
 class RawSetRow:
     """One row from SwingVision's "Sets" sheet, before transformation.
 
     Attributes:
         set_number: 1-based set number within the match.
-        winner: Raw winner label from the export (e.g. "player" or
-            "opponent"), not yet normalized.
-        games_won: Games won by the tracked player in this set.
-        games_lost: Games lost by the tracked player in this set.
+        winner: Raw winner label from the export — confirmed real values
+            are "host"/"guest" (not "player"/"opponent"), not yet
+            normalized.
+        games_won: Games won by the tracked player in this set (SwingVision
+            calls this column "Host Score").
+        games_lost: Games lost by the tracked player in this set
+            ("Guest Score").
     """
 
     set_number: int
@@ -33,10 +56,14 @@ class RawSetRow:
 class RawGameRow:
     """One row from SwingVision's "Games" sheet, before transformation.
 
+    Only usable with a Pro export — confirmed empty (one placeholder row)
+    in both non-Pro exports inspected.
+
     Attributes:
         set_number: 1-based set number this game belongs to.
         game_number: 1-based game number within the set.
-        server: Raw server label from the export, not yet normalized.
+        server: Raw server label from the export ("host"/"guest"), not yet
+            normalized.
         winner: Raw game-winner label from the export, not yet normalized.
     """
 
@@ -50,14 +77,21 @@ class RawGameRow:
 class RawPointRow:
     """One row from SwingVision's "Points" sheet, before transformation.
 
+    Only usable with a Pro export — confirmed empty (0 rows) in both
+    non-Pro exports inspected; reconstruct.py is the fallback when this
+    list is empty.
+
     Attributes:
         set_number: 1-based set number this point belongs to.
         game_number: 1-based game number within the set.
         point_number: 1-based point number within the game.
-        server: Raw server label from the export, not yet normalized.
+        server: Raw server label from the export ("host"/"guest"), not yet
+            normalized.
         winner: Raw point-winner label from the export, not yet normalized.
-        end_type: Raw point-outcome label from the export (e.g. "ace",
-            "winner"), not yet mapped onto Court IQ's canonical set.
+        end_type: Raw point-outcome label from the export, not yet mapped
+            onto Court IQ's canonical set. Column is confirmed to be
+            "Detail" (not "Shot Type"), but its value vocabulary is still
+            unverified — no Pro export has been seen to check against.
         first_serve_in: Whether the first serve landed in, or None if the
             export didn't report it for this point.
         second_serve_in: Whether the second serve landed in, or None if
@@ -75,15 +109,59 @@ class RawPointRow:
 
 
 @dataclass
+class RawShotRow:
+    """One row from SwingVision's "Shots" sheet — real per-shot AI tracking.
+
+    Unlike Sets/Games/Points, this sheet is fully populated even without a
+    Pro subscription. `reconstruct.py` builds point-level `PointRecord`s
+    from these when the Points sheet itself is empty.
+
+    Attributes:
+        point_number: The match-wide point counter this shot belongs to
+            (not renumbered per-game — reconstruct.py handles that
+            separately, since SwingVision's own Game/Set columns on this
+            sheet are always 0 and unusable).
+        shot_number: 1-based order of this shot within its point.
+        player: The raw display name of who hit this shot (e.g.
+            "Tamsin Vale"), not yet compared against RawSettings.host_name.
+        shot_type: SwingVision's shot-role label — confirmed real values
+            include "first_serve", "second_serve", "first_return",
+            "second_return", "serve_plus_one", "return_plus_one",
+            "in_play", "none".
+        stroke: The stroke used — confirmed real values include "Serve",
+            "Forehand", "Backhand", "Forehand Volley", "Backhand Volley",
+            "Overhead", "Feed". A Volley/Overhead stroke is the only
+            usable signal for net_approach — SwingVision has no dedicated
+            column for it at all.
+        result: Whether the shot landed — confirmed real values are "In",
+            "Out", "Net" (not just In/Out).
+    """
+
+    point_number: int
+    shot_number: int
+    player: str
+    shot_type: str
+    stroke: str
+    result: str
+
+
+@dataclass
 class RawMatchExport:
     """The full set of raw rows parsed from one SwingVision .xlsx export.
 
     Attributes:
+        settings: Match metadata (host/guest names). None only if a Settings
+            sheet somehow can't be read — callers needing shot-player
+            normalization should treat that as an error, not silently skip.
         sets: All rows from the "Sets" sheet.
-        games: All rows from the "Games" sheet.
-        points: All rows from the "Points" sheet.
+        games: All rows from the "Games" sheet (Pro only; expect empty).
+        points: All rows from the "Points" sheet (Pro only; expect empty —
+            empty is the signal to fall back to reconstruct.py on `shots`).
+        shots: All rows from the "Shots" sheet — populated even without Pro.
     """
 
+    settings: RawSettings | None = None
     sets: list[RawSetRow] = field(default_factory=list)
     games: list[RawGameRow] = field(default_factory=list)
     points: list[RawPointRow] = field(default_factory=list)
+    shots: list[RawShotRow] = field(default_factory=list)
