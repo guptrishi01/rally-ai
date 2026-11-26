@@ -1505,3 +1505,130 @@ def test_the_real_dead_time_reader_is_used_when_none_is_injected(
     )
     pipeline, _ = make_pipeline(calibration, scripted, import_config, config=config)
     assert pipeline._dead_time(tmp_path / "v.mp4", 0.0, 10.0) is None
+
+
+# --------------------------------------------------------------------------
+# Staging again from checkpoints; the ends review; audio for segmentation
+# --------------------------------------------------------------------------
+
+
+def test_a_match_is_staged_again_from_its_checkpoints_without_tracking(
+    calibration, scripted, import_config, tmp_path
+):
+    pipeline, _ = make_pipeline(calibration, scripted, import_config)
+    first = review.load_pending(ingest(pipeline, tmp_path))
+
+    same, fakes = make_pipeline(calibration, scripted, import_config)
+    again = review.load_pending(ingest(same, tmp_path, restage=True))
+    assert fakes.events.windows == [] and fakes.people.calls == 0  # nothing was tracked
+    assert again.tracking["shots"] == first.tracking["shots"]
+    assert again.tracking["models"]["person"] == "standing-v1"
+    assert not any("Staged again" in note for note in again.import_notes)
+
+    # Checkpoints tracked under other settings are refused for tracking on...
+    other = TrackerConfig(
+        players=PlayerConfig(stride=6), pipeline=PipelineConfig(chunk_seconds=300.0)
+    )
+    changed, fakes = make_pipeline(calibration, scripted, import_config, config=other)
+    with pytest.raises(tp.CheckpointMismatchError):
+        ingest(changed, tmp_path, force=False, date="2026-08-22")
+    # ...but may be staged again, and the notes say what that means.
+    record = review.load_pending(ingest(changed, tmp_path, restage=True))
+    assert fakes.events.windows == []
+    assert record.tracking["shots"] == first.tracking["shots"]
+    (note,) = [n for n in record.import_notes if n.startswith("Staged again from checkpoints")]
+    assert "Track again to have all of it" in note
+
+
+def test_staging_again_needs_every_checkpoint(calibration, scripted, import_config, tmp_path):
+    pipeline, _ = make_pipeline(calibration, scripted, import_config)
+    record = review.load_pending(ingest(pipeline, tmp_path))
+    folder = Path(record.tracking["run"]["work_folder"])
+    store = tp.CheckpointStore(folder)
+    kept = store.calibration_path.read_bytes()
+    store.calibration_path.unlink()
+    with pytest.raises(tp.TrackingError, match="it is unreadable"):
+        ingest(make_pipeline(calibration, scripted, import_config)[0], tmp_path, restage=True)
+    store.calibration_path.write_bytes(kept)
+    store.chunk_path(1).unlink()
+    with pytest.raises(tp.TrackingError, match=r"chunk\(s\) \[1\] have no checkpoint"):
+        ingest(make_pipeline(calibration, scripted, import_config)[0], tmp_path, restage=True)
+
+
+def test_the_runs_sounds_reach_segmentation_each_once(
+    calibration, scripted, import_config, tmp_path, monkeypatch
+):
+    def reader(_video, start, end):
+        if 500 < start < 700:
+            return None  # one chunk's audio could not be read
+        # One sound in the middle of the chunk, one in the overlap it shares.
+        return events.AudioOnsets(np.array([(start + end) / 2, end - 0.5]), np.array([2.0, 1.5]))
+
+    heard = []
+    real = assemble.assemble
+
+    def spy(*args, **kwargs):
+        heard.append(kwargs["audio"])
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(tp.assemble_stage, "assemble", spy)
+    pipeline, _ = make_pipeline(calibration, scripted, import_config, audio_reader=reader)
+    ingest(pipeline, tmp_path)
+    onsets = heard[-1]
+    # Every onset is kept by the one chunk that owns its moment.
+    assert len(onsets.times) == len(set(np.round(onsets.times, 3)))
+    assert list(onsets.times) == sorted(onsets.times)
+    assert len(onsets.times) == 4  # three chunks' middles, and the run's very last moment
+    silent, _ = make_pipeline(calibration, scripted, import_config)
+    heard.clear()
+    ingest(silent, tmp_path, date="2026-08-23")
+    assert heard[-1] is None
+
+
+def test_a_change_of_ends_the_review_adds_renames_everyone_after_it(
+    calibration, scripted, import_config, tmp_path, monkeypatch
+):
+    pipeline, _ = make_pipeline(calibration, scripted, import_config)
+    plain = review.load_pending(ingest(pipeline, tmp_path))
+    middle = plain.tracking["shots"][len(plain.tracking["shots"]) // 2]["video_time"]
+
+    def reviewed(swaps, candidates, points, config):
+        assert swaps == () and candidates == () and len(points) > 10
+        added = players.EndSwap(middle - 5.0, -1, Provenance.INFERRED, 0.1, "by the rules", 0.0)
+        return tp.ends_stage.EndsReview((added,), notes=("A change of ends was concluded.",),
+                                        changed=True)
+
+    monkeypatch.setattr(tp.ends_stage, "review_ends", reviewed)
+    again, _ = make_pipeline(calibration, scripted, import_config)
+    record = review.load_pending(ingest(again, tmp_path, restage=True))
+    before = {r["video_time"]: r["player"] for r in plain.tracking["shots"]}
+    for row in record.tracking["shots"]:
+        was = before.get(row["video_time"])
+        if was is not None and row["hit_x"] is not None:
+            assert (row["player"] == was) == (row["video_time"] < middle - 5.0)
+    assert record.import_notes[1] == "A change of ends was concluded."
+    assert record.tracking["ends"]["swaps"][0]["reason"] == "by the rules"
+    assert tp.CheckpointStore(Path(record.tracking["run"]["work_folder"])).load_chunk(
+        0
+    ).swap_candidates == ()
+
+
+def test_discarded_kinks_are_summarised_and_listed_where_they_fell_in_a_point():
+    def gone(pts, reason):
+        return events.KinkDiscard(pts, "kink", reason, {"near": 0.4, "far": None}, 0.2)
+
+    discards = (
+        gone(11.0, events.TOO_SOFT),
+        gone(12.5, events.TOO_SOON),
+        gone(60.0, events.TOO_SOFT),
+    )
+    track = EventTrack((), (), (), (), P.EMPTY_BALL, discarded_kinks=5, discards=discards)
+    block = tp.discards_block(track, [(10.0, 12.0)], PipelineConfig())
+    assert (block["total"], block["recorded"], block["note"]) == (5, 3, None)
+    assert block["by_reason"] == {events.TOO_SOFT: 2, events.TOO_SOON: 1}
+    assert [d["pts"] for d in block["in_points"]] == [11.0, 12.5]  # within a second of the point
+    capped = tp.discards_block(track, [(10.0, 12.0)], PipelineConfig(max_staged_discards=1))
+    assert len(capped["in_points"]) == 1
+    old = EventTrack((), (), (), (), P.EMPTY_BALL, discarded_kinks=5)
+    note = tp.discards_block(old, [], PipelineConfig())["note"]
+    assert "not recorded in these checkpoints" in note

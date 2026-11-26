@@ -152,6 +152,13 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Discard checkpoints and any staged file for this video, and start over.",
     )
+    again.add_argument(
+        "--restage",
+        action="store_true",
+        help="Stage the match again from the existing checkpoints without tracking anything "
+        "(seconds, not hours): for after a change to segmentation, scoring or notes. Works "
+        "on checkpoints tracked under earlier settings; replaces the staged file.",
+    )
     parser.add_argument(
         "--keypoints",
         type=Path,
@@ -347,6 +354,7 @@ def main(argv: list[str] | None = None) -> int:
             end=args.end,
             keypoints=keypoints,
             force=args.force,
+            restage=args.restage,
             progress=lambda progress: print(format_progress(progress), flush=True),
             **overrides,
         )

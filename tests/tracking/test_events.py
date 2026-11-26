@@ -1189,3 +1189,89 @@ def test_a_serve_by_an_untracked_server_is_not_judged_against_a_guessed_box():
     assert returned.call is None and returned.result.value == "In"
     assert returned.result.provenance is Provenance.INFERRED
     assert "the other player hit the ball next" in returned.result_reason
+
+
+# --------------------------------------------------------------------------
+# Why a kink was taken for nothing; hits the ball had no time to make
+# --------------------------------------------------------------------------
+
+
+def test_every_discarded_kink_says_why(camera, calibration):
+    scene = scene_for(camera, calibration)
+
+    def head(pts, side="near"):
+        """Just above a player's head at a moment (they move)."""
+        box = scene.player(pts, side).box
+        return ((box[0] + box[2]) / 2, box[1] - 2.0)
+
+    sideways = dict(before=(300.0, 0.0), after=(-300.0, 0.0))
+    tape = tuple(scene.tape.mean(axis=0))
+    struck = dict(before=(300.0, 50.0), after=(-300.0, -200.0))
+    kinks = [
+        kink(pts=1.0, xy=(100.0, 20.0), **sideways),  # up in the sky, far from anyone
+        kink(pts=1.5, xy=tape, **sideways),  # on the net's tape
+        kink(pts=2.0, xy=head(2.0), before=(0.0, -10.0), after=(0.0, -11.0)),  # barely a twitch
+        kink(pts=3.5, xy=head(3.5), **struck),  # a kink of the visit...
+        kink(pts=3.8, xy=head(3.8), **struck),  # ...whose last is the hit
+        kink(pts=3.95, xy=head(3.95, "far"), **struck),  # no time for the ball to get there
+    ]
+    readings = [events._read(k, scene) for k in kinks]
+    hits, _, _, discarded = events._decode(readings, scene)
+
+    assert [round(hit.pts, 1) for hit in hits] == [3.8]
+    assert [(round(d.pts, 1), d.reason) for d in discarded] == [  # 3.95 rounds to 4.0
+        (1.0, events.OUT_OF_REACH),
+        (1.5, events.ON_TAPE),
+        (2.0, events.TOO_SOFT),
+        (3.5, events.BEFORE_HIT),
+        (4.0, events.TOO_SOON),
+    ]
+    assert {d.reason for d in discarded} == set(events.DISCARD_REASONS)
+    far_off, _, soft = discarded[:3]
+    assert far_off.reach["near"] > EventConfig().reach_m
+    assert soft.reach["near"] < 0.5 and soft.strength < EventConfig().min_hit_mps
+    assert soft.to_dict()["reason"] == events.TOO_SOFT and json.dumps(soft.to_dict())
+    # On the tape nobody is within reach, so there is no strength to give.
+    assert discarded[1].to_dict()["reach"] == {"near": None, "far": None}
+    assert discarded[1].to_dict()["strength"] is None
+
+
+def test_the_reasons_are_kept_on_the_event_track_up_to_a_limit(camera, calibration, base_script):
+    found = detect(camera, calibration, base_script)
+    assert len(found.discards) <= found.discarded_kinks
+    assert all(d.reason in events.DISCARD_REASONS for d in found.discards)
+    capped = detect(camera, calibration, base_script, config=EventConfig(max_discards_kept=0))
+    assert capped.discards == () and capped.discarded_kinks == found.discarded_kinks
+
+
+def test_no_hit_is_inferred_across_an_exchange_the_ball_had_no_time_for(
+    camera, calibration, base_script
+):
+    first, third = base_script.hits[0], base_script.hits[2]
+    hidden = [(first + 0.3, third - 0.3)]
+    assert third - first < 9.0
+    config = EventConfig(min_exchange_seconds=9.0)
+    hasty = detect(camera, calibration, base_script, config=config, hidden=hidden)
+    assert [hit.side for hit in hasty.hits] == ["near", "near"]
+
+
+def test_hasty_returns_are_dropped_from_hits_tracked_before_the_rule():
+    def hit(pts, side, cues=("kink",)):
+        return events.HitEvent(
+            pts, 0.03, side, "A", None, None, None, False, None, 0.6, Provenance.MEASURED, cues
+        )
+
+    returned = ("returned",)
+    hits = [
+        hit(0.5, "far", returned),  # nothing before it: left alone
+        hit(1.0, "near"),
+        hit(1.8, "far", returned),  # 1.6s out and back: no time
+        hit(2.6, "near"),
+        hit(4.1, "far", returned),  # 3.0s: plausible
+        hit(5.6, "near"),
+        hit(6.0, "far"),  # seen, however close
+        hit(6.4, "near"),
+    ]
+    kept = events.drop_hasty_returns(hits)
+    assert [h.pts for h in kept] == [0.5, 1.0, 2.6, 4.1, 5.6, 6.0, 6.4]
+    assert len(events.drop_hasty_returns(hits, EventConfig(min_exchange_seconds=0.0))) == 8

@@ -14,7 +14,8 @@ import pytest
 from tracking import segment
 from tracking.ball import BallTrack
 from tracking.config import SegmentConfig
-from tracking.players import FAR, NEAR
+from tracking.events import AudioOnsets
+from tracking.players import FAR, NEAR, PlayerObservation, label_tracks, zone_of
 from tracking.provenance import Provenance
 from tracking.segment import (
     EXCLUDED,
@@ -301,12 +302,10 @@ def test_a_fault_the_receiver_swatted_back_is_still_a_fault():
     "first, then, gap",
     [
         (P.serve(NEAR, "deuce", landing="net"), P.rally(NEAR, "ad", 2), 7.0),  # other side
-        (P.serve(NEAR, "deuce", landing="in"), P.rally(NEAR, "deuce", 2), 7.0),  # seen in: a let
-        (P.serve(NEAR, "deuce", landing="net"), P.rally(NEAR, "deuce", 2), 30.0),  # too long
+        (P.serve(NEAR, "deuce", landing="net"), P.rally(NEAR, "deuce", 2), 40.0),  # too long
         (P.serve(NEAR, "deuce", landing="net"), P.rally(FAR, "deuce", 2), 7.0),  # other server
-        (P.rally(NEAR, "deuce", 3, serve_landing="unseen"), P.rally(NEAR, "deuce", 2), 7.0),
     ],
-    ids=["other side", "seen in", "too long", "other server", "played on"],
+    ids=["other side", "too long", "other server"],
 )
 def test_a_serve_is_not_a_fault_without_the_evidence(first, then, gap):
     one, two = run(first, (gap, then)).attempts
@@ -314,15 +313,40 @@ def test_a_serve_is_not_a_fault_without_the_evidence(first, then, gap):
     assert roles(two)[0] == FIRST_SERVE
 
 
-def test_a_bridged_bounce_in_the_box_blocks_a_fault_too():
-    bridged = P.serve(NEAR, "deuce", landing="unseen")
-    x, y = P.SERVE_LANDING[NEAR]["deuce"]
-    bridged.bounces.append(P.bounce(0.6, x, y, provenance=Provenance.INTERPOLATED))
-    one, two = run(bridged, (7.0, P.rally(NEAR, "deuce", 2))).attempts
+@pytest.mark.parametrize(
+    "first",
+    [
+        P.serve(NEAR, "deuce", landing="in"),  # seen in: a let, replayed
+        P.rally(NEAR, "deuce", 3, serve_landing="unseen"),  # hits placed after it
+    ],
+    ids=["seen in", "played on"],
+)
+def test_the_same_side_served_again_is_never_a_second_point(first):
+    # By the rules the next point is served from the other side, so two
+    # serves running from one side are one point whatever came between.
+    one, two = run(first, (7.0, P.rally(NEAR, "deuce", 2))).attempts
+    assert one.fault and two.second_serve
+
+
+@pytest.mark.parametrize(
+    "first",
+    [
+        P.serve(NEAR, "deuce", landing="in"),
+        P.rally(NEAR, "deuce", 3, serve_landing="unseen"),
+    ],
+    ids=["seen in", "played on"],
+)
+def test_without_a_serving_side_what_followed_the_serve_still_counts(first):
+    # The second serve's side is not known (no feet, no bounce), so only the
+    # time is left - and then a serve seen in, or played on from, was a point.
+    second = P.rally(NEAR, "deuce", 2, serve_landing="unseen")
+    second.hits[0] = (replace(second.hits[0][0], position=None, zone=None), second.hits[0][1])
+    one, two = run(first, (7.0, second)).attempts
+    assert two.serve_zone is None
     assert not one.fault and not two.second_serve
 
 
-def test_a_second_serve_cannot_fault_into_a_third():
+def test_a_let_after_a_fault_is_a_third_attempt_at_the_same_point():
     found = run(
         P.serve(NEAR, "deuce", landing="net"),
         (7.0, P.serve(NEAR, "deuce", landing="net")),
@@ -330,8 +354,8 @@ def test_a_second_serve_cannot_fault_into_a_third():
     )
     assert [(a.fault, a.second_serve) for a in found.attempts] == [
         (True, False),
-        (False, True),
-        (False, False),  # nothing follows it to make it a fault
+        (True, True),
+        (False, True),  # nothing follows it to make it a fault
     ]
 
 
@@ -503,3 +527,220 @@ def test_a_quiet_spell_nobody_watched_vouches_only_for_a_contact_seen_struck():
     # Told the stretch before it was quiet, the same serve stands.
     told = segment.segment(events, labels, tracking_start=0.0)
     assert kinds(told) == [SERVED, SERVED] and told.attempts[1].second_serve
+
+
+# --------------------------------------------------------------------------
+# Where the players stood, and what was heard
+# --------------------------------------------------------------------------
+
+
+def standing_at(*spots, audio=None, config=None):
+    """A `Standing` from (pts, side, x, y) detections."""
+    seen = {NEAR: [], FAR: []}
+    for pts, side, x, y in spots:
+        seen[side].append(
+            PlayerObservation(
+                frame=int(pts * 60),
+                pts=pts,
+                side=side,
+                player="",
+                box=(0.0, 0.0, 10.0, 20.0),
+                foot_image=(5.0, 20.0),
+                foot_court=(x, y),
+                zone=zone_of(side, x),
+                confidence=0.9,
+                provenance=Provenance.MEASURED,
+            )
+        )
+    tracks = label_tracks(seen[NEAR], seen[FAR], (), (), "scripted")
+    return segment.Standing(tracks, audio, config or SegmentConfig())
+
+
+def test_standing_reads_feet_from_the_nearest_detection_in_time():
+    where = standing_at((10.0, NEAR, 1.0, -0.5), (12.0, NEAR, 3.0, 4.0))
+    assert where.feet(10.4, NEAR) == (1.0, -0.5) and where.feet(11.9, NEAR) == (3.0, 4.0)
+    assert where.feet(20.0, NEAR) is None  # too long ago
+    assert where.feet(10.0, FAR) is None  # nobody seen there
+    assert segment.Standing().feet(10.0, NEAR) is None  # no player tracks at all
+
+
+def test_a_receiver_up_the_court_was_not_receiving():
+    where = standing_at((10.0, FAR, 3.0, 24.5), (30.0, FAR, 0.0, 16.5), (30.0, NEAR, -3.0, 4.0))
+    assert not where.receiver_out_of_place(10.0, NEAR)
+    assert where.receiver_out_of_place(30.0, NEAR) and where.receiver_out_of_place(30.0, FAR)
+    assert not where.receiver_out_of_place(60.0, NEAR)  # not seen is not out of place
+
+
+def test_a_server_stands_behind_the_baseline_near_the_centre():
+    where = standing_at(
+        (10.0, NEAR, 0.6, -0.4),
+        (20.0, NEAR, 0.6, 4.4),
+        (30.0, NEAR, 4.0, -0.4),
+        (40.0, FAR, -0.3, 28.5),
+        (50.0, FAR, -0.3, 22.5),
+    )
+    assert not where.server_out_of_place(10.0, NEAR)
+    assert where.server_out_of_place(20.0, NEAR)  # inside the court
+    assert where.server_out_of_place(30.0, NEAR)  # out by the sideline
+    assert where.server_out_of_place(40.0, FAR)  # metres behind the baseline
+    assert not where.server_out_of_place(50.0, FAR)  # a far footpoint is allowed slack
+    assert not where.server_out_of_place(90.0, FAR)  # not seen
+
+
+def test_the_receivers_half_names_the_serving_side():
+    where = standing_at((10.0, FAR, -3.0, 24.0), (20.0, FAR, 0.4, 24.0), (30.0, NEAR, -3.0, -1.0))
+    assert where.receiving_zone(10.0, NEAR) == "deuce"
+    assert where.receiving_zone(20.0, NEAR) is None  # on the centre line: says nothing
+    assert where.receiving_zone(30.0, FAR) == "ad"
+    assert where.receiving_zone(60.0, NEAR) is None
+
+
+def test_a_strike_is_listened_for_where_an_unseen_serve_would_be():
+    audio = AudioOnsets(np.array([8.6, 9.95]), np.array([1.4, 0.5]))
+    assert segment.Standing(None, audio).serve_heard(10.0) is True
+    assert segment.Standing(None, audio).serve_heard(13.0) is False
+    assert segment.Standing().serve_heard(10.0) is None
+
+
+def test_a_hit_struck_at_a_player_up_the_court_is_not_a_serve():
+    events, labels = P.build(P.serve(NEAR, "deuce", landing="unseen"))
+    pts = events.shots[0].hit.pts
+    waiting = standing_at((pts, FAR, -3.0, 24.3))
+    wandering = standing_at((pts, FAR, -1.0, 16.0))
+    assert kinds(segment.segment(events, labels, players=waiting.players)) == [SERVED]
+    assert kinds(segment.segment(events, labels, players=wandering.players)) == [EXCLUDED]
+
+
+def test_the_receiver_names_the_side_and_folds_a_fault_the_feet_would_not():
+    # The server's feet say deuce then ad (a footpoint error near the centre
+    # mark); the receiver stood in the deuce half both times.
+    first = P.serve(NEAR, "deuce", landing="net")
+    events, labels = P.build(first, (8.0, P.rally(NEAR, "ad", 2)))
+    serves = [shot.hit.pts for shot in events.shots if shot.hit.side == NEAR]
+    where = standing_at((serves[0], FAR, -3.0, 24.2), (serves[1], FAR, -3.2, 24.2))
+    by_feet = segment.segment(events, labels).attempts
+    assert [a.serve_zone for a in by_feet] == ["deuce", "ad"] and not by_feet[0].fault
+    one, two = segment.segment(events, labels, players=where.players).attempts
+    assert (one.serve_zone, one.zone_source, two.serve_zone) == ("deuce", "receiver", "deuce")
+    assert one.fault and two.second_serve
+
+
+def unserved_rally(first_x=-2.5, first_y=24.0):
+    """Two confident hits by both players with no serve seen: far, then near."""
+    piece = P.Piece(
+        [
+            (P.hit(0.0, FAR, first_x, first_y), FOREHAND),
+            (P.hit(1.5, NEAR, 2.0, -0.5), FOREHAND),
+        ]
+    )
+    return P.build(piece)
+
+
+def test_a_rally_with_no_serve_seen_is_a_point_only_if_it_was_served():
+    events, labels = unserved_rally()
+    first = events.shots[0].hit.pts
+    served_at = first - SegmentConfig().return_delay_seconds
+    assert kinds(segment.segment(events, labels)) == [SERVE_UNSEEN]
+
+    # The near player stood to serve and a strike was heard: a point.
+    ready = standing_at((served_at, NEAR, 0.5, -0.4))
+    heard = AudioOnsets(np.array([first - 1.2]), np.array([2.0]))
+    found = segment.segment(events, labels, players=ready.players, audio=heard)
+    assert kinds(found) == [SERVE_UNSEEN]
+
+    # Nobody served: the "server" was walking in the court.
+    walking = standing_at((served_at, NEAR, 0.5, 4.4))
+    found = segment.segment(events, labels, players=walking.players, audio=heard)
+    assert kinds(found) == [EXCLUDED]
+    assert "not standing where a server stands" in found.attempts[0].reasons[0]
+
+    # A serve from the camera's end is loud; none was heard.
+    silent = AudioOnsets(np.zeros(0), np.zeros(0))
+    found = segment.segment(events, labels, players=ready.players, audio=silent)
+    assert kinds(found) == [EXCLUDED] and "no strike was heard" in found.attempts[0].reasons[0]
+
+    # A first hit from the middle of the court is not a return of serve.
+    events, labels = unserved_rally(first_y=14.0)
+    found = segment.segment(events, labels, players=ready.players, audio=heard)
+    assert kinds(found) == [EXCLUDED] and "inside the baseline" in found.attempts[0].reasons[0]
+
+
+def test_a_far_servers_strike_is_not_listened_for():
+    piece = P.Piece(
+        [(P.hit(0.0, NEAR, 2.5, -0.5), FOREHAND), (P.hit(1.5, FAR, -2.0, 24.0), FOREHAND)]
+    )
+    events, labels = P.build(piece)
+    silent = AudioOnsets(np.zeros(0), np.zeros(0))
+    assert kinds(segment.segment(events, labels, audio=silent)) == [SERVE_UNSEEN]
+
+
+def seen_serve_after_junk(junk_provenance=Provenance.INFERRED, receiver=None, serve_cue=("kink",)):
+    """A near hit, then 3s later a far serve seen struck overhead, then a rally."""
+    piece = P.Piece(
+        [
+            (P.hit(0.0, NEAR, 3.0, -0.5, provenance=junk_provenance, confidence=0.45), UNKNOWN),
+            (P.hit(3.0, FAR, cues=serve_cue), OVERHEAD),
+            (P.hit(4.4, NEAR, 2.5, -0.5), FOREHAND),
+            (P.hit(5.9, FAR, -2.5, 24.2), FOREHAND),
+        ]
+    )
+    events, labels = P.build(piece)
+    players = None
+    if receiver is not None:
+        players = standing_at((events.shots[1].hit.pts, NEAR, *receiver)).players
+    return segment.segment(events, labels, players=players)
+
+
+def test_a_serve_seen_behind_hits_that_were_no_rally_is_still_the_serve():
+    found = seen_serve_after_junk()
+    assert kinds(found) == [EXCLUDED, SERVED]
+    served = found.attempts[1]
+    assert served.server_side == FAR and roles(served)[0] == FIRST_SERVE
+    assert served.shots[0].stroke == SERVE
+    assert "just before" not in " ".join(found.attempts[0].reasons)
+
+
+def test_a_seen_hit_by_the_other_player_keeps_the_rally_whole():
+    # The near hit was seen, so it may be a real return: nothing is split off.
+    assert kinds(seen_serve_after_junk(junk_provenance=Provenance.MEASURED)) == [SERVE_UNSEEN]
+
+
+def test_a_rally_shown_not_to_start_with_a_return_gives_up_its_seen_serve():
+    # The first hit was struck mid-court, so the group is not a point as it
+    # stands; the serve seen inside it is.
+    piece = P.Piece(
+        [
+            (P.hit(0.0, NEAR, 3.0, 9.0), FOREHAND),
+            (P.hit(3.0, FAR), OVERHEAD),
+            (P.hit(4.4, NEAR, 2.5, -0.5), FOREHAND),
+        ]
+    )
+    events, labels = P.build(piece)
+    where = standing_at((events.shots[1].hit.pts, NEAR, 3.0, -0.6))
+    found = segment.segment(events, labels, players=where.players)
+    assert kinds(found) == [EXCLUDED, SERVED]
+
+
+def test_an_overhead_with_the_receiver_up_the_court_is_not_a_late_serve():
+    # ...so the group stays what it was: a rally whose first hit is the return.
+    assert kinds(seen_serve_after_junk(receiver=(0.0, 9.0))) == [SERVE_UNSEEN]
+
+
+def test_late_serves_leave_warm_up_alone():
+    piece = P.Piece(
+        [
+            (P.hit(0.0, NEAR, 3.0, -0.5, provenance=Provenance.INFERRED, confidence=0.45), UNKNOWN),
+            (P.hit(3.0, FAR), OVERHEAD),
+        ]
+    )
+    events, labels = P.build(piece)
+    found = segment.segment(events, labels, SegmentConfig(match_start=500.0))
+    assert kinds(found) == [EXCLUDED]
+
+
+def test_an_unseen_serve_is_never_called_a_fault():
+    piece = P.Piece(
+        [(P.hit(0.0, FAR, -2.5, 24.0), FOREHAND), (P.hit(1.5, NEAR, 2.0, -0.5), FOREHAND)]
+    )
+    one, two = run(piece, (7.0, P.rally(NEAR, "deuce", 2))).attempts
+    assert one.kind == SERVE_UNSEEN and not one.fault and not two.second_serve

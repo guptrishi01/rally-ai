@@ -292,20 +292,30 @@ def test_a_lone_second_serve_is_read_as_a_double_fault():
         P.rally(NEAR, "ad", 2),
     )
     second = match.export.shots[1]
-    assert (second.shot_type, second.result) == ("second_serve", "Net")
-    assert "double fault" in trace_of(match, 2, 1).notes[0]
+    # Its landing was not seen, so it has no result - not a made-up "Net".
+    assert (second.shot_type, second.result) == ("second_serve", None)
+    assert "a lone second serve" in trace_of(match, 2, 1).notes[0]
+    assert match.endings[2]["known"] == assemble.UNSEEN
+    # reconstruct must still give the point to someone: a placeholder.
     result = reconstruct.reconstruct_all(match.export.shots, "Host")
     assert result.points[0].point_end_type == "double_fault"
 
 
-def test_a_rally_ending_unseen_is_an_error_net_or_out_by_whether_it_crossed():
+def test_a_rally_ending_unseen_has_no_result_and_says_so():
     into_net = made(P.rally(NEAR, "deuce", 3, end="unknown"))
-    assert into_net.export.shots[-1].result == "Net"
-    assert "read as an error" in trace_of(into_net, 1, 3).notes[0]
+    assert into_net.export.shots[-1].result is None
+    trace = trace_of(into_net, 1, 3)
+    assert "result" in trace.guesses and "who won the point is not known" in trace.notes[0]
+    assert into_net.endings == {1: {"known": "unseen", "note": into_net.endings[1]["note"]}}
+    assert "placeholder" in into_net.endings[1]["note"]
+    assert into_net.attempt_block(1)["ending"]["known"] == "unseen"
+    assert into_net.summary["endings"] == {"seen": 0, "rules": 0, "unseen": 1}
+    assert assemble.validate_export(into_net.export) == []
     beyond = P.rally(NEAR, "deuce", 3, end="unknown")
     beyond.bounces.append(P.bounce(3.8, 0.0, 26.0))  # far past the baseline...
     gone = made(beyond)
     assert gone.export.shots[-1].result == "Out"  # ...a measured Out, not a guess
+    assert gone.endings[1]["known"] == "seen"
 
 
 @pytest.mark.parametrize("y, lean, where", [(23.72, "In", "inside"), (23.82, "Out", "beyond")])
@@ -550,8 +560,12 @@ def test_the_notes_count_against_their_denominators():
         "Tracked 5 of 5 shots with confidence (a hit seen or bridged, not inferred, at "
         "confidence 0.40 or more)."
     )
-    assert notes[1] == "2 serve attempts: the serve was seen on 1 and missed on 1."
-    assert notes[2].startswith("1 serve row(s) were inferred, not seen")
+    # What could not be determined comes straight after the coverage line,
+    # and says what, why, and what would resolve it.
+    assert notes[1].startswith("UNDETERMINED - who won 2 of 2 points")
+    assert "Why:" in notes[1] and "What would resolve it:" in notes[1]
+    assert notes[2] == "2 serve attempts: the serve was seen on 1 and missed on 1."
+    assert notes[3].startswith("1 serve row(s) were inferred, not seen")
     assert any(n.startswith("2 of 5 shot results were guessed") for n in notes)
     assert not any("far end is weak" in n for n in notes)
 
@@ -768,7 +782,7 @@ def test_a_game_that_does_not_add_up_keeps_its_guesses_and_says_so():
     assert trace_of(match, 6, 3).fields["result"].source == "assemble-v1"
 
 
-def test_a_double_fault_the_rules_say_was_lost_stays_an_error():
+def test_a_double_fault_the_rules_say_was_lost_stays_lost_without_a_made_up_result():
     unseen = [
         P.serve(FAR, "deuce", person="B", landing="net"),
         (6.0, P.serve(FAR, "deuce", person="B", landing="unseen")),
@@ -779,7 +793,46 @@ def test_a_double_fault_the_rules_say_was_lost_stays_an_error():
     match = made(*hold(NEAR, "A"), *unseen, *hold(NEAR, "A"))
     # The guest lost three seen points, so the game (and the double fault) went to the host.
     second = next(r for r in match.export.shots if r.shot_type == "second_serve")
-    assert second.result == "Net"
+    # Lost on this serve, but whether into the net or long was not seen.
+    assert second.result is None
+    assert match.endings[second.point_number]["known"] == "rules"
     assert "settled by game scoring: Host must have won" in trace_of(
         match, second.point_number, 1
     ).notes[-1]
+
+
+# --------------------------------------------------------------------------
+# Chains of attempts, endings, and what could not be determined
+# --------------------------------------------------------------------------
+
+
+def test_a_chain_of_attempts_hangs_under_its_point_nearest_first():
+    match = made(
+        P.serve(NEAR, "deuce", landing="net"),
+        (7.0, P.serve(NEAR, "deuce", landing="net")),
+        (7.0, P.rally(NEAR, "deuce", 3, end="out")),
+    )
+    result = reconstruct.reconstruct_all(match.export.shots, "Host", fold_chains=True)
+    assert [p.point_number for p in result.points] == [3]
+    block = match.point_blocks(result)[3]
+    assert block["folded_fault"]["number"] == 2
+    assert block["folded_fault"]["folded_fault"]["number"] == 1
+    assert block["ending"]["known"] == "seen"
+    read = assemble.AttemptBlock.from_dict(json.loads(json.dumps(block)))
+    assert read.ending == {"known": "seen", "note": ""}
+    assert read.folded_fault.folded_fault.number == 1 and read.folded_fault.ending is None
+    assert read.to_dict()["ending"] == read.ending and "ending" not in read.to_dict()[
+        "folded_fault"
+    ]
+
+
+def test_a_group_both_players_hit_in_but_nobody_served_is_reported_as_undetermined():
+    knocked = P.Piece(
+        [(P.hit(0.0, FAR, -2.5, 14.0), FOREHAND), (P.hit(1.5, NEAR, 2.0, 4.0), FOREHAND)]
+    )
+    events, labels = P.build(P.rally(NEAR, "deuce", 3, end="out"), knocked)
+    with_players = PlayerTracks((), (), (), (), "scripted", 0.6)
+    match = assemble.assemble(events, labels, SETUP, players=with_players)
+    assert [a.kind for a in match.segmentation.attempts] == ["served", "excluded"]
+    (note,) = [n for n in match.notes if n.startswith("UNDETERMINED - whether 1 of those groups")]
+    assert "Why:" in note and "What would resolve it:" in note and "at 3" in note

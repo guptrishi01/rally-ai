@@ -446,6 +446,173 @@ def assign_game_set_boundaries(
     return sets
 
 
+_MIN_GAME_POINTS = 4
+_TIEBREAK_TURN_POINTS = 2
+_TIEBREAK_TURN_SEEN = 3
+_TIEBREAK_MIN_TURNS = 3
+_TIEBREAK_MIN_POINTS = 7
+_GAMES_BEFORE_TIEBREAK = 12
+
+
+def _run_end(points: list[ReconstructedPoint], start: int) -> int:
+    """Index just past the run of points with one server that begins at `start`."""
+    end = start
+    while end < len(points) and points[end].is_serving == points[start].is_serving:
+        end += 1
+    return end
+
+
+def _host_won_game(points: list[ReconstructedPoint]) -> bool:
+    """Who won a game, from its points: whoever won more of them.
+
+    A game's winner has at least two points more than the loser, so a
+    count survives a wrongly-read point where replaying the score would
+    not. On a tie (only possible when points were misread) the last
+    point decides, as it does in a real game.
+    """
+    host = sum(point.point_won for point in points)
+    guest = len(points) - host
+    return host > guest or (host == guest and points[-1].point_won)
+
+
+def _tiebreak_end(points: list[ReconstructedPoint], start: int) -> int | None:
+    """Index just past a tiebreak beginning at `start`; None when none begins there.
+
+    In a tiebreak the serve changes after the first point and every two
+    points after that, so it shows as short turns of serve - at least
+    three of them, seven points or more - where a game is one turn of
+    four points at least. A turn of three is allowed for: one stray
+    point is common in tracked data. It is asked for only after twelve
+    games of a set (see `assign_boundaries_by_server`), so it rests on
+    the count of games, never on who won them.
+
+    It ends where a longer turn begins - the next set's first game.
+    That game's server can be the player whose tiebreak turn was still
+    open (the tiebreak then has an odd number of points so far); only
+    then is the score asked how many of the new turn's first points
+    still belonged to the tiebreak.
+    """
+    end, turns = start, 0
+    while end < len(points):
+        turn = _run_end(points, end)
+        if turn - end > _TIEBREAK_TURN_SEEN:
+            break
+        end, turns = turn, turns + 1
+    if turns < _TIEBREAK_MIN_TURNS or end - start < _TIEBREAK_MIN_POINTS:
+        return None
+    if end < len(points) and (end - start) % 2 == 1:
+        for extra in range(_TIEBREAK_TURN_POINTS + 1):
+            played = points[start : end + extra]
+            host = sum(point.point_won for point in played)
+            guest = len(played) - host
+            if max(host, guest) >= 7 and abs(host - guest) >= 2:
+                return end + extra
+    return end
+
+
+def _game_end(points: list[ReconstructedPoint], start: int, twelfth: bool) -> int:
+    """Index just past the game that begins at `start`.
+
+    A game ends where the server changes. One point by the other server
+    with this server's points on both sides of it cannot be a game: it
+    is a misread server (or a stray ball taken for a point) and stays
+    inside the game - unless this is a set's twelfth game and a
+    tiebreak, whose first turn is exactly one point, begins there.
+    """
+    end = _run_end(points, start)
+    while end < len(points):
+        stray = _run_end(points, end)
+        if stray - end > 1 or stray == len(points):
+            break
+        if twelfth and _tiebreak_end(points, end) is not None:
+            break
+        end = _run_end(points, stray)
+    return end
+
+
+def _tiebreak_follows(points: list[ReconstructedPoint], start: int) -> bool:
+    """Whether the set beginning at `start` runs twelve games into a tiebreak."""
+    for played in range(_GAMES_BEFORE_TIEBREAK):
+        if start >= len(points):
+            return False
+        start = _game_end(points, start, played == _GAMES_BEFORE_TIEBREAK - 1)
+    return _tiebreak_end(points, start) is not None
+
+
+def assign_boundaries_by_server(points: list[ReconstructedPoint]) -> list[SetRecord]:
+    """Assigns game and set boundaries from who served, not from who won.
+
+    The server changes when a game ends and at no other time (outside a
+    tiebreak), so a change of server *is* a game boundary - seen
+    directly, where `assign_game_set_boundaries` infers it by replaying
+    every point's winner and lets one wrong winner shift every boundary
+    after it. Measured on the 2026-08-21 export, whose real score is
+    7-6 (7-2), 6-2: server changes give 12 games, a tiebreak and 8
+    games; replaying the winners gives 7-5, 6-2 and four points over.
+
+    A set that runs twelve games into a tiebreak (`_tiebreak_follows`)
+    is 7-6 to whoever won the tiebreak, whatever its games' winners
+    were read as. Any other set ends as the rules say - six games with
+    two clear, or 7-5 - with each game going to whoever won more of its
+    points (`_host_won_game`). **That part still rests on who won each
+    point**: the boundaries are seen, the tally is only as good as the
+    winners.
+
+    Args:
+        points: Reconstructed points in play order.
+
+    Returns:
+        SetRecords as `assign_game_set_boundaries` builds them. A match
+        that stops mid-game or mid-set leaves a trailing partial one.
+    """
+    sets: list[SetRecord] = []
+    current: list[PointRecord] = []
+    set_number = game_number = 1
+    host_games = guest_games = 0
+    start = 0
+    to_tiebreak = _tiebreak_follows(points, 0)
+    while start < len(points):
+        tiebreak = to_tiebreak and game_number == _GAMES_BEFORE_TIEBREAK + 1
+        if tiebreak:
+            end = _tiebreak_end(points, start)
+        else:
+            twelfth = to_tiebreak and game_number == _GAMES_BEFORE_TIEBREAK
+            end = _game_end(points, start, twelfth)
+        game = points[start:end]
+        current.extend(
+            _to_point_record(point, game_number, number, tiebreak)
+            for number, point in enumerate(game, start=1)
+        )
+        start = end
+        host_won = _host_won_game(game)
+        if tiebreak:
+            host_games, guest_games = (7, 6) if host_won else (6, 7)
+        elif end == len(points) and not _game_complete(game):
+            break
+        else:
+            host_games += host_won
+            guest_games += not host_won
+        game_number += 1
+        leader, margin = max(host_games, guest_games), abs(host_games - guest_games)
+        if tiebreak or (not to_tiebreak and ((leader >= 6 and margin >= 2) or leader == 7)):
+            sets.append(SetRecord(set_number, host_games, guest_games, tiebreak, current))
+            set_number += 1
+            game_number = 1
+            host_games = guest_games = 0
+            current = []
+            to_tiebreak = _tiebreak_follows(points, start)
+    if current:
+        sets.append(SetRecord(set_number, host_games, guest_games, False, current))
+    return sets
+
+
+def _game_complete(points: list[ReconstructedPoint]) -> bool:
+    """Whether the match's last game was played out, by its own score."""
+    host = sum(point.point_won for point in points)
+    guest = len(points) - host
+    return max(host, guest) >= _MIN_GAME_POINTS and abs(host - guest) >= 2
+
+
 @dataclass(frozen=True)
 class ReconstructionResult:
     """The full output of reconstructing a match from its Shots sheet.
@@ -491,7 +658,12 @@ def _has_rally_shot(shots: list[RawShotRow]) -> bool:
 
 
 def reconstruct_all(
-    shots: list[RawShotRow], host_name: str, *, ad_scoring: bool = True
+    shots: list[RawShotRow],
+    host_name: str,
+    *,
+    ad_scoring: bool = True,
+    fold_chains: bool = False,
+    boundaries: str = "score",
 ) -> ReconstructionResult:
     """Full pipeline: Shots rows -> SetRecords, for use when Points is empty.
 
@@ -499,6 +671,24 @@ def reconstruct_all(
         shots: All rows from the Shots sheet.
         host_name: The tracked player's display name, from Settings.
         ad_scoring: Passed through to assign_game_set_boundaries.
+        fold_chains: Whether a point may fold more than one earlier serve
+            attempt. Off (today's behaviour for SwingVision exports): a
+            fault folds into the attempt after it, and that point is then
+            closed. On (what the independent tracker passes): a third
+            attempt by the same server from the same side folds as well -
+            a let replayed after a fault, or a fault after a let, is
+            still one point. Seen on the 2026-08-21 footage twice: three
+            serves running from the same side with the receiver standing
+            in the same half throughout, which the export scores as two
+            points.
+        boundaries: "score" (today's behaviour for SwingVision exports)
+            replays every point's winner to find where games and sets
+            end (`assign_game_set_boundaries`); "serve" takes a change of
+            server for a game boundary (`assign_boundaries_by_server`),
+            which the independent tracker passes.
+
+    Raises:
+        ValueError: If `boundaries` is neither.
 
     Returns:
         A ReconstructionResult with the reconstructed sets plus the
@@ -513,6 +703,9 @@ def reconstruct_all(
     # The previous serve attempt, held back one step: it only becomes a
     # point once the next attempt turns out not to be its second serve.
     pending: tuple[int, list[RawShotRow]] | None = None
+    # With fold_chains, the first serve of the point `pending` belongs to,
+    # when `pending` is itself a later attempt of that point.
+    pending_fault: RawShotRow | None = None
     if grouped:
         # A gap point number has zero shots, so it never becomes a key in
         # `grouped` at all - iterating its keys would silently skip past
@@ -524,18 +717,27 @@ def reconstruct_all(
             elif not _has_rally_shot(point_shots):
                 excluded.append(point_number)
             elif pending is not None and is_second_serve_attempt(pending[1], point_shots):
-                fault = next(s for s in pending[1] if s.shot_type in _SERVE_TYPES)
+                fault = pending_fault or next(s for s in pending[1] if s.shot_type in _SERVE_TYPES)
                 merged_faults.append(pending[0])
+                if fold_chains:
+                    pending, pending_fault = (point_number, point_shots), fault
+                    continue
                 points.append(
                     reconstruct_point(point_number, point_shots, host_name, faulted_serve=fault)
                 )
                 pending = None
             else:
                 if pending is not None:
-                    points.append(reconstruct_point(pending[0], pending[1], host_name))
-                pending = (point_number, point_shots)
+                    points.append(
+                        reconstruct_point(
+                            pending[0], pending[1], host_name, faulted_serve=pending_fault
+                        )
+                    )
+                pending, pending_fault = (point_number, point_shots), None
         if pending is not None:
-            points.append(reconstruct_point(pending[0], pending[1], host_name))
+            points.append(
+                reconstruct_point(pending[0], pending[1], host_name, faulted_serve=pending_fault)
+            )
 
     if skipped:
         logger.warning(
@@ -558,7 +760,12 @@ def reconstruct_all(
             merged_faults,
         )
 
-    sets = assign_game_set_boundaries(points, ad_scoring=ad_scoring)
+    if boundaries == "serve":
+        sets = assign_boundaries_by_server(points)
+    elif boundaries == "score":
+        sets = assign_game_set_boundaries(points, ad_scoring=ad_scoring)
+    else:
+        raise ValueError(f"boundaries must be 'score' or 'serve', got {boundaries!r}.")
     return ReconstructionResult(
         sets=sets,
         skipped_points=skipped,

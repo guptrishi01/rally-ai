@@ -43,6 +43,25 @@ players are dressed alike it decides nothing and only a followed track can
 show a swap. It is dated to when the new arrangement began; `player`
 labels between `EndSwap.last_settled_pts` and `EndSwap.pts` mean little.
 
+What each person looks like is remembered **per person and per end**
+(`PlayerTracker._templates`), built up over all the play seen so far.
+The same person looks different at the two ends - the near player fills
+half the frame, the far one is forty pixels of it against another
+background: measured on the real recording, the same person scored
+0.33-0.45 across ends, 0.61-0.70 at the same end, and the other person
+0.17-0.32. So once a person has been seen at an end, they are compared
+with how they looked *there*. A template is a long running mean, so a few
+seconds of both players standing somewhere odd cannot replace it: on the
+real recording a 6.6s "settled" run while the players walked off at a
+changeover overwrote the stored looks, and the real change of ends two
+minutes later was then missed. Only sightings inside the doubles
+sidelines, of an arrangement already settled, are remembered.
+
+Every arrangement judged is logged as a `SwapCandidate` with its margin,
+accepted or not, so a reader can see why a change of ends was or was not
+recorded; `tracking.ends` then checks the list against the serving
+pattern the rules of tennis require.
+
 Deuce and ad
 ------------
 `zone` is the half of the court the player stands in **from their own point
@@ -623,6 +642,59 @@ class EndSwap:
 
 
 @dataclass(frozen=True)
+class SwapCandidate:
+    """One settled arrangement that was compared with the one before it.
+
+    Logged whether or not a change of ends was recorded, so the decision
+    can be read back - and reviewed against the serving pattern
+    (`tracking.ends`).
+
+    Attributes:
+        pts: When the arrangement began, seconds.
+        frame: The frame at that moment.
+        judged_pts: When it had settled and was judged.
+        away: Seconds since the arrangement before it was last confirmed.
+        margin: Half the difference between how well "they changed ends"
+            and "they did not" match the stored looks (-1..1); positive
+            leans toward a change.
+        stay: The "did not change" match (0..2).
+        swap: The "changed" match (0..2).
+        same_end: Whether every person was compared with how they looked
+            at the same end - the strong comparison. False until both
+            have been seen at both ends.
+        crossed: Whether an association track was at one end before and
+            the other now.
+        stayed: Whether one was at the same end before and now.
+        accepted: Whether a change of ends was recorded.
+        reason: Why, in words.
+    """
+
+    pts: float
+    frame: int
+    judged_pts: float
+    away: float
+    margin: float
+    stay: float
+    swap: float
+    same_end: bool
+    crossed: bool
+    stayed: bool
+    accepted: bool
+    reason: str
+
+    def to_dict(self) -> dict:
+        """Serialises to plain JSON-ready types.
+
+        Returns:
+            Every field, numbers rounded.
+        """
+        out = dict(self.__dict__)
+        for name in ("pts", "judged_pts", "away", "margin", "stay", "swap"):
+            out[name] = round(float(out[name]), 3)
+        return out
+
+
+@dataclass(frozen=True)
 class PlayerQuality:
     """How well the players were followed over a stretch.
 
@@ -944,11 +1016,15 @@ class _Slot:
         track_id: The track currently chosen for this end, or None.
         last_pts: When this end last had a player, or None.
         last_look: The appearance seen at `last_pts`, or None.
+        on_court: Whether the player then stood inside the doubles
+            sidelines. Only such a sighting is remembered as what this
+            person looks like here: a player at the bench is not playing.
     """
 
     track_id: int | None = None
     last_pts: float | None = None
     last_look: np.ndarray | None = None
+    on_court: bool = False
 
 
 @dataclass
@@ -1033,7 +1109,9 @@ class PlayerTracker:
         self._times: list[float] = []
         self._observations: dict[str, list[PlayerObservation]] = {NEAR: [], FAR: []}
         self._slots = {NEAR: _Slot(), FAR: _Slot()}
-        self._known: dict[str, np.ndarray] = {}
+        self._templates: dict[tuple[str, str], np.ndarray] = {}
+        self._template_counts: dict[tuple[str, str], int] = {}
+        self._candidates: list[SwapCandidate] = []
         self._track_side: dict[int, str] = {}
         self._swaps: list[EndSwap] = []
         self._run: _Run | None = None
@@ -1153,6 +1231,7 @@ class PlayerTracker:
         self._track_side[person.track_id] = side
         slot.track_id, slot.last_pts = person.track_id, frame.pts
         slot.last_look = appearance(frame.image, person.box, config.appearance_bins)
+        slot.on_court = abs(spot[0]) <= DOUBLES_WIDTH_M / 2
         clipped = person.box[3] >= tall * (1 - config.foot_edge_margin)
         self._observations[side].append(
             PlayerObservation(
@@ -1191,12 +1270,14 @@ class PlayerTracker:
         if self._run is None:
             self._run = _Run(pts, number)
         run = self._run
+        fresh = []
         for side in SIDES:
             slot = self._slots[side]
             if slot.last_pts != pts:
                 continue
             run.ids[side].add(slot.track_id)
             if slot.last_look is not None:
+                fresh.append(side)
                 run.counts[side] += 1
                 rate = max(config.appearance_rate, 1.0 / run.counts[side])
                 held = run.looks[side]
@@ -1211,26 +1292,66 @@ class PlayerTracker:
             if pts - run.pts < config.swap_settle_seconds or not seen_enough:
                 return
             run.judged = True
-            self._judge(run)
+            self._judge(run, pts)
+        for side in fresh:
+            if self._slots[side].on_court:
+                self._learn(side, self._slots[side].last_look)
         self._settled_ids = {side: set(run.ids[side]) for side in SIDES}
         self._settled_last = min(slot.last_pts for slot in self._slots.values())
-        self._known = {side: run.looks[side].copy() for side in SIDES}
 
-    def _judge(self, run: _Run) -> None:
+    def _person(self, side: str) -> str:
+        """The person now labelled at an end, from the swaps recorded so far."""
+        return _label(side, len(self._swaps) % 2 == 1)
+
+    def _learn(self, side: str, look: np.ndarray) -> None:
+        """Blends a sighting into what the person at an end looks like there.
+
+        A running mean over up to `appearance_memory` sightings of
+        arrangements that had already settled and been judged, so the
+        stored look is the play seen so far, not its last few seconds.
+        """
+        key = (self._person(side), side)
+        held = self._templates.get(key)
+        if held is None:
+            self._templates[key], self._template_counts[key] = look.copy(), 1
+            return
+        count = min(self._template_counts[key], self._config.appearance_memory)
+        self._templates[key] = (count * held + look) / (count + 1)
+        self._template_counts[key] = count + 1
+
+    def _match(self, look: np.ndarray, person: str, side: str) -> tuple[float, bool]:
+        """How well a look matches a person, as they looked at either end.
+
+        Returns:
+            (the better of the matches with how the person looked at
+            this end and at the other, whether they have been seen at
+            this end at all).
+        """
+        here = self._templates.get((person, side))
+        there = self._templates.get((person, FAR if side == NEAR else NEAR))
+        scores = [similarity(look, held) for held in (here, there) if held is not None]
+        return max(scores, default=0.0), here is not None
+
+    def _judge(self, run: _Run, judged_pts: float | None = None) -> None:
         """Compares a newly settled arrangement with the one before it.
 
         Two kinds of evidence. **Appearance**: do the people now at each
-        end look like each other's earlier selves? **Tracks**: is an
-        association track that was at one end now at the other? On the
-        real recording the tracks alone were wrong - the players passed
-        each other at the bench and one track hopped from one to the
-        other - so appearance, when it is decisive, outranks them:
+        end look like each other's earlier selves? Each person is
+        compared with how they looked at the *same* end when they have
+        been seen there, and across ends only until then (see the module
+        docstring). **Tracks**: is an association track that was at one
+        end now at the other? On the real recording the tracks alone
+        were wrong - the players passed each other at the bench and one
+        track hopped from one to the other - so appearance, when it is
+        decisive, outranks them:
 
         * tracks crossed, appearance does not contradict: `MEASURED`;
         * appearance says swapped after a long enough interruption,
           whatever the tracks say: `INFERRED`;
         * tracks crossed but the players plainly look the same as before:
           an identity switch, not a swap - nothing recorded.
+
+        Whatever is decided is logged as a `SwapCandidate`.
         """
         config = self._config
         before = self._settled_ids
@@ -1240,44 +1361,81 @@ class PlayerTracker:
         crossed = bool(run.ids[NEAR] & before[FAR] or run.ids[FAR] & before[NEAR])
         stayed = bool(run.ids[NEAR] & before[NEAR] or run.ids[FAR] & before[FAR])
         followed = crossed and not stayed
-        now, known = run.looks, self._known
-        stay = similarity(now[NEAR], known[NEAR]) + similarity(now[FAR], known[FAR])
-        swap = similarity(now[NEAR], known[FAR]) + similarity(now[FAR], known[NEAR])
+        now, here = run.looks, {side: self._person(side) for side in SIDES}
+        pairs = [
+            self._match(now[NEAR], here[NEAR], NEAR),
+            self._match(now[FAR], here[FAR], FAR),
+            self._match(now[NEAR], here[FAR], NEAR),
+            self._match(now[FAR], here[NEAR], FAR),
+        ]
+        stay, swap = pairs[0][0] + pairs[1][0], pairs[2][0] + pairs[3][0]
+        same_end = all(same for _, same in pairs)
         margin = (swap - stay) / 2
         away = run.pts - self._settled_last
-        logger.debug(
-            "Arrangement from %.2fs, %.1fs after the last: tracks crossed=%s stayed=%s, "
-            "appearance margin %.2f.",
-            run.pts, away, crossed, stayed, margin,
-        )
+        accepted, reason = False, ""
         if followed and margin > -config.swap_margin:
             agrees = margin >= config.swap_margin
-            self._swap(
-                run,
-                Provenance.MEASURED,
-                0.9 if agrees else 0.6,
+            accepted = True
+            reason = (
                 "A track was followed from one end to the other and the new arrangement held"
                 + (
                     f"; the players' appearance agrees (margin {margin:.2f})."
                     if agrees
                     else "; their appearance could not confirm it."
-                ),
+                )
             )
+            self._swap(run, Provenance.MEASURED, 0.9 if agrees else 0.6, reason)
         elif followed:
-            logger.warning(
-                "A track changed ends at %.2fs but both players look as before "
-                "(margin %.2f): taken as a tracking slip, not a change of ends.",
-                run.pts, margin,
+            reason = (
+                f"A track changed ends but both players look as before (margin {margin:.2f}): "
+                "taken as a tracking slip, not a change of ends."
             )
+            logger.warning("At %.2fs: %s", run.pts, reason)
         elif margin >= config.swap_margin and away >= config.swap_absence_seconds:
-            self._swap(
-                run,
-                Provenance.INFERRED,
-                float(np.clip(margin, 0.0, 1.0)),
+            accepted = True
+            reason = (
                 "The players now at each end look like each other's earlier selves "
                 f"(appearance margin {margin:.2f})"
-                + ("; the tracks did not show it." if stayed else "; the tracks were lost."),
+                + ("; the tracks did not show it." if stayed else "; the tracks were lost.")
             )
+            self._swap(run, Provenance.INFERRED, float(np.clip(margin, 0.0, 1.0)), reason)
+        else:
+            reason = (
+                f"Appearance margin {margin:.2f} is under the {config.swap_margin:.2f} a change "
+                "of ends needs"
+                if margin < config.swap_margin
+                else f"Only {away:.1f}s since the last arrangement: too soon for a change of ends"
+            ) + "; no change recorded."
+        self._candidates.append(
+            SwapCandidate(
+                pts=run.pts,
+                frame=run.frame,
+                judged_pts=run.pts if judged_pts is None else judged_pts,
+                away=away,
+                margin=margin,
+                stay=stay,
+                swap=swap,
+                same_end=same_end,
+                crossed=crossed,
+                stayed=stayed,
+                accepted=accepted,
+                reason=reason,
+            )
+        )
+        del self._candidates[: -config.max_swap_candidates]
+        logger.info(
+            "Arrangement from %.2fs, %.1fs after the last: margin %+.2f (stay %.2f, swap %.2f, "
+            "%s ends), tracks crossed=%s stayed=%s: %s",
+            run.pts,
+            away,
+            margin,
+            stay,
+            swap,
+            "same" if same_end else "across",
+            crossed,
+            stayed,
+            "CHANGE OF ENDS" if accepted else "no change",
+        )
 
     def _swap(self, run: _Run, provenance: Provenance, confidence: float, reason: str) -> None:
         """Records a change of ends, dated to when the new arrangement began."""
@@ -1297,6 +1455,11 @@ class PlayerTracker:
     def swaps(self) -> tuple[EndSwap, ...]:
         """Every change of ends recorded so far, in time order."""
         return tuple(self._swaps)
+
+    @property
+    def candidates(self) -> tuple[SwapCandidate, ...]:
+        """Every arrangement judged so far, accepted or not, in time order."""
+        return tuple(self._candidates)
 
     @property
     def detector_name(self) -> str:
@@ -1360,6 +1523,13 @@ class PlayerTracker:
         tracker = pickle.loads(snapshot)  # noqa: S301 - our own checkpoint file
         if not isinstance(tracker, cls):
             raise TypeError("The snapshot is not of a player tracker.")
+        if not hasattr(tracker, "_templates"):
+            # A snapshot from before looks were kept per person and end:
+            # start from the per-end looks it stored.
+            known = tracker.__dict__.pop("_known", {})
+            tracker._templates = {(tracker._person(side), side): known[side] for side in known}
+            tracker._template_counts = {key: 1 for key in tracker._templates}
+            tracker._candidates = []
         if tracker._detector is None:
             if detector is None:
                 raise ValueError("This snapshot kept no detector; pass the one to resume with.")

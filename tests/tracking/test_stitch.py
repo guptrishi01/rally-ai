@@ -498,3 +498,27 @@ def test_decode_holes_lists_the_frames_the_index_has_but_decoding_never_gave():
     assert stitch.decode_holes(index, window, decoded, min_frames=2)[1] == ((3.0, 4.0, 3),)
     last = stitch.ChunkWindow(1, 6.0, 9.5, 4.0, 9.5, last=True)
     assert stitch.decode_holes(index, last, np.arange(6.0, 9.6, 0.5)) == (8, ())
+
+
+def test_relabelling_names_every_observation_and_hit_from_new_changes_of_ends():
+    from tracking.players import PlayerObservation, label_tracks
+
+    def seen(pts, side):
+        return PlayerObservation(
+            0, pts, side, "", (0.0, 0.0, 1.0, 2.0), (0.5, 2.0), (0.0, 1.0), "deuce", 0.9,
+            Provenance.MEASURED,
+        )
+
+    tracks = label_tracks([seen(1.0, "near"), seen(9.0, "near")], [seen(1.0, "far")], (), (), "x")
+    hits = [P.hit(2.0, "near"), P.hit(3.5, "far"), P.hit(8.0, "near"), P.hit(9.5, "far")]
+    shots, kept = join_shots(hits, [], [])
+    track = EventTrack(tuple(hits), tuple(kept), (), tuple(shots), P.EMPTY_BALL)
+    match = stitch.StitchedMatch(track, tracks, {}, None, stitch.StitchReport())
+    swap = EndSwap(5.0, 0, Provenance.INFERRED, 0.2, "rules", 4.0)
+
+    again = stitch.relabel_players(match, [swap])
+
+    assert [o.player for o in again.players.near] == ["A", "B"]
+    assert [h.player for h in again.events.hits] == ["A", "B", "B", "A"]
+    assert [s.hit.player for s in again.events.shots] == ["A", "B", "B", "A"]
+    assert again.players.swaps == (swap,) and again.poses == {} and again.report is match.report
