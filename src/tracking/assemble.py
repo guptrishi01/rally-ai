@@ -36,12 +36,18 @@ Field by field
   to give the point to someone and gives it against the last hitter, so
   the point's `tracking` block says `ending: unseen` and the notes count
   them: that winner is a placeholder for review, not a reading. The rules
-  of scoring then settle what they can (`endings`): a game's length and
-  its seen winners often leave one possible winner for an unseen point,
-  and that point's last result is set to match, tagged `endings-v1` -
-  `In` when the last hitter must have won, `Out` when they lost and the
-  ball was seen past the net, and left `None` when they lost and it was
-  not. A fault
+  of the game then settle what they can (`rules`): a game's length, its
+  seen winners and the set it belongs to often leave one possible winner
+  for an unseen point, and that point's last result is set to match,
+  tagged `rules-v1` - `In` when the last hitter must have won, `Out`
+  when they lost and the ball was seen past the net, and left `None`
+  when they lost and it was not. **No point is given a winner the
+  tracker is not confident of**: every point gets a *call* (see
+  `_settle_endings`) - `confident` (the ending was seen, or the rules
+  settle it from endings that were), `suggestion` (a likely winner, with
+  its reason, shown to the reviewer and never staged as the value) or
+  `unknown`. For the last two the row's result stays as the events stage
+  left it and the staged point has no winner at all. A fault
   overrides an *inferred* `In` (the events stage infers `In` whenever the
   other player hits next, and receivers swat faults back); an `In` read
   off a bounce is never overridden.
@@ -75,9 +81,9 @@ from pathlib import Path
 
 from swingvision_import.footage import ClockOffset
 from swingvision_import.raw import RawMatchExport, RawSettings, RawShotRow
-from swingvision_import.reconstruct import ReconstructionResult
+from swingvision_import.reconstruct import ReconstructionResult, reconstruct_all
 
-from . import endings
+from . import rules
 from .calibrate import Calibration
 from .config import AssembleConfig, StrokeConfig, TrackerConfig
 from .court import SINGLES_WIDTH_M
@@ -106,6 +112,8 @@ from .segment import (
     Attempt,
     Segmentation,
     SegmentedShot,
+    as_unseen,
+    demote,
     segment,
 )
 from .strokes import INSIDE_IN, INSIDE_OUT, STROKES, UNKNOWN, StrokeLabel
@@ -154,6 +162,10 @@ class MatchSetup:
             end when tracking began) or "B".
         host_hand: The host's playing hand, "right" or "left".
         guest_hand: The guest's.
+        score: The final score, set by set with the host's games first,
+            when the user entered one (`rules.parse_score`). A
+            constraint on which readings of the match are legal, never
+            a reason to overwrite something seen.
     """
 
     host_name: str
@@ -161,6 +173,7 @@ class MatchSetup:
     host_player: str
     host_hand: str = "right"
     guest_hand: str = "right"
+    score: tuple[rules.EnteredSet, ...] = ()
 
     def __post_init__(self) -> None:
         """Rejects a setup `reconstruct` could not tell the players apart by.
@@ -181,7 +194,7 @@ class MatchSetup:
 
     @classmethod
     def from_start_end(
-        cls, host_name: str, guest_name: str, host_starts: str, **hands: str
+        cls, host_name: str, guest_name: str, host_starts: str, **hands: object
     ) -> MatchSetup:
         """Builds a setup from the end the host was at when tracking began.
 
@@ -189,7 +202,7 @@ class MatchSetup:
             host_name: The host's name.
             guest_name: The guest's name.
             host_starts: "near" or "far".
-            **hands: `host_hand` / `guest_hand`, optional.
+            **hands: `host_hand` / `guest_hand` / `score`, optional.
 
         Returns:
             The setup: the host is "A" when they started at the near end.
@@ -201,6 +214,10 @@ class MatchSetup:
             raise ValueError(f"host_starts must be 'near' or 'far', got {host_starts!r}.")
         player = "A" if host_starts == NEAR else "B"
         return cls(host_name, guest_name, player, **hands)
+
+    def names(self) -> dict[str, str]:
+        """Each tracked person's display name."""
+        return {person: self.name(person) for person in PEOPLE}
 
     def name(self, person: str) -> str:
         """Gives a tracked person's display name.
@@ -420,6 +437,9 @@ class AttemptBlock:
         zone_source: "feet" / "bounce", or None.
         second_serve: Whether it is a second serve.
         fault: Whether its serve was judged a first-serve fault.
+        fault_kind: What the tracker could tell about that: "seen",
+            "rule" or "unclear" (`segment.Attempt.fault_kind`); None
+            otherwise, and for blocks staged before it existed.
         confidence: Segmentation's 0..1 ranking heuristic.
         reasons: What set or lowered that confidence.
         shots: A trace per emitted row, in order.
@@ -448,6 +468,7 @@ class AttemptBlock:
     folded_fault: AttemptBlock | None = None
     serve_estimate: float | None = None
     ending: dict | None = None
+    fault_kind: str | None = None
 
     def to_dict(self) -> dict:
         """Serialises to the form `TrackedMatch.attempt_block` writes.
@@ -470,6 +491,7 @@ class AttemptBlock:
             "confidence": self.confidence,
             "reasons": list(self.reasons),
             "serve_estimate": self.serve_estimate,
+            "fault_kind": self.fault_kind,
             "shots": [trace.to_dict() for trace in self.shots],
         }
         if self.folded_fault is not None:
@@ -507,6 +529,7 @@ class AttemptBlock:
             folded_fault=None if folded is None else cls.from_dict(folded),
             serve_estimate=data.get("serve_estimate"),
             ending=data.get("ending"),
+            fault_kind=data.get("fault_kind"),
         )
 
 
@@ -603,7 +626,7 @@ def _result(attempt: Attempt, place: int) -> tuple[Tagged, str | None]:
     shot = segmented.shot
     known = shot.result
     after = place + 1 < len(attempt.shots)
-    if attempt.fault and place == 0:
+    if attempt.fault and place == 0 and attempt.kind == SERVED:
         if known.value in (RESULT_OUT, RESULT_NET):
             return known, None
         value = RESULT_OUT if _crossed(shot) else RESULT_NET
@@ -814,74 +837,322 @@ def _inferred_serve(
 
 
 # --------------------------------------------------------------------------
-# Endings: what the scoring rules decide
+# The rules of the game: structure, and the endings they decide
 # --------------------------------------------------------------------------
+
+
+def _rule_points(segmentation: Segmentation) -> list[rules.RulePoint]:
+    """The attempts that are points, as `rules` wants them."""
+    return [
+        rules.RulePoint(a.number, a.server, a.server_side, a.serve_zone, a.start, a.end)
+        for a in segmentation.attempts
+        if a.kind != EXCLUDED and not a.fault
+    ]
+
+
+def _apply_structure(
+    segmentation: Segmentation, structure: rules.Structure, config: TrackerConfig
+) -> Segmentation:
+    """Makes the attempts agree with what the rules found.
+
+    A "point" the rules leave no room for becomes play between points,
+    with any attempts folded into it; a point whose server was misread
+    is re-read as one whose serve was not seen, served by its game's
+    server (`segment.as_unseen`) - unless its first hit is by that very
+    player, in which case it is left as it was.
+
+    Args:
+        segmentation: The attempts.
+        structure: From `rules.build_structure` on them.
+        config: Supplies the segmentation settings.
+
+    Returns:
+        The segmentation with those attempts replaced.
+    """
+    if not structure.dropped and not structure.servers:
+        return segmentation
+    changed: dict[int, Attempt] = {}
+    chain: list[Attempt] = []
+    for attempt in segmentation.attempts:
+        if attempt.kind == EXCLUDED:
+            continue
+        if attempt.fault:
+            chain.append(attempt)
+            continue
+        why = structure.dropped.get(attempt.number)
+        corrected = structure.servers.get(attempt.number)
+        misread = corrected is not None and attempt.server != corrected[0]
+        if misread and attempt.kind == SERVED and attempt.shots[0].shot.hit.player != corrected[0]:
+            reason = (
+                "by the rules this game's server served it: the serve was not seen and another "
+                "hit was taken for it"
+            )
+            changed[attempt.number] = as_unseen(
+                attempt, corrected[0], corrected[1], reason, config.segment
+            )
+            why = "an attempt before a point whose serve was misread: not a serve"
+        elif why is not None:
+            changed[attempt.number] = demote(attempt, f"by the rules not a point - {why}")
+        if why is not None:
+            for earlier in chain:
+                changed[earlier.number] = demote(earlier, f"by the rules not a point - {why}")
+        chain = []
+    attempts = tuple(changed.get(a.number, a) for a in segmentation.attempts)
+    return replace(segmentation, attempts=attempts)
+
+
+# How the tracker's rows are reconstructed, everywhere: chains of
+# attempts fold, a change of server is a game boundary, and an attempt is
+# folded into the next exactly when segmentation labelled that next serve
+# a second serve - so reconstruction and the tracker never disagree about
+# which attempts are points.
+RECONSTRUCTION = {"fold_chains": True, "boundaries": "serve", "trust_serve_labels": True}
+
+CONFIDENT = "confident"
+SUGGESTION = "suggestion"
+UNKNOWN_CALL = "unknown"
+CALLS = (CONFIDENT, SUGGESTION, UNKNOWN_CALL)
+_SEEN_RESULT = (Provenance.MEASURED, Provenance.INTERPOLATED)
+
+
+@dataclass(frozen=True)
+class WinnerCall:
+    """What the tracker says about who won one point, and how surely.
+
+    Attributes:
+        call: "confident" - staged as the point's winner; "suggestion" -
+            a likely winner shown to the reviewer, never staged;
+            "unknown" - nothing to suggest.
+        winner: The person ("A"/"B") called or suggested; None when
+            unknown.
+        basis: What it rests on: "seen" (the ending was seen), "rules"
+            (the only winner the rules allow, given the endings that
+            were seen, in a game with one legal reading left),
+            "weak_reading" (an ending read without the evidence to rely
+            on it), "rules_partial" (settled by the rules in a game
+            with several readings left), "rules_on_weak" (the rules settle
+            it only if such readings are right), "readings" (most legal
+            readings of its game go that way) or "none".
+        reason: The sentence shown to the reviewer.
+        readings: How many legal readings its game has left; None when
+            the game was not enumerated.
+    """
+
+    call: str
+    winner: str | None
+    basis: str
+    reason: str
+    readings: int | None = None
+
+
+@dataclass(frozen=True)
+class RuleReview:
+    """What the rules of the game said about a tracked match.
+
+    Attributes:
+        structure: Its games, tiebreaks and sets (`rules.Structure`).
+        verdicts: What was settled in each game from the endings that
+            can be relied on (`rules.Verdict`).
+        findings: Everything the rules had to say, structure first.
+        calls: Attempt number -> the winner call of every point.
+    """
+
+    structure: rules.Structure = field(default_factory=rules.Structure)
+    verdicts: tuple[rules.Verdict, ...] = ()
+    findings: tuple[rules.Finding, ...] = ()
+    calls: dict[int, WinnerCall] = field(default_factory=dict)
+
+    def to_dict(self, names: dict[str, str]) -> dict:
+        """Serialises to plain JSON-ready types.
+
+        Args:
+            names: Display name per person.
+
+        Returns:
+            The structure, the verdicts and the findings, with who the
+            people are. (Each point's call is in its own block.)
+        """
+        return {
+            "source": rules.SOURCE,
+            "people": dict(names),
+            **self.structure.to_dict(),
+            "findings": [finding.to_dict() for finding in self.findings],
+            "verdicts": [verdict.to_dict() for verdict in self.verdicts],
+        }
+
+
+def _evidence(trace: ShotTrace, config: AssembleConfig) -> str:
+    """How far a point's last result can be relied on: "strong", "weak" or "none".
+
+    Strong: a result read off a bounce or the net that was seen or
+    bridged, not a guess - or "into the net" concluded for a shot struck
+    at an end in `unseen_net_sides`, where the ball not arriving is
+    itself seen. Weak: any other result (a bounce too close to call, a
+    lone first serve taken as unreturned, "not seen to arrive" from the
+    near end). None: no result at all.
+    """
+    result = trace.fields["result"]
+    if result.value is None:
+        return "none"
+    if "result" in trace.guesses:
+        return "weak"
+    if result.provenance in _SEEN_RESULT:
+        return "strong"
+    side = trace.fields["hit_side"].value
+    return "strong" if result.value == RESULT_NET and side in config.unseen_net_sides else "weak"
+
+
+def _weak_reason(trace: ShotTrace) -> str:
+    """Why a weak reading is only a suggestion, in words."""
+    guessed = [note for note in trace.notes if note.startswith("result guessed: ")]
+    if guessed:
+        return f"the ending was read, but not surely: {guessed[-1][16:]}"
+    return (
+        f"the last shot was read as {trace.fields['result'].value} only because the ball was "
+        "not seen to arrive at the far end, where it is lost about half the time"
+    )
 
 
 def _settle_endings(
     segmentation: Segmentation,
+    structure: rules.Structure,
     spans: dict[int, tuple[int, int]],
     rows: list[RawShotRow],
     traces: list[ShotTrace],
     setup: MatchSetup,
-    config: AssembleConfig,
-) -> list[endings.GameVerdict]:
-    """Settles unseen point endings the rules of a game leave no choice about.
+    config: TrackerConfig,
+) -> RuleReview:
+    """Calls each point's winner as far as the evidence goes, and no further.
 
-    Changes, in place, the last row of every point `endings.settle_games`
-    decides: its result becomes whatever makes the decided player win (In
-    for the hitter's winner, else the error the ball most likely made),
-    tagged inferred by `endings-v1` with the reason in the trace.
+    Every point's last result is weighed (`_evidence`). The rules are
+    then run twice (`rules.settle`): once on the endings that can be
+    relied on, once with the weaker readings added. Each point gets a
+    `WinnerCall`:
+
+    * **confident** - its ending was seen (strong evidence), or the
+      rules settle it from strong endings alone *and pin its whole game
+      down*: exactly one legal reading of the game is left. (Measured
+      against the reference export on the real recording: such points
+      agreed 16 times in 20, points settled while their game still had
+      several readings 2 in 5 - so those are suggestions.) For a
+      confident rule-settled point the last row's
+      result is set, in place, to what makes that player win (In for the
+      hitter's winner, else the error the ball most likely made), tagged
+      inferred by `rules-v1` with the reason in its trace.
+    * **suggestion** - a weak reading of its own; or the rules settle it
+      in a game that is not pinned down, or only when weak readings are
+      taken as right; or at least
+      `ScoringConfig.suggest_share` of its game's legal readings give it
+      to one player. Nothing is written into its row.
+    * **unknown** - none of those.
 
     Args:
         segmentation: The attempts.
+        structure: The games and sets the rules found.
         spans: Attempt number -> (first row index, end row index).
         rows: Every emitted row.
         traces: Their traces.
         setup: For telling the host from the guest.
-        config: Supplies `ad_scoring`.
+        config: Supplies the scoring format and what counts as seen.
 
     Returns:
-        The verdict on every run of one server's points.
+        The structure, the verdict on every game, and every point's call.
     """
-    facts, last = [], {}
-    shot_of = {}
-    for attempt in segmentation.attempts:
-        if attempt.kind == EXCLUDED or attempt.fault:
-            continue
-        first, end = spans[attempt.number]
-        index = end - 1
-        last[attempt.number] = index
-        shot_of[attempt.number] = attempt.shots[-1].shot
-        hitter = _person(rows[index].player, setup)
-        if "result" in traces[index].guesses:
-            won = None
-        else:
-            winner = hitter if rows[index].result == RESULT_IN else _other_person(hitter)
-            won = winner == attempt.server
-        facts.append(endings.PointFacts(attempt.number, attempt.server, attempt.serve_zone, won))
-    verdicts = endings.settle_games(facts, config.ad_scoring)
-    servers = {f.key: f.server for f in facts}
-    for verdict in verdicts:
-        for number, server_won in verdict.settled.items():
-            index = last[number]
-            hitter = _person(rows[index].player, setup)
-            winner = servers[number] if server_won else _other_person(servers[number])
-            value = RESULT_IN if winner == hitter else _error(shot_of[number])
-            if value == RESULT_NET:
-                # They lost the point on this shot, but whether into the
-                # net or long was not seen.
-                value = None
-            rows[index] = replace(rows[index], result=value)
-            trace = traces[index]
-            fields = dict(trace.fields)
-            fields["result"] = Tagged(value, Provenance.INFERRED, 0.6, endings.SOURCE)
-            note = (
-                f"result settled by game scoring: {setup.name(winner)} must have won this point "
-                f"for its {len(verdict.keys)}-point game to add up"
+    read = reconstruct_all(list(rows), setup.host_name, **RECONSTRUCTION)
+    host_won = {point.point_number: point.point_won for point in read.points}
+    guest = _other_person(setup.host_player)
+    by_number = {attempt.number: attempt for attempt in segmentation.attempts}
+    last = {number: spans[number][1] - 1 for game in structure.games for number in game.keys}
+    strength = {n: _evidence(traces[index], config.assemble) for n, index in last.items()}
+    shown = {
+        n: setup.host_player if host_won[n] else guest
+        for n in last
+        if strength[n] != "none" and n in host_won
+    }
+    strong = {n: shown.get(n) if strength[n] == "strong" else None for n in last}
+    verdicts, findings = rules.settle(structure, strong, config.scoring, setup.host_player)
+    with_weak, _ = rules.settle(
+        structure, {n: shown.get(n) for n in last}, config.scoring, setup.host_player
+    )
+    calls: dict[int, WinnerCall] = {}
+    for verdict, weaker in zip(verdicts, with_weak):
+        what = "tiebreak" if verdict.tiebreak else "game"
+        for number in verdict.keys:
+            count = verdict.readings
+            if strong[number] is not None:
+                calls[number] = WinnerCall(
+                    CONFIDENT, strong[number], "seen", "the ending was seen", count
+                )
+            elif number in verdict.settled and count == 1:
+                winner = verdict.settled[number]
+                reason = (
+                    f"the ending was not seen; {setup.name(winner)} is the only winner the "
+                    f"rules allow for its {len(verdict.keys)}-point {what} and set, given the "
+                    "endings that were seen"
+                )
+                calls[number] = WinnerCall(CONFIDENT, winner, "rules", reason, count)
+                index = last[number]
+                hitter = _person(rows[index].player, setup)
+                value = RESULT_IN if winner == hitter else _error(by_number[number].shots[-1].shot)
+                if value == RESULT_NET:
+                    # They lost the point on this shot, but whether into
+                    # the net or long was not seen.
+                    value = None
+                rows[index] = replace(rows[index], result=value)
+                trace = traces[index]
+                fields = dict(trace.fields)
+                fields["result"] = Tagged(value, Provenance.INFERRED, 0.6, rules.SOURCE)
+                note = (
+                    f"result settled by the rules: {setup.name(winner)} must have won this "
+                    f"point for its {len(verdict.keys)}-point {what}, and the set it is in, to "
+                    "add up"
+                )
+                traces[index] = replace(trace, fields=fields, notes=trace.notes + (note,))
+            elif number in shown:
+                calls[number] = WinnerCall(
+                    SUGGESTION, shown[number], "weak_reading", _weak_reason(traces[last[number]]),
+                    count,
+                )
+            elif number in verdict.settled:
+                winner = verdict.settled[number]
+                reason = (
+                    f"{setup.name(winner)} wins it in every one of the {count} ways its {what} "
+                    "can legally have gone, but other points of that game are still open, so "
+                    "it rests on the pattern of the endings seen rather than on the game being "
+                    "pinned down"
+                )
+                calls[number] = WinnerCall(SUGGESTION, winner, "rules_partial", reason, count)
+            elif number in weaker.settled:
+                winner = weaker.settled[number]
+                reason = (
+                    f"{setup.name(winner)} is the only winner the rules allow for its {what} "
+                    "if the less certain endings in that game and set were read right"
+                )
+                calls[number] = WinnerCall(SUGGESTION, winner, "rules_on_weak", reason, count)
+            else:
+                calls[number] = _by_readings(number, verdict, setup, config.scoring, what)
+    return RuleReview(
+        structure, tuple(verdicts), structure.findings + tuple(findings), calls
+    )
+
+
+def _by_readings(
+    number: int, verdict: rules.Verdict, setup: MatchSetup, scoring, what: str
+) -> WinnerCall:
+    """A suggestion from the share of legal readings, or an unknown."""
+    total = verdict.readings
+    if number in verdict.shares and total:
+        for_a = verdict.shares[number]
+        winner, most = ("A", for_a) if for_a * 2 >= total else ("B", total - for_a)
+        if most / total >= scoring.suggest_share:
+            reason = (
+                f"the ending was not seen; {setup.name(winner)} wins it in {most} of the "
+                f"{total} ways its {what} can legally have gone - a count, not a sighting"
             )
-            traces[index] = replace(trace, fields=fields, notes=trace.notes + (note,))
-    return verdicts
+            return WinnerCall(SUGGESTION, winner, "readings", reason, total)
+    why = verdict.reason or "nothing was seen of how it ended"
+    reason = f"the ending was not seen and the rules do not settle it ({why})"
+    return WinnerCall(UNKNOWN_CALL, None, "none", reason, total)
 
 
 def _person(name: str, setup: MatchSetup) -> str:
@@ -914,6 +1185,7 @@ class TrackedMatch:
         source: What produced it.
         endings: Attempt number -> how its ending is known (see
             `point_endings`), for every attempt that is a point.
+        review: What the rules of the game said about it.
     """
 
     export: RawMatchExport
@@ -924,6 +1196,7 @@ class TrackedMatch:
     summary: dict = field(default_factory=dict)
     source: str = SOURCE
     endings: dict[int, dict] = field(default_factory=dict)
+    review: RuleReview = field(default_factory=RuleReview)
 
     def attempt_block(self, number: int) -> dict | None:
         """The `tracking` block of one serve attempt.
@@ -976,12 +1249,14 @@ class TrackedMatch:
         """The match-level `tracking` block for the staged JSON.
 
         Returns:
-            The summary, the notes and every attempt's block, JSON-ready.
+            The summary, the notes, what the rules found and every
+            attempt's block, JSON-ready.
         """
         return {
             "source": self.source,
             "summary": self.summary,
             "notes": list(self.notes),
+            "rules": self.review.to_dict(self.setup.names()),
             "attempts": [self.attempt_block(a.number) for a in self.segmentation.attempts],
         }
 
@@ -991,21 +1266,38 @@ RULES = "rules"
 UNSEEN = "unseen"
 
 
-def point_endings(traces: Sequence[ShotTrace], segmentation: Segmentation) -> dict[int, dict]:
+def point_endings(
+    traces: Sequence[ShotTrace],
+    segmentation: Segmentation,
+    review: RuleReview | None = None,
+    setup: MatchSetup | None = None,
+) -> dict[int, dict]:
     """Says, for every attempt that is a point, how its ending is known.
 
     Args:
         traces: One per emitted row, after `_settle_endings`.
         segmentation: The attempts.
+        review: The winner calls; without it every point with a result
+            is taken as seen and the rest as unknown.
+        setup: For saying whether the called player is the host; "A" is
+            taken for the host without it.
 
     Returns:
-        Attempt number -> `{"known": ..., "note": ...}`: "rules" when
-        the scoring rules left one possible winner; "seen" when the last
-        shot has a result of its own (a bounce, the net, a lone first
-        serve never served again); "unseen" when it has none - the
-        point's winner is then a placeholder. Faults and play between
-        points are left out.
+        Attempt number -> a dict with:
+
+        * `known`: "seen" (the last shot has a result of its own),
+          "rules" (the rules left one possible winner) or "unseen";
+        * `call`: "confident", "suggestion" or "unknown" - only a
+          confident call is staged as the point's winner;
+        * `host_won`: the called or suggested winner as "did the host
+          win", None when unknown;
+        * `basis`, `reason`, `readings`: see `WinnerCall`;
+        * `note`: a sentence for the reviewer.
+
+        Faults and play between points are left out.
     """
+    calls = {} if review is None else review.calls
+    host = "A" if setup is None else setup.host_player
     last = {}
     for trace in traces:
         last[trace.point_number] = trace
@@ -1013,23 +1305,38 @@ def point_endings(traces: Sequence[ShotTrace], segmentation: Segmentation) -> di
     for attempt in segmentation.attempts:
         if attempt.kind == EXCLUDED or attempt.fault:
             continue
-        trace = last[attempt.number]
-        result = trace.fields["result"]
-        if result.source == endings.SOURCE:
-            found[attempt.number] = {
-                "known": RULES,
-                "note": "The ending was not seen; the winner is the only one the game's "
-                "score allows.",
-            }
-        elif result.value is not None:
-            found[attempt.number] = {"known": SEEN, "note": ""}
+        result = last[attempt.number].fields["result"]
+        seen = result.value is not None and result.source != rules.SOURCE
+        call = calls.get(attempt.number)
+        if call is None:
+            call = WinnerCall(
+                CONFIDENT if seen else UNKNOWN_CALL, None, "seen" if seen else "none", ""
+            )
+        known = RULES if result.source == rules.SOURCE else (SEEN if seen else UNSEEN)
+        if call.call == CONFIDENT:
+            note = "" if call.basis == "seen" else (
+                "The ending was not seen; the winner is the only one the rules allow for its "
+                "game and set."
+            )
+        elif call.call == SUGGESTION:
+            note = (
+                "UNDETERMINED - who won: staged with no winner. Suggestion only: "
+                f"{call.reason}. Watch the point to decide it."
+            )
         else:
-            found[attempt.number] = {
-                "known": UNSEEN,
-                "note": "The ending was not seen and the score does not settle it: the winner "
-                "shown (the last hitter's opponent) is a placeholder, not a reading. Watch the "
-                "point to decide it.",
-            }
+            note = (
+                "UNDETERMINED - who won: staged with no winner; "
+                f"{call.reason}. Watch the point to decide it."
+            )
+        found[attempt.number] = {
+            "known": known,
+            "note": note,
+            "call": call.call,
+            "host_won": None if call.winner is None else call.winner == host,
+            "basis": call.basis,
+            "reason": call.reason,
+            "readings": call.readings,
+        }
     return found
 
 
@@ -1054,7 +1361,7 @@ def tracking_notes(
     players: PlayerTracks | None = None,
     calibration: Calibration | None = None,
     config: AssembleConfig | None = None,
-    verdicts: Sequence[endings.GameVerdict] = (),
+    review: RuleReview | None = None,
     known: dict[int, dict] | None = None,
 ) -> list[str]:
     """Informational notes on what the tracker could and could not see.
@@ -1068,7 +1375,8 @@ def tracking_notes(
         players: The player tracks, for end-swap notes.
         calibration: The calibration, for its warnings.
         config: Supplies the far-end threshold and the unknown stroke.
-        verdicts: What scoring settled about unseen endings, if checked.
+        review: What the rules of the game found and settled, if
+            checked.
         known: How each point's ending is known (`point_endings`).
 
     Returns:
@@ -1100,19 +1408,36 @@ def tracking_notes(
         )
     if counts["faults"]:
         notes.append(
-            f"{counts['faults']} serve(s) read as a first-serve fault because the same player "
-            "served again from the same side; the second serve is its own point number, as "
-            "SwingVision numbers them, and reconstruction folds the two."
+            f"{counts['faults']} serve attempt(s) were followed by the same player serving "
+            "again from the same side, so by the rules were not points of their own and are "
+            f"folded into the point that followed: {counts['faults_seen']} a fault that was "
+            f"seen (the ball in the net or out); {counts['faults_rule']} a fault by the rules "
+            "alone (nobody played on - a service let would look the same and is counted here "
+            f"as a fault); {counts['faults_unclear']} unclear - play went on, or the serve "
+            "was not seen: a fault hit back, a let or a replayed point. The unclear ones are "
+            "not counted as first-serve faults; their point's first serve is left unknown "
+            "unless a clear fault came with them."
         )
-    unseen = [n for n, ending in (known or {}).items() if ending["known"] == UNSEEN]
+    bounces = sum("bouncing the ball" in " ".join(a.reasons) for a in attempts)
+    if bounces:
+        notes.append(
+            f"{bounces} lone hit(s) before a serve at the camera's end were taken for the "
+            "server bouncing the ball or walking in with it, not for first-serve faults: the "
+            "stroke was not seen struck as a serve."
+        )
+    unseen = [n for n, ending in (known or {}).items() if ending["call"] != CONFIDENT]
     if unseen:
         shown = ", ".join(str(n) for n in unseen[:20]) + (" and more" if len(unseen) > 20 else "")
+        suggested = sum(known[n]["call"] == SUGGESTION for n in unseen)
         notes.insert(
             1,
-            f"UNDETERMINED - who won {len(unseen)} of {len(known)} points: their last shot's "
-            "landing was not seen and the game's score does not settle it. Each is staged as "
-            "lost by its last hitter only because a point must have a winner - a placeholder, "
-            f"not a reading (point numbers {shown}). Why: the ball is lost over the far court "
+            f"UNDETERMINED - who won {len(unseen)} of {len(known)} points: their ending was not "
+            "seen surely enough to call, and the rules of the game do not settle it. They are "
+            "staged with NO winner and no ending type - nothing is filled in for them - and "
+            f"need a person to choose in review. {suggested} of them carry a suggestion with "
+            f"its reason; {len(unseen) - suggested} have none (point numbers {shown}). Why: "
+            "the ball is lost over "
+            "the far court "
             "and whenever it stops moving, so a ball into the net and a winner past the other "
             "player look the same - the track just ends. What would resolve it: watching those "
             "points in review; a learned ball model; a camera placed higher and centred behind "
@@ -1156,18 +1481,7 @@ def tracking_notes(
             f"{guessed_results} of {len(playing)} shot results were guessed from context, not "
             "seen; each says why in its trace."
         )
-    settled = sum(len(v.settled) for v in verdicts)
-    if settled:
-        notes.append(
-            f"{settled} of those unseen point endings were settled by the scoring rules: the "
-            "only way their game adds up."
-        )
-    broken = [v for v in verdicts if "missing" in v.reason or "no way" in v.reason]
-    if broken:
-        notes.append(
-            f"{len(broken)} game(s) do not add up as tracked - a point was probably missed or "
-            "an extra one found - so their unseen endings stay guesses."
-        )
+    notes.extend(_rule_notes(review or RuleReview()))
     unclear = [t for t in playing if "stroke" in t.guesses]
     if unclear:
         named = ", ".join(f"point {t.point_number} shot {t.shot_number}" for t in unclear[:15])
@@ -1193,15 +1507,70 @@ def tracking_notes(
     return notes
 
 
+def _rule_notes(review: RuleReview, most: int = 12) -> list[str]:
+    """The notes on what the rules of the game settled, found and could not say."""
+    notes = []
+    verdicts, structure = review.verdicts, review.structure
+    settled = sum(call.basis == "rules" for call in review.calls.values())
+    if settled:
+        notes.append(
+            f"{settled} unseen point ending(s) were settled by the rules of the game and are "
+            "staged with that winner: the only one their game, pinned down to a single legal "
+            "reading, and their set allow"
+            + (", given the score that was entered." if structure.entered_used else ".")
+        )
+    loose = [v for v in verdicts if v.shares]
+    if loose:
+        notes.append(
+            f"{sum(len(v.shares) for v in loose)} unseen ending(s) in {len(loose)} "
+            "game(s) have more than one legal reading (between "
+            f"{min(v.readings for v in loose)} and {max(v.readings for v in loose)} per game): "
+            "the rules narrow them and do not decide them."
+        )
+    broken = [v for v in verdicts if v.readings == 0]
+    if broken:
+        notes.append(
+            f"{len(broken)} game(s) do not add up as tracked - a point was missed, an extra one "
+            "found, or a winner that was seen is wrong - so their unseen endings stay guesses."
+        )
+    if structure.dropped:
+        notes.append(
+            f"{len(structure.dropped)} stretch(es) first read as points were taken out by the "
+            "rules of the game (a single point served from the other end inside a game, or "
+            "one that does not fit a tiebreak's rotation): they are listed with play between "
+            "points, each with its reason."
+        )
+    if structure.servers:
+        notes.append(
+            f"{len(structure.servers)} point(s) had their server set by the rules: a game has "
+            "one server, and the serving sides show the point belongs to its game."
+        )
+    texts = [finding.text for finding in review.findings]
+    texts = [text for text in texts if text.startswith("UNDETERMINED")] + [
+        text
+        for finding, text in zip(review.findings, texts)
+        if not text.startswith("UNDETERMINED")
+        and finding.kind in (rules.SERVE_ORDER, rules.ENDS)
+    ]
+    notes.extend(texts[:most])
+    if len(texts) > most:
+        notes.append(
+            f"{len(texts) - most} more thing(s) the rules found are in the tracking block."
+        )
+    return notes
+
+
 def _summary(
     traces: Sequence[ShotTrace],
     segmentation: Segmentation,
     players: PlayerTracks | None,
     calibration: Calibration | None,
-    verdicts: Sequence[endings.GameVerdict] = (),
+    review: RuleReview | None = None,
 ) -> dict:
     """The match-level numbers of the `tracking` block."""
     events = segmentation.events
+    review = review or RuleReview()
+    verdicts = review.verdicts
     names = sorted({name for t in traces for name in t.fields})
     stroke_sources = sorted({s.stroke.source for s in segmentation.labels if s.stroke.source})
     return {
@@ -1213,7 +1582,18 @@ def _summary(
             "result": sum("result" in t.guesses for t in traces),
             "stroke": sum("stroke" in t.guesses for t in traces),
             "serve_row": sum("serve_row" in t.guesses for t in traces),
-            "settled_by_scoring": sum(len(v.settled) for v in verdicts),
+            "settled_by_scoring": sum(c.basis == "rules" for c in review.calls.values()),
+        },
+        "rules": {
+            "games": len(review.structure.games),
+            "sets": len(review.structure.sets),
+            "entered_score_used": review.structure.entered_used,
+            "dropped": len(review.structure.dropped),
+            "servers_corrected": len(review.structure.servers),
+            "settled": sum(call.basis == "rules" for call in review.calls.values()),
+            "undetermined": sum(call.call != CONFIDENT for call in review.calls.values()),
+            "games_that_do_not_add_up": sum(v.readings == 0 for v in verdicts),
+            "findings": len(review.findings),
         },
         "provenance": {
             name: provenance_counts(t.fields[name].provenance for t in traces if name in t.fields)
@@ -1225,7 +1605,7 @@ def _summary(
             "strokes": stroke_sources,
             "players": None if players is None else players.source,
             "segment": segmentation.source,
-            "endings": endings.SOURCE,
+            "rules": rules.SOURCE,
             "assemble": SOURCE,
         },
         "calibration": None if calibration is None else calibration.quality.to_dict(),
@@ -1274,6 +1654,10 @@ def assemble(
         players,
         audio,
     )
+    structure = rules.build_structure(
+        _rule_points(segmentation), config.scoring, setup.score, setup.names()
+    )
+    segmentation = _apply_structure(segmentation, structure, config)
     rows, traces = [], []
     spans = {}
     for attempt in segmentation.attempts:
@@ -1287,18 +1671,22 @@ def assemble(
             rows.append(row)
             traces.append(trace)
         spans[attempt.number] = (begin, len(rows))
-    verdicts = _settle_endings(segmentation, spans, rows, traces, setup, config.assemble)
+    review = _settle_endings(segmentation, structure, spans, rows, traces, setup, config)
     export = RawMatchExport(settings=setup.settings(), shots=rows)
-    known = point_endings(traces, segmentation)
+    known = point_endings(traces, segmentation, review, setup)
     notes = tracking_notes(
-        traces, segmentation, players, calibration, config.assemble, verdicts, known
+        traces, segmentation, players, calibration, config.assemble, review, known
     )
-    summary = _summary(traces, segmentation, players, calibration, verdicts)
+    summary = _summary(traces, segmentation, players, calibration, review)
     summary["endings"] = {
         name: sum(ending["known"] == name for ending in known.values())
         for name in (SEEN, RULES, UNSEEN)
     }
+    summary["calls"] = {
+        name: sum(ending["call"] == name for ending in known.values()) for name in CALLS
+    }
     logger.info("Assembled %d shot rows in %d attempts", len(rows), len(segmentation.attempts))
     return TrackedMatch(
-        export, segmentation, tuple(traces), setup, tuple(notes), summary, endings=known
+        export, segmentation, tuple(traces), setup, tuple(notes), summary, endings=known,
+        review=review,
     )

@@ -257,6 +257,41 @@ def estimate_clock_offset(
     return best[0], best[1]
 
 
+CONFIDENT = "confident"
+SUGGESTION = "suggestion"
+UNKNOWN = "unknown"
+
+
+def winner_calls(record) -> dict[int, dict]:
+    """Reads each staged tracker point's winner call.
+
+    The tracker stages a winner only where it is confident; a likely
+    winner it is not confident of is a suggestion, and the rest are
+    unknown (`assemble.WinnerCall`). Scoring must keep the three apart:
+    the rows alone cannot, because reconstruction gives every point a
+    winner.
+
+    Args:
+        record: A `swingvision_import.records.MatchRecord`.
+
+    Returns:
+        source_point_number -> `{"call", "host_won"}` (`host_won` the
+        called or suggested winner, None when unknown) for every point
+        whose block carries a call; empty for a match staged before
+        calls existed, or not staged by the tracker.
+    """
+    found = {}
+    for set_record in record.sets:
+        for point in set_record.points:
+            ending = (point.tracking or {}).get("ending") or {}
+            if ending.get("call") and point.source_point_number is not None:
+                found[point.source_point_number] = {
+                    "call": ending["call"],
+                    "host_won": ending.get("host_won"),
+                }
+    return found
+
+
 def _point_facts(point_number: int, rows: list[RawShotRow], host: str) -> tuple[bool, bool]:
     """(the host served, the host won) for a point, by one rule for both sources."""
     point = reconstruct.reconstruct_point(point_number, rows, host)
@@ -304,6 +339,9 @@ class ShotComparison:
             the same person - host or guest - as the server. The server's
             *end* can agree while this does not: that is a missed change
             of ends.
+        winner / host_won are counted over the points the tracker
+            called with confidence when its calls are given (see
+            `winner_calls`), and over every paired serve otherwise.
         host_won: Points (paired by their serve) where both say the same
             thing about whether the host won. `winner` compares "the
             server won", which a host/guest mix-up leaves untouched; this
@@ -448,6 +486,7 @@ def compare_shots(
     serve_tolerance: float = 0.3,
     window: tuple[float, float] | None = None,
     confidence: Mapping[tuple[int, int], float] | None = None,
+    calls: Mapping[int, Mapping] | None = None,
 ) -> ShotComparison:
     """Scores tracker shot rows against a reference export's.
 
@@ -466,6 +505,10 @@ def compare_shots(
             tracker's own span when None.
         confidence: (point, shot) -> the tracker's hit confidence, for the
             calibration table; omitted when None.
+        calls: The tracker's winner calls (`winner_calls`). When given,
+            who won is scored only over the points it called with
+            confidence - the rows give every point a winner, called or
+            not.
 
     Returns:
         The comparison.
@@ -528,15 +571,19 @@ def compare_shots(
     server_ok = sum(
         ref[ref_serves[a]].hit_side == ours[our_serves[b]].hit_side for a, b in serve_pairs
     )
-    winner_ok = identity_ok = host_ok = 0
+    winner_ok = identity_ok = host_ok = called = 0
     ref_points = reconstruct.group_shots_by_point(ref)
     our_points = reconstruct.group_shots_by_point(ours)
     for a, b in serve_pairs:
         ref_row, our_row = ref[ref_serves[a]], ours[our_serves[b]]
         mine = _point_facts(ref_row.point_number, ref_points[ref_row.point_number], reference_host)
         theirs = _point_facts(our_row.point_number, our_points[our_row.point_number], tracker_host)
-        winner_ok += (mine[0] == mine[1]) == (theirs[0] == theirs[1])
         identity_ok += mine[0] == theirs[0]
+        call = (calls or {}).get(our_row.point_number, {}).get("call")
+        if calls is not None and call != CONFIDENT:
+            continue
+        called += 1
+        winner_ok += (mine[0] == mine[1]) == (theirs[0] == theirs[1])
         host_ok += mine[1] == theirs[1]
     our_sides: dict[str, list[int]] = defaultdict(lambda: [0, 0])
     for j, row in enumerate(ours):
@@ -564,7 +611,7 @@ def compare_shots(
         shot_type=Ratio(role_ok, role_n),
         serve_recall=Ratio(len(serve_pairs), len(ref_serves)),
         server_side=Ratio(server_ok, len(serve_pairs)),
-        winner=Ratio(winner_ok, len(serve_pairs)),
+        winner=Ratio(winner_ok, called),
         bounce_error_m=Distribution.of(bounce),
         bounce_error_by_half={half: Distribution.of(v) for half, v in bounce_half.items()},
         speed_difference_mph=Distribution.of(speed),
@@ -573,7 +620,7 @@ def compare_shots(
         notes=tuple(notes),
         precision_by_side={side: Ratio(*tally) for side, tally in our_sides.items()},
         server_identity=Ratio(identity_ok, len(serve_pairs)),
-        host_won=Ratio(host_ok, len(serve_pairs)),
+        host_won=Ratio(host_ok, called),
     )
 
 
@@ -582,7 +629,7 @@ def compare_shots(
 # --------------------------------------------------------------------------
 
 # How `pipeline.TrackerPipeline` reconstructs the tracker's own rows.
-TRACKER_RULES = {"fold_chains": True, "boundaries": "serve"}
+TRACKER_RULES = {"fold_chains": True, "boundaries": "serve", "trust_serve_labels": True}
 
 ONE_TO_ONE = "one_to_one"
 MISSED = "missed"
@@ -604,21 +651,34 @@ class PointSpan:
             fault's serve when there is one.
         end: Its last shot's time.
         host_serving: Whether the host served it.
-        host_won: Whether the host won it.
+        host_won: Whether the host won it; None for a tracker point the
+            tracker did not call with confidence.
+        call: The tracker's winner call for it ("confident",
+            "suggestion", "unknown"); None for a reference point, or
+            when no calls were given.
+        suggested: For a suggestion, whether the host is the suggested
+            winner.
         server_side: The end the serve was struck from, or None.
         shots: Shot rows in it (the folded fault's not counted).
         fault_number: The (earliest) folded first-serve fault's point number,
             or None.
+        zone: The side it was served from, "deuce" or "ad", or None.
+        attempts: Serve attempts it took - 1, or more when earlier
+            attempts were folded into it.
     """
 
     number: int
     start: float
     end: float
     host_serving: bool
-    host_won: bool
+    host_won: bool | None
     server_side: str | None
     shots: int
     fault_number: int | None = None
+    zone: str | None = None
+    attempts: int = 1
+    call: str | None = None
+    suggested: bool | None = None
 
     def to_dict(self) -> dict:
         """Serialises to plain JSON-ready types.
@@ -642,7 +702,11 @@ def set_scores(result: reconstruct.ReconstructionResult) -> list[tuple[int, int]
 
 
 def point_spans(
-    rows: Sequence[RawShotRow], host: str, offset: float = 0.0, tracker: bool = False
+    rows: Sequence[RawShotRow],
+    host: str,
+    offset: float = 0.0,
+    tracker: bool = False,
+    calls: Mapping[int, Mapping] | None = None,
 ) -> tuple[list[PointSpan], reconstruct.ReconstructionResult]:
     """Reconstructs rows into points and places each in time.
 
@@ -652,6 +716,8 @@ def point_spans(
         offset: Added to every time (the reference's clock offset).
         tracker: True for the tracker's rows, which are reconstructed as
             `pipeline.TrackerPipeline` stages them (`TRACKER_RULES`).
+        calls: The tracker's winner calls (`winner_calls`). When given,
+            a point not called with confidence has no `host_won`.
 
     Returns:
         (the points in time order, the reconstruction they came from).
@@ -666,21 +732,29 @@ def point_spans(
         shots = grouped[point.point_number]
         at = played.index(point.point_number)
         fault = None
+        attempts = 1
         while at and played[at - 1] in merged:
             at -= 1
             fault = played[at]
+            attempts += 1
         first = shots[0] if fault is None else grouped[fault][0]
         serve = next((s for s in shots if s.shot_type in _SERVE_TYPES), None)
+        call = None if calls is None else calls.get(point.point_number, {})
+        tier = None if call is None else call.get("call", UNKNOWN)
         spans.append(
             PointSpan(
                 number=point.point_number,
                 start=first.video_time + offset,
                 end=shots[-1].video_time + offset,
                 host_serving=point.is_serving,
-                host_won=point.point_won,
+                host_won=point.point_won if tier in (None, CONFIDENT) else None,
+                call=tier,
+                suggested=call.get("host_won") if tier == SUGGESTION else None,
                 server_side=None if serve is None else serve.hit_side,
                 shots=len(shots),
                 fault_number=fault,
+                zone=None if serve is None else serve.hit_zone,
+                attempts=attempts,
             )
         )
     return sorted(spans, key=lambda span: span.start), result
@@ -759,7 +833,15 @@ class PointComparison:
         server_identity: One-to-one points where both name the same
             person (host or guest) as server.
         host_won: One-to-one points where both say the same about whether
-            the host won.
+            the host won - over the points the tracker called with
+            confidence, when its calls are given.
+        suggested: One-to-one points the tracker only has a suggestion
+            for, where the suggestion and the reference agree.
+        unknown: One-to-one points the tracker has no winner and no
+            suggestion for.
+        staged_sets: Whether `tracker_sets` is the staged score (given
+            by the caller) rather than one replayed from the rows, which
+            would count every uncalled point for somebody.
         server_won: The same about whether the server won - untouched by
             a host/guest mix-up, so read it beside `host_won`.
         reference_sets: The reference's reconstructed set scores.
@@ -778,6 +860,9 @@ class PointComparison:
     reference_sets: list[tuple[int, int]]
     tracker_sets: list[tuple[int, int]]
     table: list[dict]
+    suggested: Ratio = Ratio(0, 0)
+    unknown: int = 0
+    staged_sets: bool = False
 
     def to_dict(self) -> dict:
         """Serialises to plain JSON-ready types.
@@ -786,7 +871,7 @@ class PointComparison:
             Every field.
         """
         out = dict(self.__dict__)
-        for name in ("server_end", "server_identity", "host_won", "server_won"):
+        for name in ("server_end", "server_identity", "host_won", "server_won", "suggested"):
             out[name] = out[name].to_dict()
         out["groups"] = {name: list(counts) for name, counts in self.groups.items()}
         out["reference_sets"] = [list(score) for score in self.reference_sets]
@@ -815,10 +900,13 @@ class PointComparison:
             "On the one-to-one points (agreement with a weak reference, not accuracy):",
             f"  server end       {self.server_end}",
             f"  server is host   {self.server_identity}",
-            f"  host won point   {self.host_won}",
-            f"  server won point {self.server_won}",
+            f"  host won point   {self.host_won}  (points the tracker called)",
+            f"  server won point {self.server_won}  (the same points)",
+            f"  suggestions      {self.suggested}  (a suggested winner, not staged)",
+            f"  no winner given  {self.unknown} point(s)",
             f"Set scores (host first): reference {score(self.reference_sets)}; "
-            f"tracker {score(self.tracker_sets)}.",
+            f"tracker {score(self.tracker_sets)}"
+            + (" (as staged)." if self.staged_sets else " (from its rows)."),
         ]
         return out
 
@@ -832,6 +920,8 @@ def compare_points(
     clock_offset: float,
     window: tuple[float, float] | None = None,
     pad: float = 0.75,
+    calls: Mapping[int, Mapping] | None = None,
+    staged_sets: Sequence[tuple[int, int]] | None = None,
 ) -> PointComparison:
     """Lines the tracker's points up with a reference export's.
 
@@ -845,6 +935,10 @@ def compare_points(
         window: (start, end) on the video clock; everything when None.
         pad: Seconds each point's span is grown by before overlap is
             tested.
+        calls: The tracker's winner calls (`winner_calls`); when given,
+            confident calls, suggestions and unknowns are scored apart.
+        staged_sets: The staged set scores, shown instead of a score
+            replayed from the rows.
 
     Returns:
         The comparison, with a row per group of overlapping points.
@@ -854,10 +948,10 @@ def compare_points(
         in_window(reference, start, end, clock_offset), reference_host, clock_offset
     )
     ours, our_result = point_spans(
-        in_window(tracker, start, end, 0.0), tracker_host, tracker=True
+        in_window(tracker, start, end, 0.0), tracker_host, tracker=True, calls=calls
     )
     counts = {name: [0, 0, 0] for name in ALIGNMENTS}
-    end_ok = identity_ok = host_ok = server_ok = 0
+    end_ok = identity_ok = host_ok = server_ok = called = hinted = hint_ok = unknown = 0
     table = []
     for category, refs, mine in align_points(ref, ours, pad):
         tally = counts[category]
@@ -875,8 +969,15 @@ def compare_points(
             a, b = ref[refs[0]], ours[mine[0]]
             end_ok += a.server_side == b.server_side
             identity_ok += a.host_serving == b.host_serving
-            host_ok += a.host_won == b.host_won
-            server_ok += (a.host_serving == a.host_won) == (b.host_serving == b.host_won)
+            if b.call == SUGGESTION:
+                hinted += 1
+                hint_ok += a.host_won == b.suggested
+            elif b.host_won is None:
+                unknown += 1
+            else:
+                called += 1
+                host_ok += a.host_won == b.host_won
+                server_ok += (a.host_serving == a.host_won) == (b.host_serving == b.host_won)
     paired = counts[ONE_TO_ONE][0]
     return PointComparison(
         reference_points=len(ref),
@@ -884,11 +985,14 @@ def compare_points(
         groups={name: tuple(tally) for name, tally in counts.items()},
         server_end=Ratio(end_ok, paired),
         server_identity=Ratio(identity_ok, paired),
-        host_won=Ratio(host_ok, paired),
-        server_won=Ratio(server_ok, paired),
+        host_won=Ratio(host_ok, called),
+        server_won=Ratio(server_ok, called),
         reference_sets=set_scores(ref_result),
-        tracker_sets=set_scores(our_result),
+        tracker_sets=set_scores(our_result) if staged_sets is None else list(staged_sets),
         table=table,
+        suggested=Ratio(hint_ok, hinted),
+        unknown=unknown,
+        staged_sets=staged_sets is not None,
     )
 
 
@@ -916,10 +1020,21 @@ class FootageComparison:
         server: Found points, with a labelled server, where the tracker
             names the same server.
         host_won: Found points, with a labelled winner, where it names
-            the same winner.
+            the same winner - over the points it called with confidence,
+            when its calls are given.
+        suggested: The same for points it only has a suggestion for.
+        unknown_winner: Found points with a labelled winner for which it
+            has neither.
         ends: Labelled stretches between points where the tracker's
             count of changes of ends (odd or even) matches whether the
             players changed ends.
+        side: Found points, with a labelled serving side, where the
+            tracker names the same side.
+        attempts: Found points, with a labelled number of serve
+            attempts (a fault or a let before the serve that was played
+            makes two), where the tracker has the same number.
+        games: Labelled games (a stretch one player served, with its
+            number of points) where the tracker has that many points.
         rows: One row per label with what the tracker had there.
         notes: Plain caveats.
     """
@@ -935,6 +1050,11 @@ class FootageComparison:
     ends: Ratio
     rows: list[dict] = field(default_factory=list)
     notes: tuple[str, ...] = ()
+    side: Ratio = Ratio(0, 0)
+    attempts: Ratio = Ratio(0, 0)
+    games: Ratio = Ratio(0, 0)
+    suggested: Ratio = Ratio(0, 0)
+    unknown_winner: int = 0
 
     def to_dict(self) -> dict:
         """Serialises to plain JSON-ready types.
@@ -964,8 +1084,13 @@ class FootageComparison:
             f"  real points split in two or more {self.points_split}",
             f"  non-points left out              {self.non_points_clean}",
             f"  server                           {self.server}",
-            f"  host won point                   {self.host_won}",
+            f"  host won point (called)          {self.host_won}",
+            f"  host won point (suggested only)  {self.suggested}",
+            f"  host won point (no winner given) {self.unknown_winner} point(s)",
             f"  changes of ends                  {self.ends}",
+            f"  serving side                     {self.side}",
+            f"  serve attempts in the point      {self.attempts}",
+            f"  points in a game                 {self.games}",
         ]
         out.extend(f"Note: {note}" for note in self.notes)
         return out
@@ -978,17 +1103,23 @@ def compare_footage(
     swap_times: Sequence[float] = (),
     pad: float = 0.75,
     window: tuple[float, float] | None = None,
+    calls: Mapping[int, Mapping] | None = None,
 ) -> FootageComparison:
     """Scores the tracker against labels made by looking at the footage.
 
     `labels` is a JSON-shaped mapping on the **video's own clock**:
 
     * `"points"`: a list of `{"start", "end", "real", "server",
-      "host_won", "note"}`. `real` false marks a stretch that is not a
-      point. `server` is "host" or "guest"; it and `host_won` may be
-      null or absent when the footage did not show them.
+      "host_won", "side", "attempts", "note"}`. `real` false marks a
+      stretch that is not a point. `server` is "host" or "guest";
+      `side` is "deuce" or "ad", the side served from; `attempts` is
+      how many serve attempts the point took (2 for a fault or a let
+      and then the serve that was played). Each may be null or absent
+      when the footage did not show it.
     * `"ends"`: a list of `{"start", "end", "changed"}` - a stretch
       between points and whether the players changed ends in it.
+    * `"games"`: a list of `{"start", "end", "points"}` - a stretch one
+      player served and how many points it had, counted on the footage.
 
     Args:
         labels: The labels.
@@ -998,11 +1129,13 @@ def compare_footage(
         pad: Seconds each span is grown by before overlap is tested.
         window: (start, end) the tracker covered; a label not wholly
             inside it is left out rather than scored as missed.
+        calls: The tracker's winner calls (`winner_calls`); when given,
+            confident calls, suggestions and unknowns are scored apart.
 
     Returns:
         The comparison.
     """
-    ours, _ = point_spans(tracker, tracker_host, tracker=True)
+    ours, _ = point_spans(tracker, tracker_host, tracker=True, calls=calls)
 
     def covered(label: Mapping) -> bool:
         """Whether a label lies in the stretch that was tracked."""
@@ -1011,7 +1144,7 @@ def compare_footage(
         )
 
     found = missed = split = clean = server_ok = server_n = won_ok = won_n = 0
-    real = fake = 0
+    real = fake = side_ok = side_n = tries_ok = tries_n = hint_ok = hint_n = unknown = 0
     rows = []
     for label in filter(covered, labels.get("points") or []):
         low, high = float(label["start"]) - pad, float(label["end"]) + pad
@@ -1030,9 +1163,27 @@ def compare_footage(
         if label.get("server") in ("host", "guest"):
             server_n += 1
             server_ok += inside[0].host_serving == (label["server"] == "host")
-        if label.get("host_won") is not None:
+        if label.get("host_won") is not None and inside[0].call == SUGGESTION:
+            hint_n += 1
+            hint_ok += inside[0].suggested == bool(label["host_won"])
+        elif label.get("host_won") is not None and inside[0].host_won is None:
+            unknown += 1
+        elif label.get("host_won") is not None:
             won_n += 1
             won_ok += inside[0].host_won == bool(label["host_won"])
+        if label.get("side") in ("deuce", "ad"):
+            side_n += 1
+            side_ok += inside[0].zone == label["side"]
+        if label.get("attempts") is not None:
+            tries_n += 1
+            tries_ok += inside[0].attempts == int(label["attempts"])
+    games = list(filter(covered, labels.get("games") or []))
+    games_ok = 0
+    for label in games:
+        low, high = float(label["start"]) - pad, float(label["end"]) + pad
+        counted = sum(low <= span.start <= high for span in ours)
+        games_ok += counted == int(label["points"])
+        rows.append({**label, "tracker_points": counted})
     ends = list(filter(covered, labels.get("ends") or []))
     ends_ok = 0
     for label in ends:
@@ -1041,9 +1192,10 @@ def compare_footage(
         ends_ok += agrees
         rows.append({**label, "tracker_swaps": swaps, "agrees": agrees})
     notes = []
-    if real + fake + len(ends) < 30:
+    if real + fake + len(ends) + len(games) < 30:
         notes.append(
-            f"Only {real + fake + len(ends)} label(s): a sample of the footage, not the match."
+            f"Only {real + fake + len(ends) + len(games)} label(s): a sample of the footage, "
+            "not the match."
         )
     return FootageComparison(
         labelled_points=real,
@@ -1057,6 +1209,11 @@ def compare_footage(
         ends=Ratio(ends_ok, len(ends)),
         rows=rows,
         notes=tuple(notes),
+        side=Ratio(side_ok, side_n),
+        attempts=Ratio(tries_ok, tries_n),
+        games=Ratio(games_ok, len(games)),
+        suggested=Ratio(hint_ok, hint_n),
+        unknown_winner=unknown,
     )
 
 
@@ -1069,10 +1226,14 @@ class ConfirmedComparison:
             "human").
         traced_points: Of those, points whose tracker guess could be
             recovered from the staged shot rows.
-        point_won: Points where the tracker's guess of who won agrees.
-        end_type: Points where its `point_end_type` agrees.
-        end_type_pairs: "tracker->confirmed" counts.
+        point_won: Points the tracker called with confidence where its
+            winner agrees.
+        end_type: The same points where its `point_end_type` agrees.
+        end_type_pairs: "tracker->confirmed" counts, over those points.
         notes: Plain caveats.
+        suggested: Points it only had a suggestion for, where the
+            suggested winner agrees.
+        unknown: Points it staged with no winner and no suggestion.
     """
 
     confirmed_points: int
@@ -1081,6 +1242,8 @@ class ConfirmedComparison:
     end_type: Ratio
     end_type_pairs: dict[str, int] = field(default_factory=dict)
     notes: tuple[str, ...] = ()
+    suggested: Ratio = Ratio(0, 0)
+    unknown: int = 0
 
     def to_dict(self) -> dict:
         """Serialises to plain JSON-ready types.
@@ -1095,6 +1258,8 @@ class ConfirmedComparison:
             "end_type": self.end_type.to_dict(),
             "end_type_pairs": dict(self.end_type_pairs),
             "notes": list(self.notes),
+            "suggested": self.suggested.to_dict(),
+            "unknown": self.unknown,
         }
 
     def lines(self) -> list[str]:
@@ -1107,8 +1272,10 @@ class ConfirmedComparison:
             f"Against the reviewer's confirmations (human judgements): {self.confirmed_points} "
             f"point(s) confirmed by a person, {self.traced_points} traceable to the tracker's "
             "guess.",
-            f"  who won          {self.point_won}",
+            f"  who won          {self.point_won}  (points the tracker called)",
             f"  how it ended     {self.end_type}",
+            f"  suggestions      {self.suggested}  (a suggested winner, not staged)",
+            f"  no winner given  {self.unknown} point(s)",
         ]
         if self.end_type_pairs:
             shown = ", ".join(f"{k} {v}" for k, v in sorted(self.end_type_pairs.items()))
@@ -1152,16 +1319,25 @@ def compare_confirmed(record) -> ConfirmedComparison:
         }
     elif record.tracking is None:
         notes.append("This match was not staged by the tracker: there is no guess to compare.")
-    won_ok = end_ok = traced = 0
+    won_ok = end_ok = traced = called = hinted = hint_ok = unknown = 0
     pairs: Counter = Counter()
     for point in confirmed:
         guess = guesses.get(point.source_point_number)
         if guess is None:
             continue
         traced += 1
-        won_ok += guess.point_won == point.point_won
-        end_ok += guess.point_end_type == point.point_end_type
-        pairs[f"{guess.point_end_type}->{point.point_end_type}"] += 1
+        ending = (point.tracking or {}).get("ending") or {}
+        tier = ending.get("call", CONFIDENT)
+        if tier == SUGGESTION:
+            hinted += 1
+            hint_ok += ending.get("host_won") == point.point_won
+        elif tier == UNKNOWN:
+            unknown += 1
+        else:
+            called += 1
+            won_ok += guess.point_won == point.point_won
+            end_ok += guess.point_end_type == point.point_end_type
+            pairs[f"{guess.point_end_type}->{point.point_end_type}"] += 1
     if confirmed and traced < len(confirmed):
         notes.append(
             f"{len(confirmed) - traced} confirmed point(s) could not be traced to a tracker guess."
@@ -1169,10 +1345,12 @@ def compare_confirmed(record) -> ConfirmedComparison:
     return ConfirmedComparison(
         confirmed_points=len(confirmed),
         traced_points=traced,
-        point_won=Ratio(won_ok, traced),
-        end_type=Ratio(end_ok, traced),
+        point_won=Ratio(won_ok, called),
+        end_type=Ratio(end_ok, called),
         end_type_pairs=dict(pairs),
         notes=tuple(notes),
+        suggested=Ratio(hint_ok, hinted),
+        unknown=unknown,
     )
 
 

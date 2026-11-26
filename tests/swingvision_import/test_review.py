@@ -302,3 +302,42 @@ def test_a_record_staged_before_this_change_adopts_its_file(tmp_path):
 
     assert saved == legacy
     assert list(tmp_path.glob("*.json")) == [legacy]
+
+
+def test_a_point_with_no_winner_is_unresolved_whatever_its_flag_says():
+    from swingvision_import.review import retally_sets
+
+    record = _sample_record(needs_review=False)
+    point = record.sets[0].points[0]
+    point.point_won = None
+    point.point_end_type = None
+    assert unresolved_flags(record) == [
+        "set 1 game 1 point 1: who won is not known - a person has to choose"
+    ]
+    point.point_won = True  # half filled in is still not known
+    assert len(unresolved_flags(record)) == 1
+    # A SwingVision import has no tracked score block: its sets are left alone.
+    untouched = _sample_record(needs_review=False)
+    assert retally_sets(untouched).sets[0].games_won == 6
+
+
+def test_a_tracked_matchs_games_are_counted_again_from_its_points():
+    from swingvision_import.review import retally_sets
+
+    def game(number, *won):
+        return [
+            PointRecord(number, n, True, w, "winner" if w else "unforced_error")
+            for n, w in enumerate(won, start=1)
+        ]
+
+    points = game(1, True, True, True, True) + game(2, False, False, False, False)
+    points += game(3, True, False, True, False, False, True)  # level: the last point decides
+    known = SetRecord(1, 1, 0, points=list(points))
+    entered = SetRecord(2, 6, 2, points=list(points))
+    record = MatchRecord(date="2026-08-06", opponent="Alex", result="W", sets=[known, entered])
+    record.tracking = {
+        "score": {"sets": [{"source": "known_winners"}, {"source": "entered"}]}
+    }
+    retally_sets(record)
+    assert (known.games_won, known.games_lost) == (2, 1)
+    assert (entered.games_won, entered.games_lost) == (6, 2)  # as the user entered it

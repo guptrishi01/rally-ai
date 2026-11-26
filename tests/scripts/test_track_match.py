@@ -184,3 +184,36 @@ def test_progress_lines_before_anything_was_timed():
     line = track_match.format_progress(TrackingProgress("opening", message="Reading."))
     assert line == "[opening] Reading."
     assert track_match._clock(None) == "?"
+
+
+def test_the_scoring_format_and_the_entered_score_reach_the_pipeline(video, fake):
+    from tracking.rules import EnteredSet
+
+    args = ["--score", "7-6(2), 6-2", "--no-ad", "--match-tiebreak", "--tiebreak-at", "none",
+            "--games-per-set", "4", "--tiebreak-points", "5", "--match-tiebreak-points", "8",
+            "--best-of", "5"]
+    assert track_match.main([str(video), *BASE, *args]) == 0
+    _, setup, _ = fake.calls[0]
+    assert setup.score == (EnteredSet(7, 6, 2), EnteredSet(6, 2))
+
+
+def test_the_scoring_format_is_built_from_the_options():
+    args = ["--no-ad", "--match-tiebreak", "--tiebreak-at", "none", "--games-per-set", "4",
+            "--tiebreak-points", "5", "--match-tiebreak-points", "8", "--best-of", "5"]
+    parsed = track_match.build_parser().parse_args(["v.mp4", *BASE, *args])
+    scoring = track_match.build_pipeline(parsed).config.scoring
+    assert (scoring.ad_scoring, scoring.match_tiebreak, scoring.tiebreak_at) == (False, True, None)
+    assert (scoring.games_per_set, scoring.tiebreak_points) == (4, 5)
+    assert (scoring.match_tiebreak_points, scoring.best_of) == (8, 5)
+    plain = track_match.build_parser().parse_args(["v.mp4", *BASE, "--tiebreak-at", "5"])
+    standard = track_match.build_pipeline(plain).config.scoring
+    assert standard.ad_scoring and standard.tiebreak_at == 5 and plain.score == ()
+
+
+@pytest.mark.parametrize(
+    "extra", [["--score", "six-four"], ["--tiebreak-at", "never"], ["--best-of", "2"]]
+)
+def test_a_scoring_answer_that_makes_no_sense_is_refused(video, extra, tmp_path):
+    with pytest.raises(SystemExit) as caught:
+        track_match.main([str(video), *BASE, *extra, "--pending-dir", str(tmp_path / "p")])
+    assert caught.value.code == 2

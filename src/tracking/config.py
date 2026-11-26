@@ -772,6 +772,26 @@ class SegmentConfig:
             fault 20.8s before its second serve went unfolded.
         second_serve_unzoned_seconds: The same when either serving side is
             unknown - shorter, since only the time is left to go on.
+        replay_fold_seconds: A rally whose serve was not seen, followed
+            by the same server serving from the same side within this
+            long of its last hit, is not a point of its own: by the rules
+            the next *point* is served from the other side, and this is
+            too short for a whole point to have been played and missed
+            in between (consecutive points are at least 8.9s apart on the
+            sheet, so a missed one needs twice that). Whether it was a
+            fault hit back, a let or a replayed point is not known.
+        bounce_before_serve_sides: Ends where a serve is seen well enough
+            that a lone "serve" the stroke classifier did not see struck
+            as one, followed by a serve from the same side, is taken for
+            the server bouncing the ball or walking in with it - not a
+            fault. Only the camera's end: far-end strokes are rarely
+            named at all. On the real recording all ten such attempts
+            were this, and no real near-end fault was.
+        played_on_hits: An attempt served again from the same side, in
+            which at least this many confident hits followed the serve,
+            was played on: a fault knocked back and forth, a let, or a
+            point replayed - the tracker cannot tell which, so it is not
+            counted as a first-serve fault.
         min_unserved_hits: A rally with no serve seen is taken for a point
             (whose serve was missed) only with at least this many hits by
             both players; anything less is play between points.
@@ -818,6 +838,9 @@ class SegmentConfig:
     serve_cluster_seconds: float = 4.0
     second_serve_max_seconds: float = 35.0
     second_serve_unzoned_seconds: float = 12.0
+    replay_fold_seconds: float = 15.0
+    bounce_before_serve_sides: tuple[str, ...] = ("near",)
+    played_on_hits: int = 3
     min_unserved_hits: int = 2
     match_start: float | None = None
     zone_doubt_m: float = 1.0
@@ -879,15 +902,82 @@ class AssembleConfig:
             and a made-up "Forehand" would be read as a finding.
         far_weak_ratio: The far-end note is given when the far end has
             fewer than this share of the near end's confident hits.
-        ad_scoring: Whether games are played with advantage (two clear
-            after deuce) - the rule unseen endings are settled by.
+        unseen_net_sides: Ends whose player's last shot may be called
+            "into the net" with confidence when the ball was simply not
+            seen to arrive: only the far end, because a ball struck there
+            has to turn up in the near half, which the camera sees well.
+            A ball struck at the near end that is "not seen to arrive"
+            at the far end proves nothing - it is lost there about half
+            the time. Measured against the reference export on the real
+            recording: 6 of 6 such far-end calls agreed, 2 of 6 near-end.
     """
 
     confident_hit: float = 0.4
     center_line_m: float = 0.1
     unknown_stroke: str = "Unclear"
     far_weak_ratio: float = 0.6
+    unseen_net_sides: tuple[str, ...] = ("far",)
+
+
+@dataclass(frozen=True)
+class ScoringConfig:
+    """The scoring format the match was played under, as the user states it.
+
+    The defaults are the standard game: advantage scoring, sets to six
+    games two clear, a tiebreak to seven at six-all, best of three. Not
+    part of what a chunk's output depends on: changing it needs no
+    re-tracking, only a re-stage.
+
+    Attributes:
+        ad_scoring: Whether games are played with advantage (two clear
+            after deuce); False for no-ad, where the point at three-all
+            decides the game.
+        games_per_set: Games needed to win a set, two clear.
+        tiebreak_at: A tiebreak is played when both players have this
+            many games; None for an advantage set, played out two clear.
+        tiebreak_points: Points needed to win a set's tiebreak, two clear.
+        match_tiebreak: Whether the deciding set is replaced by a match
+            tiebreak.
+        match_tiebreak_points: Points needed to win it, two clear.
+        best_of: The most sets the match can have (3 or 5).
+        max_unknown: A game with more unseen winners than this is not
+            enumerated; nothing is settled in it.
+        max_set_games: A set with more games than this is not checked as
+            a whole (only game by game).
+        suggest_share: An unseen winner the rules do not settle is shown
+            as a suggestion when at least this share of its game's legal
+            readings give it to the same player. A count of readings,
+            not evidence: it is never staged as the winner.
+    """
+
     ad_scoring: bool = True
+    games_per_set: int = 6
+    tiebreak_at: int | None = 6
+    tiebreak_points: int = 7
+    match_tiebreak: bool = False
+    match_tiebreak_points: int = 10
+    best_of: int = 3
+    max_unknown: int = 12
+    max_set_games: int = 16
+    suggest_share: float = 0.75
+
+    def __post_init__(self) -> None:
+        """Rejects a format nobody plays.
+
+        Raises:
+            ValueError: If a count is below 1, `best_of` is even, or the
+                tiebreak would be played before a set could be won.
+        """
+        counts = (self.games_per_set, self.tiebreak_points, self.match_tiebreak_points)
+        if min(counts) < 1 or self.best_of < 1:
+            raise ValueError("games, tiebreak points and best_of must all be at least 1.")
+        if self.best_of % 2 == 0:
+            raise ValueError(f"best_of must be odd, got {self.best_of}.")
+        if self.tiebreak_at is not None and self.tiebreak_at < self.games_per_set - 1:
+            raise ValueError(
+                f"a tiebreak at {self.tiebreak_at}-all would come before a set to "
+                f"{self.games_per_set} could be won."
+            )
 
 
 @dataclass(frozen=True)
@@ -1075,6 +1165,7 @@ class TrackerConfig:
         strokes: Stroke classification settings.
         segment: Serve-attempt and point segmentation settings.
         assemble: `RawShotRow` emission settings.
+        scoring: The scoring format the match was played under.
         ends: Change-of-ends review settings.
         pipeline: Chunking, overlap and checkpoint settings.
         retraining: When the "retraining recommended" note is given.
@@ -1091,6 +1182,7 @@ class TrackerConfig:
     strokes: StrokeConfig = field(default_factory=StrokeConfig)
     segment: SegmentConfig = field(default_factory=SegmentConfig)
     assemble: AssembleConfig = field(default_factory=AssembleConfig)
+    scoring: ScoringConfig = field(default_factory=ScoringConfig)
     ends: EndsConfig = field(default_factory=EndsConfig)
     pipeline: PipelineConfig = field(default_factory=PipelineConfig)
     retraining: RetrainingConfig = field(default_factory=RetrainingConfig)

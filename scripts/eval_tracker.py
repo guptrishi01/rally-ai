@@ -94,6 +94,9 @@ def evaluate_staged(args: argparse.Namespace) -> dict:
     rows = [RawShotRow(**row) for row in tracking["shots"]]
     host = (tracking.get("settings") or {}).get("host_name", "")
     results: dict = {"pending": str(args.pending), "reference": None}
+    # Who won is scored in three rows - called, suggested, no winner -
+    # for a match staged with calls; None for one staged before them.
+    calls = evaluate.winner_calls(record) or None
     if args.reference is not None:
         export = SwingVisionParser(ImportConfig()).parse(args.reference)
         tracked_range = tracking.get("range")
@@ -112,6 +115,7 @@ def evaluate_staged(args: argparse.Namespace) -> dict:
             serve_tolerance=args.serve_tolerance,
             window=window,
             confidence=evaluate.tracker_confidence(tracking),
+            calls=calls,
         )
         print("\n".join(comparison.lines()))
         results["reference"] = {"file": args.reference.name, **comparison.to_dict()}
@@ -122,6 +126,8 @@ def evaluate_staged(args: argparse.Namespace) -> dict:
             tracker_host=host,
             clock_offset=comparison.clock_offset,
             window=window,
+            calls=calls,
+            staged_sets=[(one.games_won, one.games_lost) for one in record.sets],
         )
         print("\n".join(points.lines()))
         results["points"] = points.to_dict()
@@ -130,7 +136,7 @@ def evaluate_staged(args: argparse.Namespace) -> dict:
         swaps = [swap["pts"] for swap in (tracking.get("ends") or {}).get("swaps") or []]
         covered = tracking.get("range")
         footage = evaluate.compare_footage(
-            labels, rows, host, swaps, window=tuple(covered) if covered else None
+            labels, rows, host, swaps, window=tuple(covered) if covered else None, calls=calls
         )
         print("\n".join(footage.lines()))
         results["footage"] = {"file": args.footage_labels.name, **footage.to_dict()}

@@ -570,6 +570,27 @@ def test_a_let_after_a_fault_is_still_one_point_when_chains_are_folded():
     assert plain.merged_fault_points == [1]
 
 
+def test_a_producer_that_labels_its_own_second_serves_is_taken_at_its_word():
+    # Two points running from the same side, 40s apart, the first serve's
+    # landing not seen: on a SwingVision export that reads as a fault and
+    # its second serve. The tracker decides that itself and labels it.
+    shots = [
+        _serve(1, HOST, "first_serve", None, "deuce"),
+        _serve(2, HOST, "first_serve", "In", "deuce"),
+        _serve(3, HOST, "first_serve", "In", "ad"),
+        _serve(4, HOST, "second_serve", "In", "deuce"),  # labelled, though the sides differ
+    ]
+    plain = reconstruct_all(shots, HOST)
+    assert plain.merged_fault_points == [1]
+    trusted = reconstruct_all(shots, HOST, trust_serve_labels=True)
+    assert [p.point_number for p in trusted.points] == [1, 2, 4]
+    assert trusted.merged_fault_points == [3]
+    assert is_second_serve_attempt(shots[:1], shots[1:2], trust_labels=True) is False
+    assert is_second_serve_attempt(shots[2:3], shots[3:], trust_labels=True) is True
+    other = [_serve(5, GUEST, "second_serve", "In", "deuce")]
+    assert is_second_serve_attempt(shots[3:], other, trust_labels=True) is False
+
+
 def test_a_chain_at_the_end_of_the_match_is_closed_as_one_point():
     shots = [
         _serve(1, HOST, "first_serve", "Net", "deuce"),

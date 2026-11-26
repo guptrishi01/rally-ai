@@ -40,7 +40,9 @@ export default function ReviewModal({ detail, onAllConfirmed, onClose }: ReviewM
         detail.points.map((p) => [
           pointKey(p),
           {
-            endType: p.ai_suggested_point_end_type ?? p.point_end_type,
+            // A tracked point with no winner starts with nothing chosen:
+            // the tracker's suggestion is shown, never pre-selected.
+            endType: p.ai_suggested_point_end_type ?? p.point_end_type ?? '',
             netApproach: p.net_approach,
           },
         ]),
@@ -113,7 +115,10 @@ export default function ReviewModal({ detail, onAllConfirmed, onClose }: ReviewM
   }
 
   const choice = current ? choices[pointKey(current)] : null
+  const chosen = Boolean(choice && choice.endType)
   const won = choice ? WINNING_END_TYPES.has(choice.endType) : false
+  const call = current?.tracking?.ending ?? null
+  const uncalled = Boolean(current && current.point_won === null)
 
   return (
     <motion.div
@@ -242,15 +247,45 @@ export default function ReviewModal({ detail, onAllConfirmed, onClose }: ReviewM
                     {current.point_number}
                   </span>
                   <motion.span
-                    key={String(won)}
+                    key={chosen ? String(won) : 'none'}
                     initial={{ opacity: 0, y: -4 }}
                     animate={{ opacity: 1, y: 0 }}
                     className="eyebrow"
-                    style={{ color: won ? 'var(--color-win)' : 'var(--color-loss)' }}
+                    data-testid="point-counts-as"
+                    style={{
+                      color: !chosen
+                        ? 'var(--color-dim)'
+                        : won
+                          ? 'var(--color-win)'
+                          : 'var(--color-loss)',
+                    }}
                   >
-                    {won ? 'Counts as won' : 'Counts as lost'}
+                    {!chosen ? 'No winner yet' : won ? 'Counts as won' : 'Counts as lost'}
                   </motion.span>
                 </div>
+
+                {uncalled && (
+                  <div className="panel-sunk mt-5 p-4" data-testid="winner-unknown">
+                    <p className="eyebrow">The tracker did not call this point</p>
+                    <p className="mt-2 text-[13px] leading-relaxed">
+                      It is staged with no winner. Watch it and choose how it ended below.
+                    </p>
+                    {call?.call === 'suggestion' && call.host_won != null && (
+                      <p className="mt-2 text-[13px] leading-relaxed" data-testid="winner-suggestion">
+                        <strong>
+                          Suggestion only: {call.host_won ? 'you won it' : 'your opponent won it'}.
+                        </strong>{' '}
+                        {call.reason}
+                        {call.readings ? ` (${call.readings} legal readings of its game.)` : ''}
+                      </p>
+                    )}
+                    {call?.call === 'unknown' && call.reason && (
+                      <p className="mt-2 text-[13px] leading-relaxed text-[var(--color-dim)]">
+                        No suggestion: {call.reason}.
+                      </p>
+                    )}
+                  </div>
+                )}
 
                 {current.footage_check && (
                   <div className="panel-sunk mt-5 p-4">
@@ -397,7 +432,8 @@ export default function ReviewModal({ detail, onAllConfirmed, onClose }: ReviewM
 
                   <button
                     onClick={() => handleConfirm(current)}
-                    disabled={confirming === pointKey(current)}
+                    disabled={confirming === pointKey(current) || !chosen}
+                    title={chosen ? undefined : 'Choose how the point ended first'}
                     className="btn"
                   >
                     {confirming === pointKey(current) ? 'Confirming…' : 'Confirm point'}

@@ -15,7 +15,7 @@ import pytest
 from swingvision_import import reconstruct
 from swingvision_import.raw import RawMatchExport, RawSettings, RawShotRow
 from swingvision_import.reconstruct import ReconstructedPoint, ReconstructionResult
-from tracking import assemble, segment
+from tracking import assemble, rules, segment
 from tracking import events as events_stage
 from tracking.assemble import MatchSetup
 from tracking.ball import BallTrack
@@ -306,16 +306,23 @@ def test_a_rally_ending_unseen_has_no_result_and_says_so():
     assert into_net.export.shots[-1].result is None
     trace = trace_of(into_net, 1, 3)
     assert "result" in trace.guesses and "who won the point is not known" in trace.notes[0]
-    assert into_net.endings == {1: {"known": "unseen", "note": into_net.endings[1]["note"]}}
-    assert "placeholder" in into_net.endings[1]["note"]
+    ending = into_net.endings[1]
+    assert (ending["known"], ending["call"], ending["host_won"]) == ("unseen", "unknown", None)
+    assert ending["note"].startswith("UNDETERMINED - who won: staged with no winner")
+    assert "placeholder" not in ending["note"]
     assert into_net.attempt_block(1)["ending"]["known"] == "unseen"
     assert into_net.summary["endings"] == {"seen": 0, "rules": 0, "unseen": 1}
+    assert into_net.summary["calls"] == {"confident": 0, "suggestion": 0, "unknown": 1}
+    note = next(n for n in into_net.notes if n.startswith("UNDETERMINED - who won 1 of 1"))
+    assert "staged with NO winner" in note and "0 of them carry a suggestion" in note
     assert assemble.validate_export(into_net.export) == []
     beyond = P.rally(NEAR, "deuce", 3, end="unknown")
     beyond.bounces.append(P.bounce(3.8, 0.0, 26.0))  # far past the baseline...
     gone = made(beyond)
     assert gone.export.shots[-1].result == "Out"  # ...a measured Out, not a guess
     assert gone.endings[1]["known"] == "seen"
+    assert (gone.endings[1]["call"], gone.endings[1]["host_won"]) == ("confident", False)
+    assert gone.endings[1]["basis"] == "seen" and gone.endings[1]["note"] == ""
 
 
 @pytest.mark.parametrize("y, lean, where", [(23.72, "In", "inside"), (23.82, "Out", "beyond")])
@@ -623,7 +630,7 @@ def test_the_tracking_block_is_plain_json_with_versions_and_provenance():
         "strokes": ["segment-v1", "test"],
         "players": "fake-players",
         "segment": "segment-v1",
-        "endings": "endings-v1",
+        "rules": "rules-v1",
         "assemble": "assemble-v1",
     }
     assert summary["calibration"] is None and summary["player_quality"]["end_swaps"] == 1
@@ -760,11 +767,13 @@ def test_scoring_settles_endings_the_tracker_did_not_see():
     lasts = [r for r in rallies if r.shot_number == 3]
     assert [r.result for r in lasts] == ["In", "In"]  # the guest's own last shots won
     trace = trace_of(match, 6, 3)
-    assert trace.fields["result"].source == "endings-v1"
-    assert "settled by game scoring: Guest must have won" in trace.notes[-1]
+    assert trace.fields["result"].source == "rules-v1"
+    assert "settled by the rules: Guest must have won" in trace.notes[-1]
     assert "result" in trace.guesses  # still not seen
     assert match.summary["guesses"]["settled_by_scoring"] == 2
-    assert any(n.startswith("2 of those unseen point endings were settled") for n in match.notes)
+    assert match.summary["rules"]["settled"] == 2 and match.summary["rules"]["games"] == 3
+    assert any(n.startswith("2 unseen point ending(s) were settled") for n in match.notes)
+    assert match.endings[6]["known"] == "rules"
     result = reconstruct.reconstruct_all(match.export.shots, "Host")
     assert [(s.games_won, s.games_lost) for s in result.sets] == [(2, 1)]
 
@@ -778,8 +787,21 @@ def test_a_game_that_does_not_add_up_keeps_its_guesses_and_says_so():
     ]
     match = made(*hold(NEAR, "A"), *odd, *hold(NEAR, "A"))
     assert match.summary["guesses"]["settled_by_scoring"] == 0
-    assert any(n.startswith("1 game(s) do not add up as tracked") for n in match.notes)
+    assert any(
+        n.startswith("UNDETERMINED - how many points the game at") and "ad side" in n
+        for n in match.notes
+    )
     assert trace_of(match, 6, 3).fields["result"].source == "assemble-v1"
+    assert match.endings[6]["known"] == "unseen"
+    assert match.endings[6]["note"].startswith("UNDETERMINED - who won")
+
+
+def test_a_game_whose_seen_winners_make_no_game_is_counted_and_said_so():
+    five = [P.serve(FAR, zone, person="B") for zone in ("deuce", "ad", "deuce")]
+    five += [P.rally(FAR, zone, 3, end="net", person="B") for zone in ("ad", "deuce")]
+    match = made(*hold(NEAR, "A"), *five, *hold(NEAR, "A"))
+    assert match.summary["rules"]["games_that_do_not_add_up"] == 1
+    assert any(n.startswith("1 game(s) do not add up as tracked") for n in match.notes)
 
 
 def test_a_double_fault_the_rules_say_was_lost_stays_lost_without_a_made_up_result():
@@ -796,7 +818,7 @@ def test_a_double_fault_the_rules_say_was_lost_stays_lost_without_a_made_up_resu
     # Lost on this serve, but whether into the net or long was not seen.
     assert second.result is None
     assert match.endings[second.point_number]["known"] == "rules"
-    assert "settled by game scoring: Host must have won" in trace_of(
+    assert "settled by the rules: Host must have won" in trace_of(
         match, second.point_number, 1
     ).notes[-1]
 
@@ -819,7 +841,8 @@ def test_a_chain_of_attempts_hangs_under_its_point_nearest_first():
     assert block["folded_fault"]["folded_fault"]["number"] == 1
     assert block["ending"]["known"] == "seen"
     read = assemble.AttemptBlock.from_dict(json.loads(json.dumps(block)))
-    assert read.ending == {"known": "seen", "note": ""}
+    assert (read.ending["known"], read.ending["note"]) == ("seen", "")
+    assert (read.ending["call"], read.ending["host_won"]) == ("confident", False)
     assert read.folded_fault.folded_fault.number == 1 and read.folded_fault.ending is None
     assert read.to_dict()["ending"] == read.ending and "ending" not in read.to_dict()[
         "folded_fault"
@@ -836,3 +859,246 @@ def test_a_group_both_players_hit_in_but_nobody_served_is_reported_as_undetermin
     assert [a.kind for a in match.segmentation.attempts] == ["served", "excluded"]
     (note,) = [n for n in match.notes if n.startswith("UNDETERMINED - whether 1 of those groups")]
     assert "Why:" in note and "What would resolve it:" in note and "at 3" in note
+
+
+# --------------------------------------------------------------------------
+# The rules of the game: what is taken out, re-read, narrowed and reported
+# --------------------------------------------------------------------------
+
+
+def numbers_of(match, kind):
+    """Point numbers of the attempts of one kind."""
+    return [a.number for a in match.segmentation.attempts if a.kind == kind]
+
+
+def test_a_point_from_the_other_end_inside_a_game_is_taken_out_with_its_fault():
+    game = hold(NEAR, "A")
+    stray = [
+        (20.0, P.serve(FAR, "ad", person="B", landing="net")),
+        (6.0, P.serve(FAR, "ad", person="B")),
+    ]
+    match = made(*game[:2], *stray, *game[2:], *hold(FAR, "B"), *hold(NEAR, "A"))
+    assert list(match.review.structure.dropped) == [4]
+    assert numbers_of(match, segment.EXCLUDED) == [3, 4]
+    assert {r.shot_type for r in match.export.shots if r.point_number in (3, 4)} == {"none"}
+    reasons = match.segmentation.attempts[2].reasons[0]
+    assert reasons.startswith("by the rules not a point - a single point at")
+    assert match.summary["rules"]["dropped"] == 1
+    assert any("were taken out by the rules of the game" in n for n in match.notes)
+    result = reconstruct.reconstruct_all(match.export.shots, "Host", boundaries="serve")
+    assert [len({p.game_number for p in s.points}) for s in result.sets] == [3]
+    assert sum(len(s.points) for s in result.sets) == 12
+    block = json.loads(json.dumps(match.tracking_block()))
+    assert block["rules"]["dropped"]["4"]
+    assert block["rules"]["people"] == {"A": "Host", "B": "Guest"}
+    assert block["rules"]["source"] == "rules-v1" and len(block["rules"]["verdicts"]) == 3
+
+
+def test_a_point_whose_server_was_misread_is_served_by_its_games_server():
+    # Deuce, [a rally read as served from the far end, ad side], deuce... :
+    # the sides say it is the game's missing ad point.
+    game = hold(NEAR, "A")
+    misread = P.rally(FAR, "ad", 3, end="net", person="B")
+    match = made(game[0], misread, game[2], game[3], *hold(FAR, "B"), *hold(NEAR, "A"))
+    assert match.review.structure.servers == {2: ("A", NEAR)}
+    attempt = match.segmentation.attempts[1]
+    assert attempt.kind == segment.SERVE_UNSEEN and attempt.server == "A"
+    rows = [r for r in match.export.shots if r.point_number == 2]
+    assert [(r.shot_number, r.player, r.shot_type) for r in rows][:2] == [
+        (1, "Host", "first_serve"),
+        (2, "Guest", "first_return"),
+    ]
+    assert rows[1].stroke == "Unclear" and rows[1].result == "In"  # no longer judged as a serve
+    assert any("had their server set by the rules" in n for n in match.notes)
+    result = reconstruct.reconstruct_all(match.export.shots, "Host", boundaries="serve")
+    assert [p.is_serving for p in result.sets[0].points[:4]] == [True] * 4
+
+
+def test_a_misread_server_the_rows_cannot_show_is_left_as_it_was():
+    # A rally whose serve was not seen, its first hit by the very player the
+    # rules say served: there is no return to hang an inferred serve on.
+    game = hold(NEAR, "A")
+    unseen = P.Piece(
+        [(P.hit(0.0, NEAR, -2.5, -0.5), FOREHAND), (P.hit(1.5, FAR, 2.0, 24.0), FOREHAND)]
+    )
+    knocked = P.Piece([(P.hit(0.0, NEAR, 2.0, 5.0), FOREHAND)])  # play between points
+    pieces = [game[0], unseen, game[2], game[3], *hold(FAR, "B"), *hold(NEAR, "A"), knocked]
+    match = made(*pieces)
+    assert match.review.structure.servers == {2: ("A", NEAR)}
+    attempt = match.segmentation.attempts[1]
+    assert attempt.kind == segment.SERVE_UNSEEN and attempt.server == "B"
+    assert match.segmentation.attempts[-1].kind == segment.EXCLUDED
+
+
+def test_a_fault_before_a_misread_point_is_not_left_to_become_a_point():
+    game = hold(NEAR, "A")
+    pieces = [
+        game[0],
+        P.serve(FAR, "ad", person="B", landing="net"),
+        (6.0, P.rally(FAR, "ad", 3, end="net", person="B")),
+        game[2],
+        game[3],
+    ]
+    match = made(*pieces, *hold(FAR, "B"), *hold(NEAR, "A"))
+    assert numbers_of(match, segment.EXCLUDED) == [2]
+    assert match.segmentation.attempts[1].reasons[0].endswith("was misread: not a serve")
+    assert match.segmentation.attempts[2].server == "A"
+
+
+def test_a_point_the_rules_do_not_pin_down_gets_no_winner_only_a_count():
+    unseen = [P.rally(FAR, z, 3, end="unknown", person="B") for z in ("deuce", "ad", "deuce")]
+    won = [P.rally(FAR, z, 2, end="net", person="B") for z in ("ad", "deuce")]
+    match = made(*hold(NEAR, "A"), *unseen, *won, *hold(NEAR, "A"))
+    verdict = match.review.verdicts[1]
+    # Four-one to the guest: the host won one of the first three, which is open.
+    assert verdict.readings == 3 and verdict.settled == {} and verdict.winner == "B"
+    for number in (5, 6, 7):
+        ending = match.endings[number]
+        assert (ending["call"], ending["host_won"]) == ("unknown", None)
+        assert "3 legal readings" in ending["reason"] and ending["readings"] == 3
+        # Nothing was written into the row: no result, no made-up winner.
+        assert trace_of(match, number, 3).fields["result"].value is None
+    assert match.summary["calls"]["unknown"] == 3
+    assert match.summary["rules"]["undetermined"] == 3
+    assert any("have more than one legal reading (between 3 and 3 per game)" in n
+               for n in match.notes)
+    assert not any("placeholder" in n for n in match.notes)
+
+
+def test_most_legal_readings_going_one_way_is_a_suggestion_never_the_value():
+    # Three unseen, two seen won by the guest: the guest takes each unseen
+    # point in two of the three legal readings.
+    unseen = [P.rally(FAR, z, 3, end="unknown", person="B") for z in ("deuce", "ad", "deuce")]
+    won = [P.rally(FAR, z, 2, end="net", person="B") for z in ("ad", "deuce")]
+    config = TrackerConfig(scoring=replace(TrackerConfig().scoring, suggest_share=0.6))
+    events, labels = P.build(*hold(NEAR, "A"), *unseen, *won, *hold(NEAR, "A"))
+    match = assemble.assemble(events, labels, SETUP, config=config)
+    ending = match.endings[5]
+    assert (ending["call"], ending["basis"]) == ("suggestion", "readings")
+    assert ending["host_won"] is False
+    assert "Guest wins it in 2 of the 3 ways" in ending["reason"]
+    assert ending["note"].startswith("UNDETERMINED - who won: staged with no winner. Suggestion")
+    assert trace_of(match, 5, 3).fields["result"].value is None
+    assert match.summary["calls"] == {"confident": 10, "suggestion": 3, "unknown": 0}
+    note = next(n for n in match.notes if n.startswith("UNDETERMINED - who won 3 of 13"))
+    assert "3 of them carry a suggestion" in note
+
+
+def test_a_weak_reading_is_a_suggestion_and_does_not_feed_the_rules():
+    # A bounce too close to call ends one point of a four-point game.
+    close = P.rally(FAR, "deuce", 3, end="unknown", person="B")
+    close.bounces.append(P.bounce(3.8, 0.0, 0.03))  # far hitter's shot, near baseline: in by 3cm
+    rest = [P.rally(FAR, z, 3, end="unknown", person="B") for z in ("ad", "deuce", "ad")]
+    match = made(*hold(NEAR, "A"), close, *rest, *hold(NEAR, "A"))
+    ending = match.endings[5]
+    assert (ending["call"], ending["basis"]) == ("suggestion", "weak_reading")
+    assert ending["host_won"] is False and "read, but not surely" in ending["reason"]
+    # Taken as right it would give the guest the whole game: suggestions too.
+    others = [match.endings[n] for n in (6, 7, 8)]
+    assert {(e["call"], e["basis"], e["host_won"]) for e in others} == {
+        ("suggestion", "rules_on_weak", False)
+    }
+    assert "if the less certain endings" in others[0]["reason"]
+    assert match.review.verdicts[1].settled == {}  # nothing settled on a weak reading
+
+
+def test_not_seen_to_arrive_is_trusted_from_the_far_end_only():
+    def judged(side):
+        fields = {
+            "result": assemble.Tagged("Net", Provenance.INFERRED, 0.5, "events-v1"),
+            "hit_side": assemble.Tagged(side, Provenance.MEASURED),
+        }
+        trace = assemble.ShotTrace(5, 3, 1, 0.0, 0.0, 1.0, True, fields)
+        return assemble._evidence(trace, TrackerConfig().assemble), assemble._weak_reason(trace)
+
+    assert judged(FAR)[0] == "strong"  # the far player's shot never arrived at this end
+    strength, why = judged(NEAR)  # the near player's shot was lost over there
+    assert strength == "weak" and "not seen to arrive at the far end" in why
+
+
+def test_a_point_settled_in_a_game_with_readings_left_is_only_a_suggestion():
+    # Five points: the guest won two seen; the last (unseen) must be theirs,
+    # but the game has three readings left.
+    pieces = [P.rally(FAR, z, 2, end="net", person="B") for z in ("deuce", "ad")]
+    pieces += [P.rally(FAR, z, 3, end="unknown", person="B") for z in ("deuce", "ad", "deuce")]
+    match = made(*hold(NEAR, "A"), *pieces, *hold(NEAR, "A"))
+    verdict = match.review.verdicts[1]
+    assert verdict.settled == {9: "B"} and verdict.readings == 2
+    ending = match.endings[9]
+    assert (ending["call"], ending["basis"], ending["host_won"]) == (
+        "suggestion",
+        "rules_partial",
+        False,
+    )
+    assert "other points of that game are still open" in ending["reason"]
+    assert trace_of(match, 9, 3).fields["result"].value is None
+
+
+def test_endings_without_a_review_fall_back_to_what_the_rows_show():
+    match = made(P.rally(NEAR, "deuce", 3, end="out"), P.rally(NEAR, "ad", 3, end="unknown"))
+    plain = assemble.point_endings(match.traces, match.segmentation)
+    assert [(e["known"], e["call"]) for e in plain.values()] == [
+        ("seen", "confident"),
+        ("unseen", "unknown"),
+    ]
+
+
+def test_an_entered_score_reaches_the_rules_and_is_said_to_have_been_used():
+    setup = replace(SETUP, score=rules.parse_score("6-4"))
+    match = made(*a_set(), setup=setup)
+    assert match.review.structure.entered_used and match.summary["rules"]["entered_score_used"]
+    assert [(s.first, s.stop, s.complete) for s in match.review.structure.sets] == [(0, 10, True)]
+    result = reconstruct.reconstruct_all(match.export.shots, "Host", boundaries="serve")
+    assert [(s.games_won, s.games_lost) for s in result.sets] == [(6, 4)]
+    assert setup.names() == {"A": "Host", "B": "Guest"}
+    assert MatchSetup.from_start_end("H", "G", "near", score=setup.score).score == setup.score
+
+
+def test_only_so_many_findings_reach_the_notes():
+    findings = tuple(
+        rules.Finding(rules.GAME_LENGTH, (n,), f"UNDETERMINED - thing {n}") for n in range(3)
+    ) + (rules.Finding(rules.ENDS, (9,), "By the serving ends, something"),)
+    review = assemble.RuleReview(findings=findings)
+    notes = assemble._rule_notes(review, most=2)
+    assert notes == [
+        "UNDETERMINED - thing 0",
+        "UNDETERMINED - thing 1",
+        "2 more thing(s) the rules found are in the tracking block.",
+    ]
+    assert assemble._rule_notes(review)[-1] == "By the serving ends, something"
+    assert review.calls == {}
+
+
+def test_a_fold_keeps_its_kind_in_the_block_and_the_notes_break_the_folds_down():
+    match = made(
+        P.serve(NEAR, "deuce", landing="net"),
+        (7.0, P.rally(NEAR, "deuce", 3, end="out")),
+    )
+    result = reconstruct.reconstruct_all(match.export.shots, "Host", fold_chains=True)
+    block = match.point_blocks(result)[2]
+    assert block["folded_fault"]["fault_kind"] == "seen"
+    read = assemble.AttemptBlock.from_dict(json.loads(json.dumps(block)))
+    assert read.folded_fault.fault_kind == "seen" and read.fault_kind is None
+    assert read.to_dict()["folded_fault"]["fault_kind"] == "seen"
+    note = next(n for n in match.notes if n.startswith("1 serve attempt(s) were followed"))
+    assert "1 a fault that was seen" in note and "0 unclear" in note
+
+
+def test_a_bounce_before_a_serve_is_noted_as_one():
+    events, labels = P.build(
+        P.serve(NEAR, "deuce", landing="unseen"), (7.0, P.rally(NEAR, "deuce", 2))
+    )
+    labels = (P.label(0, SERVE, 0.45, Provenance.INFERRED),) + tuple(labels[1:])
+    match = assemble.assemble(events, labels, SETUP, tracking_start=0.0)
+    assert any(n.startswith("1 lone hit(s) before a serve at the camera") for n in match.notes)
+
+
+def test_an_unseen_serve_folded_into_the_next_keeps_its_first_hits_result():
+    unseen = P.Piece(
+        [(P.hit(0.0, FAR, -2.5, 24.0), FOREHAND), (P.hit(1.5, NEAR, 2.0, -0.5), FOREHAND)]
+    )
+    match = made(unseen, (7.0, P.rally(NEAR, "deuce", 3, end="out")))
+    first = match.segmentation.attempts[0]
+    assert first.fault and first.fault_kind == "unclear"
+    # Its first hit is a return, not a serve: it is not rewritten as a fault.
+    assert trace_of(match, 1, 2).fields["result"].value == "In"

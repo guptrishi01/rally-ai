@@ -164,8 +164,14 @@ def test_a_match_summary_carries_the_coverage_line_and_its_denominators():
         "setup": None,
         "retraining": None,
         "endings": None,
+        "calls": None,
+        "score": None,
         "ends": None,
     }
+    block["summary"]["calls"] = {"confident": 3, "suggestion": 1, "unknown": 2}
+    block["score"] = {"sets": [{"set_number": 1, "source": "known_winners"}]}
+    told = review_view.match_provenance(block)
+    assert told["calls"]["unknown"] == 2 and told["score"]["sets"][0]["source"] == "known_winners"
 
 
 def test_a_sparse_match_block_still_summarises():

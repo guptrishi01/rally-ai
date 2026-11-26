@@ -998,3 +998,13 @@ def test_a_second_reading_is_only_taken_where_it_could_change_the_result(
     first = _verdict(**overrides)
 
     assert footage.wants_second_reading(first, _point(), _window(), minimum) is wanted
+
+
+def test_a_point_staged_with_no_winner_can_never_be_agreed_with():
+    """A tracked point the tracker could not call: nothing for the footage
+    to agree with, so no verdict - however sure - may clear its flag."""
+    unknown = _point(point_won=None, point_end_type=None)
+    assert footage.compare(_verdict(), unknown, _window()) == "inconclusive"
+    assert footage.compare(_verdict(), _point(), _window()) == "agrees"
+    half = _point(point_won=True, point_end_type=None)
+    assert footage.compare(_verdict(), half, _window()) == "inconclusive"

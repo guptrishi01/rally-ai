@@ -127,6 +127,21 @@ def test_starting_saves_the_footage_and_launches_the_cli(client, launcher, webap
     assert client.get("/api/tracking").get_json()[0]["json_filename"] == STAGED
 
 
+def test_the_final_score_and_the_scoring_format_reach_the_cli(client, launcher):
+    assert _start(client, final_score=" 7-6(2), 6-2 ", no_ad="on").status_code == 202
+    argv = launcher.launches[0][0]
+    assert argv[-3:] == ["--score", "7-6(2), 6-2", "--no-ad"]
+
+
+def test_a_final_score_that_cannot_be_read_is_refused_before_anything_is_written(
+    client, launcher, webapp_config
+):
+    response = _start(client, final_score="won easily")
+    assert response.status_code == 400
+    assert "Final score: cannot read the score" in response.get_json()["error"]
+    assert launcher.launches == [] and _media_files(webapp_config) == []
+
+
 def test_the_guest_defaults_to_the_opponent(client, launcher):
     assert _start(client, guest_name="").status_code == 202
     argv = launcher.launches[0][0]
@@ -426,3 +441,35 @@ def test_placement_route_reads_a_tracked_match(client, finalized_match_id, impor
     assert body["available"] and body["source"] == "tracker"
     assert body["bounces"][0]["by"] == "me" and body["bounces"][0]["kind"] == "serve"
 
+
+def test_a_point_with_no_winner_reaches_the_review_modal_with_its_suggestion(
+    client, import_config
+):
+    record = _tracked_record("C:/nowhere/Match_Day.MP4")
+    point = record.sets[0].points[0]
+    point.point_won = None
+    point.point_end_type = None
+    point.needs_review = False  # even so: it cannot be finalized, so it is shown
+    point.tracking["ending"] = {
+        "known": "unseen",
+        "note": "UNDETERMINED - who won: staged with no winner.",
+        "call": "suggestion",
+        "host_won": True,
+        "basis": "readings",
+        "reason": "Rishi wins it in 3 of the 4 ways its game can legally have gone",
+        "readings": 4,
+    }
+    save_pending(record, import_config.pending_dir)
+    detail = client.get(f"/api/pending/{STAGED}").get_json()
+    (shown,) = detail["points"]
+    assert shown["point_won"] is None and shown["point_end_type"] is None
+    assert shown["tracking"]["ending"]["call"] == "suggestion"
+    assert shown["tracking"]["ending"]["host_won"] is True
+    # Finalize is refused until a person chooses.
+    refused = client.post(f"/api/pending/{STAGED}/finalize")
+    assert refused.status_code >= 400
+    body = {"set_number": 1, "game_number": point.game_number,
+            "point_number": point.point_number, "point_end_type": "winner",
+            "point_won": True, "net_approach": False}
+    confirmed = client.post(f"/api/pending/{STAGED}/confirm-point", json=body)
+    assert confirmed.get_json() == {"flags_remaining": 0}

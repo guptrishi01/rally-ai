@@ -293,7 +293,17 @@ def test_a_tracked_video_is_staged_exactly_like_an_import(
     points = [p for s in record.sets for p in s.points]
     assert len(points) == 40
     (the_set,) = record.sets
-    assert (the_set.games_won, the_set.games_lost) == (6, 4)
+    # No score was entered, so the tally counts only the games whose winner
+    # the tracker knows - not the first and last, which may be cut short -
+    # and says so.
+    assert (the_set.games_won, the_set.games_lost) == (4, 4)
+    score = record.tracking["score"]["sets"][0]
+    assert (score["source"], score["games"], score["unknown_games"]) == ("known_winners", 10, 2)
+    assert score["game_winners"][0] is None and score["game_winners"][1] == "guest"
+    assert record.import_notes[1].startswith("UNDETERMINED - the set score")
+    assert "counts ONLY the games whose winner is known" in record.import_notes[1]
+    assert all(p.point_won is not None and p.point_end_type for p in points)  # all seen
+    assert record.shot_pattern_summary["points_with_known_winner"] == 40.0
     assert all(p.needs_review for p in points)
     assert len(review.unresolved_flags(record)) == 40
     # The rows staged are the rows a single pass of assemble emits.
@@ -934,7 +944,7 @@ def test_a_dark_weakly_tracked_match_carries_the_notice(
     dark = SyntheticVideo(colour=(15, 20, 30))
     pipeline, _ = make_pipeline(calibration, scripted, import_config, video=dark)
     record = review.load_pending(ingest(pipeline, tmp_path))
-    notice = record.import_notes[1]
+    notice = record.import_notes[2]
     assert notice.startswith(
         "Retraining the ball model is suggested: footage much darker than the conditions"
     )
@@ -1606,7 +1616,7 @@ def test_a_change_of_ends_the_review_adds_renames_everyone_after_it(
         was = before.get(row["video_time"])
         if was is not None and row["hit_x"] is not None:
             assert (row["player"] == was) == (row["video_time"] < middle - 5.0)
-    assert record.import_notes[1] == "A change of ends was concluded."
+    assert record.import_notes[2] == "A change of ends was concluded."
     assert record.tracking["ends"]["swaps"][0]["reason"] == "by the rules"
     assert tp.CheckpointStore(Path(record.tracking["run"]["work_folder"])).load_chunk(
         0
@@ -1632,3 +1642,182 @@ def test_discarded_kinks_are_summarised_and_listed_where_they_fell_in_a_point():
     old = EventTrack((), (), (), (), P.EMPTY_BALL, discarded_kinks=5)
     note = tp.discards_block(old, [], PipelineConfig())["note"]
     assert "not recorded in these checkpoints" in note
+
+
+# --------------------------------------------------------------------------
+# The rules of the game, as far as staging is concerned
+# --------------------------------------------------------------------------
+
+
+def _folds(*kinds):
+    """A point's tracking block with attempts of these kinds folded into it."""
+    block = {"number": 9}
+    inner = block
+    for kind in kinds:
+        inner["folded_fault"] = {"fault_kind": kind}
+        inner = inner["folded_fault"]
+    return block
+
+
+@pytest.mark.parametrize(
+    "block, unknown",
+    [
+        (None, False),
+        (_folds(), False),
+        (_folds("seen"), False),
+        (_folds("rule"), False),
+        (_folds("unclear"), True),
+        (_folds("unclear", "unclear"), True),
+        (_folds("unclear", "seen"), False),  # a let, then a clear fault
+        (_folds(None), False),  # staged before folds said what they were
+    ],
+)
+def test_a_points_first_serve_is_unknown_only_when_every_fold_is_unclear(block, unknown):
+    assert tp.first_serve_unknown(block) is unknown
+
+
+def test_a_point_folded_from_unclear_attempts_is_staged_with_no_first_serve_call(
+    calibration, scripted, import_config, tmp_path, monkeypatch
+):
+    monkeypatch.setattr(tp, "first_serve_unknown", lambda block: block["number"] % 2 == 0)
+    pipeline, _ = make_pipeline(calibration, scripted, import_config)
+    record = review.load_pending(ingest(pipeline, tmp_path))
+    points = [p for s in record.sets for p in s.points]
+    assert {p.first_serve_in for p in points if p.source_point_number % 2 == 0} == {None}
+    assert None not in {p.first_serve_in for p in points if p.source_point_number % 2}
+    assert record.tracking["scoring"]["games_per_set"] == 6
+    assert record.tracking["rules"]["games"]
+
+
+def test_an_entered_score_is_said_to_fit_or_not_and_never_overrides(
+    calibration, scripted, import_config, tmp_path
+):
+    from tracking import rules
+
+    pipeline, _ = make_pipeline(calibration, scripted, import_config)
+    fits = replace(SETUP, score=rules.parse_score("6-4"))
+    record = review.load_pending(
+        pipeline.ingest(tmp_path / "match.mp4", fits, date="2026-08-21", opponent="G", result="W")
+    )
+    assert record.import_notes[1].startswith("The score shown (6-4) is the one you entered")
+    assert "knows who won 10 of the 10 game(s)" in record.import_notes[1]
+    assert [(s.games_won, s.games_lost) for s in record.sets] == [(6, 4)]
+    assert record.tracking["score"]["sets"][0]["source"] == "entered"
+    assert record.tracking["setup"]["score"] == [{"host": 6, "guest": 4, "tiebreak": None}]
+    wrong = replace(SETUP, score=rules.parse_score("6-2"))
+    record = review.load_pending(
+        pipeline.ingest(
+            tmp_path / "match.mp4", wrong, date="2026-08-21", opponent="G", result="W", force=True
+        )
+    )
+    assert record.import_notes[1].startswith(
+        "UNDETERMINED - how the score you entered (6-2) fits: it does not match"
+    )
+    assert record.import_notes[2].startswith("UNDETERMINED - the set score")
+    assert [(s.games_won, s.games_lost) for s in record.sets] == [(4, 4)]  # known winners only
+    nothing = tp.score_notes((), {"sets": []}, rules.Structure())
+    assert "gives no game(s) per set" in nothing[0] and "(nothing)" in nothing[0]
+
+
+def uncalled_match():
+    """A hold, a five-point game with three unseen endings, a hold."""
+    unseen = [P.rally("far", z, 3, end="unknown", person="B") for z in ("deuce", "ad", "deuce")]
+    won = [P.rally("far", z, 2, end="net", person="B") for z in ("ad", "deuce")]
+    hold = [P.serve("near", z, person="A") for z in ("deuce", "ad", "deuce", "ad")]
+    events, labels = P.build(*hold, *unseen, *won, *hold)
+    return assemble.assemble(events, labels, SETUP)
+
+
+def test_a_point_the_tracker_cannot_call_is_staged_with_no_winner_at_all():
+    from swingvision_import import reconstruct
+
+    tracked = uncalled_match()
+    rebuilt = reconstruct.reconstruct_all(
+        tracked.export.shots, "Host", **assemble.RECONSTRUCTION
+    )
+    assert all(p.point_won is not None for s in rebuilt.sets for p in s.points)  # as ever
+    sets, score = tp.stage_sets(rebuilt.sets, tracked, "A")
+    (only,) = sets
+    middle = [p for p in only.points if p.game_number == 2]
+    assert [(p.point_won, p.point_end_type) for p in middle[:3]] == [(None, None)] * 3
+    assert [p.point_won for p in middle[3:]] == [False, False]
+    assert [p.point_number for p in middle] == [1, 2, 3, 4, 5]
+    # The middle game's winner is known (the guest took it four-one) though
+    # three of its points are not; the first and last may be cut short.
+    assert score["sets"][0]["game_winners"] == [None, "guest", None]
+    assert (only.games_won, only.games_lost) == (0, 1)
+    assert score == {
+        "sets": [
+            {
+                "set_number": 1,
+                "games": 3,
+                "games_won": 0,
+                "games_lost": 1,
+                "source": "known_winners",
+                "complete": False,
+                "tiebreak": False,
+                "game_winners": [None, "guest", None],
+                "unknown_games": 2,
+            }
+        ],
+        "entered_used": False,
+    }
+    confident = {p.source_point_number for p in only.points if p.point_won is not None}
+    by_point = reconstruct.group_shots_by_point(tracked.export.shots)
+    patterns = tp.shot_patterns(rebuilt.points, by_point, confident)
+    assert patterns["points_with_known_winner"] == 10.0
+    assert patterns["avg_rally_length"] == 1.62
+    assert tp.shot_patterns([], by_point, set()) is None
+    # A point reconstruction does not have is left out, never made up.
+    short = reconstruct.reconstruct_all(tracked.export.shots, "Host", **assemble.RECONSTRUCTION)
+    short.sets[0].points.pop(4)
+    fewer, _ = tp.stage_sets(short.sets, tracked, "A")
+    assert len(fewer[0].points) == 12
+    assert [p.point_number for p in fewer[0].points if p.game_number == 2] == [1, 2, 3, 4]
+    nobody = tp.shot_patterns(rebuilt.points, by_point, set())
+    assert nobody["rally_win_rate_short"] == 0.0 and nobody["points_with_known_winner"] == 0.0
+
+
+def test_an_unknown_winner_blocks_finalize_until_a_person_chooses(import_config):
+    from swingvision_import import reconstruct
+    from swingvision_import.records import MatchRecord
+
+    tracked = uncalled_match()
+    rebuilt = reconstruct.reconstruct_all(
+        tracked.export.shots, "Host", **assemble.RECONSTRUCTION
+    )
+    sets, score = tp.stage_sets(rebuilt.sets, tracked, "A")
+    record = MatchRecord(date="2026-08-21", opponent="Guest", result="L", sets=sets)
+    record.tracking = {"score": score}
+    points = [p for s in record.sets for p in s.points]
+    unknown = [p for p in points if p.point_won is None]
+    assert len(unknown) == 3
+    # Even with every flag cleared by hand, the unknown points hold it back.
+    for point in points:
+        point.needs_review = False
+    flags = review.unresolved_flags(record)
+    assert len(flags) == 3 and all("who won is not known" in flag for flag in flags)
+    path = review.save_pending(record, import_config.pending_dir)
+    importer = SwingVisionImportPipeline(import_config)
+    with pytest.raises(UnresolvedReviewError):
+        importer.finalize(path)
+    assert review.load_pending(path).sets[0].points[4].point_won is None  # survives the JSON
+    # A person chooses: two to the guest, one to the host.
+    for point, (end_type, won) in zip(
+        unknown, [("unforced_error", False), ("winner", True), ("unforced_error", False)]
+    ):
+        review.confirm_point(
+            record,
+            set_number=1,
+            game_number=point.game_number,
+            point_number=point.point_number,
+            point_end_type=end_type,
+            point_won=won,
+            net_approach=False,
+        )
+    assert review.unresolved_flags(record) == []
+    # The tally is counted again from the points: host, guest, host.
+    review.retally_sets(record)
+    assert (record.sets[0].games_won, record.sets[0].games_lost) == (2, 1)
+    review.save_pending(record, import_config.pending_dir)
+    assert importer.finalize(path) >= 1

@@ -294,3 +294,15 @@ def test_no_note_means_no_note_block_in_the_prompt():
     suggest_point_resolution(client, SuggestionConfig(), _point(), _shots(), "   ")
 
     assert "background on how the data was" not in client.messages.calls[0]["system"]
+
+
+def test_a_point_with_no_guess_is_not_described_as_having_one():
+    valid = json.dumps({"point_end_type": "winner", "reasoning": "x", "confidence": "low"})
+    client = _FakeClient(response_text=valid)
+    point = _point()
+    point.point_won = point.point_end_type = None
+
+    suggest_point_resolution(client, SuggestionConfig(), point, _shots())
+
+    system = client.messages.calls[0]["system"]
+    assert "There is no current guess" in system and "None" not in system

@@ -10,7 +10,7 @@ from __future__ import annotations
 import sqlite3
 
 from .records import MatchRecord
-from .review import unresolved_flags
+from .review import retally_sets, unresolved_flags
 
 
 class UnresolvedReviewError(ValueError):
@@ -76,6 +76,9 @@ def finalize_and_load(connection: sqlite3.Connection, record: MatchRecord) -> in
     flags = unresolved_flags(record)
     if flags:
         raise UnresolvedReviewError(flags)
+    # A tracked match staged its sets from the games whose winner it
+    # knew; now that every point has one, count them from the points.
+    retally_sets(record)
 
     cursor = connection.cursor()
     if _already_loaded(cursor, record):

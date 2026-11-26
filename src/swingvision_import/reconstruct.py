@@ -172,7 +172,9 @@ def _coarse_end_type(
     return "winner" if point_won else "unforced_error"
 
 
-def is_second_serve_attempt(previous: list[RawShotRow], current: list[RawShotRow]) -> bool:
+def is_second_serve_attempt(
+    previous: list[RawShotRow], current: list[RawShotRow], *, trust_labels: bool = False
+) -> bool:
     """Whether `current` is the second serve of the point `previous` began.
 
     SwingVision's `Point` counter restarts at every serve *attempt*, so a
@@ -189,13 +191,21 @@ def is_second_serve_attempt(previous: list[RawShotRow], current: list[RawShotRow
     Args:
         previous: The preceding serve attempt's shots, in order.
         current: This serve attempt's shots, in order.
+        trust_labels: Off for a SwingVision export (everything above).
+            On for rows whose producer has already decided which
+            attempts are second serves and labelled exactly those
+            `second_serve` - the independent tracker: the label alone
+            then decides, so the two can never disagree about which
+            attempts are points.
 
     Returns:
         True if both attempts are the same server's, from the same export,
         struck from the same serving side, and the first serve either did
         not land in or is followed by a serve SwingVision itself labelled
         `second_serve`. When a side is missing, the label and a first
-        serve that did not land in are both required.
+        serve that did not land in are both required. With
+        `trust_labels`: True exactly when the same server's next serve
+        is labelled `second_serve`.
     """
     first = next((s for s in previous if s.shot_type in _SERVE_TYPES), None)
     second = next((s for s in current if s.shot_type in _SERVE_TYPES), None)
@@ -203,6 +213,8 @@ def is_second_serve_attempt(previous: list[RawShotRow], current: list[RawShotRow
         return False
     if first.player != second.player or first.source_part != second.source_part:
         return False
+    if trust_labels:
+        return second.shot_type == "second_serve"
     labelled = first.shot_type == "first_serve" and second.shot_type == "second_serve"
     if first.hit_zone and second.hit_zone:
         # SwingVision calling the next serve a second serve outweighs its
@@ -664,6 +676,7 @@ def reconstruct_all(
     ad_scoring: bool = True,
     fold_chains: bool = False,
     boundaries: str = "score",
+    trust_serve_labels: bool = False,
 ) -> ReconstructionResult:
     """Full pipeline: Shots rows -> SetRecords, for use when Points is empty.
 
@@ -686,6 +699,12 @@ def reconstruct_all(
             end (`assign_game_set_boundaries`); "serve" takes a change of
             server for a game boundary (`assign_boundaries_by_server`),
             which the independent tracker passes.
+        trust_serve_labels: Off (today's behaviour for SwingVision
+            exports, whose labels are not reliable). On, an attempt is
+            folded into the next exactly when that next serve is
+            labelled `second_serve` (`is_second_serve_attempt`'s
+            `trust_labels`) - what the independent tracker passes, since
+            it labels second serves itself.
 
     Raises:
         ValueError: If `boundaries` is neither.
@@ -716,7 +735,9 @@ def reconstruct_all(
                 skipped.append(point_number)
             elif not _has_rally_shot(point_shots):
                 excluded.append(point_number)
-            elif pending is not None and is_second_serve_attempt(pending[1], point_shots):
+            elif pending is not None and is_second_serve_attempt(
+                pending[1], point_shots, trust_labels=trust_serve_labels
+            ):
                 fault = pending_fault or next(s for s in pending[1] if s.shot_type in _SERVE_TYPES)
                 merged_faults.append(pending[0])
                 if fold_chains:

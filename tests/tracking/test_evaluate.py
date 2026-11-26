@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import json
-from dataclasses import asdict
+from dataclasses import asdict, replace
 
 import pytest
 
@@ -214,6 +214,80 @@ def test_confirmed_points_score_the_trackers_original_guess():
     assert json.loads(json.dumps(result.to_dict()))["point_won"]["hits"] == 1
 
 
+def test_confirmations_are_scored_apart_for_calls_suggestions_and_unknowns():
+    record, points = _staged()
+    points[2].confirmed_by = "human"
+    # The tracker called the first, only suggested the second (wrongly, as
+    # it turned out) and had nothing for the third.
+    points[0].tracking = {"ending": {"call": "confident", "host_won": points[0].point_won}}
+    points[1].tracking = {"ending": {"call": "suggestion", "host_won": not points[1].point_won}}
+    points[2].tracking = {"ending": {"call": "unknown", "host_won": None}}
+    result = evaluate.compare_confirmed(record)
+    assert result.traced_points == 3
+    assert str(result.point_won) == "1/1 (100%)" and str(result.suggested) == "0/1 (0%)"
+    assert result.unknown == 1
+    text = "\n".join(result.lines())
+    assert "suggestions      0/1 (0%)" in text and "no winner given  1 point(s)" in text
+    assert result.to_dict()["unknown"] == 1
+    assert evaluate.winner_calls(record) == {
+        1: {"call": "confident", "host_won": points[0].point_won},
+        2: {"call": "suggestion", "host_won": not points[1].point_won},
+        3: {"call": "unknown", "host_won": None},
+    }
+    plain, _ = _staged()
+    assert evaluate.winner_calls(plain) == {}
+
+
+def test_who_won_is_scored_in_three_rows_when_the_calls_are_given():
+    reference = _points(
+        (1, 10.0 - OFFSET, "host", 3, "In"),
+        (2, 40.0 - OFFSET, "host", 2, "Net"),
+        (3, 70.0 - OFFSET, "host", 2, "Net"),
+    )
+    tracker = _points(
+        (1, 10.0, "host", 3, "In"),
+        (2, 40.0, "host", 2, "Net"),
+        (3, 70.0, "host", 2, "Net"),
+    )
+    calls = {
+        1: {"call": "confident", "host_won": True},
+        2: {"call": "suggestion", "host_won": False},
+    }  # point 3 has no call at all: unknown
+    result = evaluate.compare_points(
+        reference, tracker, reference_host="Me", tracker_host="Me", clock_offset=OFFSET,
+        calls=calls, staged_sets=[(0, 0)],
+    )
+    assert str(result.host_won) == "1/1 (100%)" and str(result.server_won) == "1/1 (100%)"
+    assert str(result.suggested) == "0/1 (0%)" and result.unknown == 1
+    spans = result.table
+    assert [row["tracker"][0]["call"] for row in spans] == ["confident", "suggestion", "unknown"]
+    assert [row["tracker"][0]["host_won"] for row in spans] == [True, None, None]
+    assert spans[1]["tracker"][0]["suggested"] is False
+    text = "\n".join(result.lines())
+    assert "tracker 0-0 (as staged)." in text and "no winner given  1 point(s)" in text
+    assert result.to_dict()["suggested"] == {"hits": 0, "total": 1, "value": 0.0}
+    shots = evaluate.compare_shots(
+        reference, tracker, reference_host="Me", tracker_host="Me", clock_offset=OFFSET,
+        calls=calls,
+    )
+    assert str(shots.host_won) == "1/1 (100%)" and str(shots.winner) == "1/1 (100%)"
+    everything = evaluate.compare_shots(
+        reference, tracker, reference_host="Me", tracker_host="Me", clock_offset=OFFSET
+    )
+    assert str(everything.host_won) == "3/3 (100%)"
+    labels = {
+        "points": [
+            {"start": 10.0, "end": 13.0, "real": True, "host_won": True},
+            {"start": 40.0, "end": 42.0, "real": True, "host_won": True},
+            {"start": 70.0, "end": 72.0, "real": True, "host_won": True},
+        ]
+    }
+    footage = evaluate.compare_footage(labels, tracker, "Me", calls=calls)
+    assert str(footage.host_won) == "1/1 (100%)" and str(footage.suggested) == "0/1 (0%)"
+    assert footage.unknown_winner == 1
+    assert "host won point (no winner given) 1 point(s)" in "\n".join(footage.lines())
+
+
 def test_confirmations_that_cannot_be_traced_or_matches_not_tracked_say_so():
     record, points = _staged()
     points[0].source_point_number = 999
@@ -364,7 +438,8 @@ def test_the_point_comparison_counts_every_category_and_scores_the_one_to_one():
     assert result.table[1]["tracker"][0]["host_serving"] is True
     text = "\n".join(result.lines())
     assert "one_to_one    2 group(s): 2 reference, 2 tracker" in text
-    assert "Set scores (host first): reference 0-0; tracker 1-0." in text
+    assert "Set scores (host first): reference 0-0; tracker 1-0 (from its rows)." in text
+    assert "no winner given  0 point(s)" in text
     assert json.dumps(result.to_dict())
     empty = evaluate.compare_points(
         [], [], reference_host="Me", tracker_host="Me", clock_offset=0.0
@@ -418,6 +493,38 @@ def test_the_tracker_is_scored_against_labels_made_from_the_footage():
     part = evaluate.compare_footage(labels, tracker, "Me", [30.0], window=(0.0, 45.0))
     assert (part.labelled_points, part.labelled_non_points) == (2, 0)
     assert str(part.points_found) == "2/2 (100%)" and str(part.ends) == "1/1 (100%)"
+
+
+def test_serving_sides_serve_attempts_and_game_lengths_are_scored_from_footage_labels():
+    def serve(point, t, kind, zone, result="In"):
+        row = _row(point, 1, t, "Me", "near", "Serve", kind, result)
+        return replace(row, hit_zone=zone)
+
+    rows = [
+        serve(1, 10.0, "first_serve", "deuce", "Net"),
+        serve(2, 18.0, "second_serve", "deuce"),
+        _row(2, 2, 19.0, "Them", "far", "Forehand", "second_return", "Net"),
+        serve(3, 40.0, "first_serve", "ad"),
+        _row(3, 2, 41.0, "Them", "far", "Forehand", "first_return", "Net"),
+    ]
+    labels = {
+        "points": [
+            {"start": 10.0, "end": 19.0, "real": True, "side": "deuce", "attempts": 2},
+            {"start": 40.0, "end": 41.0, "real": True, "side": "deuce", "attempts": 2},
+        ],
+        "games": [
+            {"start": 9.0, "end": 45.0, "points": 2},
+            {"start": 9.0, "end": 45.0, "points": 4},
+        ],
+    }
+    result = evaluate.compare_footage(labels, rows, "Me")
+    assert str(result.side) == "1/2 (50%)" and str(result.attempts) == "1/2 (50%)"
+    assert str(result.games) == "1/2 (50%)"
+    assert result.rows[-1]["tracker_points"] == 2
+    text = "\n".join(result.lines())
+    assert "serving side" in text and "points in a game" in text
+    assert result.to_dict()["games"]["total"] == 2
+    assert "Only 4 label(s)" in result.notes[0]
 
 
 def test_many_labels_carry_no_small_sample_note():

@@ -234,3 +234,17 @@ def test_resolve_point_answer_strips_a_markdown_fence_before_parsing():
     resolution = resolve_point_answer(client, ResolutionConfig(), _point(), _shots())
 
     assert resolution.point_end_type == "ace"
+
+
+def test_a_point_with_no_pre_review_value_is_not_described_as_having_one():
+    valid = json.dumps(
+        {"point_end_type": "winner", "point_won": True, "net_approach": False, "reasoning": "x"}
+    )
+    client = _FakeClient(response_text=valid)
+    point = _point()
+    point.point_won = point.point_end_type = None
+
+    resolve_point_answer(client, ResolutionConfig(), point, _shots())
+
+    system = client.messages.calls[0]["system"]
+    assert "There is no pre-review value" in system and 'point_end_type: "None"' not in system
