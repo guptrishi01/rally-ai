@@ -85,14 +85,15 @@ heuristic for review, not a probability. Every point still arrives
 
 from __future__ import annotations
 
+import bisect
 import logging
 from collections.abc import Sequence
 from dataclasses import dataclass, field, replace
 
 from .config import SegmentConfig, StrokeConfig
 from .court import COURT_LENGTH_M
-from .events import RESULT_IN, EventTrack, Shot
-from .players import FAR, NEAR, zone_of
+from .events import RESULT_IN, AudioOnsets, EventTrack, Shot
+from .players import FAR, NEAR, PlayerTracks, zone_of
 from .provenance import Provenance, Tagged
 from .strokes import OVERHEAD, SERVE, UNKNOWN, StrokeLabel, apply_strokes
 
@@ -215,9 +216,11 @@ class Attempt:
         server: The serving person, "A" or "B"; None when unknown.
         serve_zone: "deuce" or "ad", the side served from; None when
             unknown or not served.
-        zone_source: "feet" when the server's position named the side,
-            "bounce" when the serve's landing did, "return" when the
-            returner's half did (an unseen serve); None without a zone.
+        zone_source: "receiver" when the receiver's half named the side
+            (the surest: see `Standing.receiving_zone`), "feet" when the
+            server's position did, "bounce" when the serve's landing did,
+            "return" when the returner's half did (an unseen serve);
+            None without a zone.
         second_serve: Whether this attempt is the second serve after a
             fault.
         fault: Whether this attempt's serve was judged a first-serve
@@ -452,6 +455,146 @@ def serve_score(
     return weight * sure * hit.confidence
 
 
+@dataclass
+class Standing:
+    """Where the players stood and what was heard, for judging a serve.
+
+    A serve is the one shot both players set up for: the server behind
+    the baseline near the centre mark, the receiver back at their own
+    baseline. Footage of this recording's phantom points (16 looked at)
+    showed none of that - a player walking in, collecting a ball, both at
+    the net - so where the *other* player stood is evidence a hit alone
+    does not carry.
+
+    Attributes:
+        players: The player tracks, or None when there are none (every
+            question is then unanswered, and nothing is vetoed).
+        audio: Sharp sounds over the same stretch, or None.
+        config: Thresholds.
+    """
+
+    players: PlayerTracks | None = None
+    audio: AudioOnsets | None = None
+    config: SegmentConfig = field(default_factory=SegmentConfig)
+    _times: dict[str, list[float]] = field(default_factory=dict, repr=False)
+
+    def feet(self, pts: float, side: str) -> tuple[float, float] | None:
+        """Where the player at an end stood at a moment.
+
+        Args:
+            pts: The moment, seconds.
+            side: "near" or "far".
+
+        Returns:
+            Their feet on the court, from the detection nearest in time
+            within `SegmentConfig.standing_lookup_seconds`; None when
+            they were not seen then.
+        """
+        if self.players is None:
+            return None
+        observations = self.players.side(side)
+        if side not in self._times:
+            self._times[side] = [o.pts for o in observations]
+        times = self._times[side]
+        after = bisect.bisect_left(times, pts)
+        nearby = [i for i in (after - 1, after) if 0 <= i < len(times)]
+        if not nearby:
+            return None
+        best = min(nearby, key=lambda i: abs(times[i] - pts))
+        if abs(times[best] - pts) > self.config.standing_lookup_seconds:
+            return None
+        return observations[best].foot_court
+
+    def receiver_out_of_place(self, pts: float, server_side: str) -> bool:
+        """Whether the receiver was seen too far up the court to be receiving.
+
+        Args:
+            pts: When the serve was struck.
+            server_side: The server's end.
+
+        Returns:
+            True only when the other player was seen more than
+            `receiver_max_inside_m` inside their baseline. Not seen is
+            not out of place.
+        """
+        side = FAR if server_side == NEAR else NEAR
+        feet = self.feet(pts, side)
+        if feet is None:
+            return False
+        return _inside_baseline(feet, side) > self.config.receiver_max_inside_m
+
+    def server_out_of_place(self, pts: float, side: str) -> bool:
+        """Whether the player at an end was seen somewhere a server does not stand.
+
+        Args:
+            pts: When the serve would have been struck.
+            side: The server's end.
+
+        Returns:
+            True only when they were seen inside the baseline (by the
+            end's own allowance), further than `serve_max_x_m` from the
+            centre line, or more than `serve_max_behind_m` behind the
+            baseline. Not seen is not out of place.
+        """
+        feet = self.feet(pts, side)
+        if feet is None:
+            return False
+        config = self.config
+        inside = _inside_baseline(feet, side)
+        allowed = config.serve_behind_near_m if side == NEAR else config.serve_behind_far_m
+        return (
+            inside > allowed
+            or inside < -config.serve_max_behind_m
+            or abs(feet[0]) > config.serve_max_x_m
+        )
+
+    def receiving_zone(self, pts: float, server_side: str) -> str | None:
+        """The serving side, read off where the receiver stood.
+
+        The receiver stands in the half with the serving side's name
+        ("deuce" to "deuce" - 144 of 146 returns on the real sheet), two
+        to four metres from the centre line, while the server stands
+        within a metre of it. So the receiver's half says which side was
+        served from far more surely than the server's own feet do.
+
+        Args:
+            pts: When the serve was struck.
+            server_side: The server's end.
+
+        Returns:
+            "deuce" or "ad"; None when the receiver was not seen, or
+            stood within `zone_doubt_m` of the centre line.
+        """
+        side = FAR if server_side == NEAR else NEAR
+        feet = self.feet(pts, side)
+        if feet is None or abs(feet[0]) < self.config.zone_doubt_m:
+            return None
+        return zone_of(side, feet[0])
+
+    def serve_heard(self, first_hit: float) -> bool | None:
+        """Whether a strike was heard where an unseen serve would have been.
+
+        Args:
+            first_hit: When the return (the first hit seen) was struck.
+
+        Returns:
+            None without audio; otherwise whether an onset of at least
+            `unseen_serve_min_strength` lies in
+            `unseen_serve_sound_window` before the return.
+        """
+        if self.audio is None:
+            return None
+        latest, earliest = self.config.unseen_serve_sound_window
+        times, strengths = self.audio.times, self.audio.strengths
+        inside = (times >= first_hit - earliest) & (times <= first_hit - latest)
+        return bool((strengths[inside] >= self.config.unseen_serve_min_strength).any())
+
+
+def _inside_baseline(feet: tuple[float, float], side: str) -> float:
+    """Metres inside their own baseline (negative behind it) a player's feet are."""
+    return feet[1] if side == NEAR else COURT_LENGTH_M - feet[1]
+
+
 def _same_serve(shots: Sequence[Shot], first: int, second: int, config: SegmentConfig) -> bool:
     """Whether two serve candidates are one serve and its preparation."""
     one, two = shots[first].hit, shots[second].hit
@@ -468,6 +611,7 @@ def pick_serves(
     labels: dict[int, StrokeLabel],
     config: SegmentConfig | None = None,
     start: float = float("-inf"),
+    standing: Standing | None = None,
 ) -> dict[int, tuple[float, bool]]:
     """Chooses which hits are serves.
 
@@ -476,6 +620,9 @@ def pick_serves(
         labels: Stroke label per shot index (`Shot.index`).
         config: Thresholds; see `SegmentConfig`.
         start: When tracking began, seconds; unknown if omitted.
+        standing: Where the players stood. A hit struck while the other
+            player was seen well inside their own baseline is not a
+            serve - nobody receives from there.
 
     Returns:
         Position in `shots` -> (serve score, whether another candidate
@@ -486,6 +633,11 @@ def pick_serves(
         serve_score(shot, labels.get(shot.index), lead_in(shots, i, config, start), config)
         for i, shot in enumerate(shots)
     ]
+    if standing is not None:
+        scores = [
+            0.0 if score and standing.receiver_out_of_place(shot.hit.pts, shot.hit.side) else score
+            for score, shot in zip(scores, shots)
+        ]
     chosen: dict[int, tuple[float, bool]] = {}
     group: list[int] = []
 
@@ -607,7 +759,10 @@ def _doubtful_gap(gap: float, config: SegmentConfig) -> bool:
 
 
 def _rallies(
-    shots: Sequence[Shot], serves: dict[int, tuple[float, bool]], config: SegmentConfig
+    shots: Sequence[Shot],
+    serves: dict[int, tuple[float, bool]],
+    config: SegmentConfig,
+    standing: Standing | None = None,
 ) -> list[_Group]:
     """Groups the hits into served rallies and everything else.
 
@@ -615,6 +770,7 @@ def _rallies(
         shots: Shots in time order.
         serves: Position -> (score, contested) for every chosen serve.
         config: Thresholds.
+        standing: Where the players stood and what was heard, if known.
 
     Returns:
         Every group, in time order, each kind decided.
@@ -648,17 +804,65 @@ def _rallies(
     if current:
         leftovers.append(current)
     for members in leftovers:
-        groups.append(_unserved(shots, members, config))
+        groups.append(_unserved(shots, members, config, standing))
     return sorted(groups, key=lambda g: g.members[0])
 
 
-def _unserved(shots: Sequence[Shot], members: list[int], config: SegmentConfig) -> _Group:
+def _not_served(first: Shot, config: SegmentConfig, standing: Standing | None) -> str | None:
+    """Why a rally with no serve seen was not played off a serve, if it was not.
+
+    The first hit is taken for the return. So when the point was real,
+    the other player served about `return_delay_seconds` before it from
+    behind their baseline, and this player returned from their own.
+
+    Returns:
+        The reason in words, or None when nothing seen or heard says the
+        point was not served.
+    """
+    if standing is None:
+        return None
+    hit = first.hit
+    server_side = FAR if hit.side == NEAR else NEAR
+    served_at = hit.pts - config.return_delay_seconds
+    if hit.position is not None:
+        inside = _inside_baseline(hit.position, hit.side)
+        if inside > config.receiver_max_inside_m:
+            return (
+                f"its first hit was struck {inside:.1f}m inside the baseline, where nobody "
+                "receives a serve"
+            )
+    if standing.server_out_of_place(served_at, server_side):
+        return (
+            f"the {server_side} player was not standing where a server stands (behind the "
+            "baseline, near the centre mark) when its serve would have been struck"
+        )
+    if server_side in config.audible_serve_sides and standing.serve_heard(hit.pts) is False:
+        return (
+            f"no strike was heard when the {server_side} player would have served, and a "
+            "serve from the camera's end is loud"
+        )
+    return None
+
+
+def _unserved(
+    shots: Sequence[Shot],
+    members: list[int],
+    config: SegmentConfig,
+    standing: Standing | None = None,
+) -> _Group:
     """Decides whether hits outside every served rally are a point."""
     if config.match_start is not None and shots[members[0]].hit.pts < config.match_start:
         return _Group(EXCLUDED, members, reason="before the match started: warm-up")
     confident = [shots[i] for i in members if _confident(shots[i], config)]
     sides = {shot.hit.side for shot in confident}
     if len(confident) >= config.min_unserved_hits and len(sides) == 2:
+        why = _not_served(shots[members[0]], config, standing)
+        if why is not None:
+            return _Group(
+                EXCLUDED,
+                members,
+                reason=f"hits by both players, but {why}: taken for play between points",
+            )
         gaps = [shots[b].hit.pts - shots[a].hit.pts for a, b in zip(members, members[1:])]
         doubt = any(_doubtful_gap(gap, config) for gap in gaps)
         return _Group(SERVE_UNSEEN, members, doubt=doubt)
@@ -672,6 +876,87 @@ def _unserved(shots: Sequence[Shot], members: list[int], config: SegmentConfig) 
     )
 
 
+def _seen_serve(
+    shots: Sequence[Shot],
+    members: list[int],
+    labels: dict[int, StrokeLabel],
+    config: SegmentConfig,
+    standing: Standing | None,
+    rejected: bool,
+) -> int | None:
+    """Finds a serve that was *seen* inside a group no serve was picked for.
+
+    `pick_serves` asks for a quiet spell before a serve. Play between
+    points breaks it - a ball knocked back to the server, a tap on the
+    racket - and on the real recording that cost real serves their
+    point: footage showed a far-end serve, seen struck overhead from
+    behind the baseline, read as "a rally's sixth shot" behind four hits
+    that were no rally at all. So a hit seen struck as a serve or
+    overhead (not inferred) from where a server stands, with the
+    receiver not seen out of place, is taken for the serve when what
+    comes before it cannot be the point: either the group was already
+    shown not to start with a return (`rejected`), or every earlier hit
+    by the other player was inferred rather than seen.
+
+    Returns:
+        Its place in `members`, never 0; None when there is none.
+    """
+    quiet = LeadIn(float("inf"), 0, True)
+    for place in range(1, len(members)):
+        shot = shots[members[place]]
+        label = labels.get(shot.index)
+        seen = (
+            label is not None
+            and label.stroke.value in (SERVE, OVERHEAD)
+            and label.stroke.provenance is Provenance.MEASURED
+            and shot.hit.provenance is not Provenance.INFERRED
+        )
+        if not seen or serve_score(shot, label, quiet, config) <= 0:
+            continue
+        if standing is not None and standing.receiver_out_of_place(shot.hit.pts, shot.hit.side):
+            continue
+        before = [shots[i].hit for i in members[:place] if shots[i].hit.side != shot.hit.side]
+        if rejected or all(hit.provenance is Provenance.INFERRED for hit in before):
+            return place
+    return None
+
+
+def late_serves(
+    shots: Sequence[Shot],
+    serves: dict[int, tuple[float, bool]],
+    labels: dict[int, StrokeLabel],
+    config: SegmentConfig,
+    standing: Standing | None = None,
+) -> dict[int, tuple[float, bool]]:
+    """Serves seen inside groups of hits no serve was picked for.
+
+    Args:
+        shots: Shots in time order.
+        serves: The serves `pick_serves` chose.
+        labels: Stroke label per shot index.
+        config: Thresholds.
+        standing: Where the players stood and what was heard, if known.
+
+    Returns:
+        Position in `shots` -> (serve score, False) for each serve found
+        by `_seen_serve`; add them to `serves`. Warm-up is left alone.
+    """
+    found = {}
+    quiet = LeadIn(float("inf"), 0, True)
+    for group in _rallies(shots, serves, config, standing):
+        first = shots[group.members[0]].hit.pts
+        if group.kind == SERVED or (config.match_start is not None and first < config.match_start):
+            continue
+        place = _seen_serve(
+            shots, group.members, labels, config, standing, group.kind == EXCLUDED
+        )
+        if place is not None:
+            position = group.members[place]
+            shot = shots[position]
+            found[position] = (serve_score(shot, labels.get(shot.index), quiet, config), False)
+    return found
+
+
 @dataclass(frozen=True)
 class _Serve:
     """Who served an attempt, from where and when - seen or inferred."""
@@ -683,8 +968,14 @@ class _Serve:
     pts: float
 
 
-def _serve_of(group: _Group, shots: Sequence[Shot], config: SegmentConfig) -> _Serve:
+def _serve_of(
+    group: _Group, shots: Sequence[Shot], config: SegmentConfig, standing: Standing | None = None
+) -> _Serve:
     """The serve of a served or `serve_unseen` attempt.
+
+    A seen serve's side is the receiver's half when the receiver was
+    seen clear of the centre line (`Standing.receiving_zone`), else as
+    `serve_zone` reads it from the bounce or the server's feet.
 
     For an unseen serve, the first hit is the return: the server is the
     other person at the other end, served from the returner's half, the
@@ -693,6 +984,10 @@ def _serve_of(group: _Group, shots: Sequence[Shot], config: SegmentConfig) -> _S
     first = shots[group.members[0]]
     if group.kind == SERVED:
         zone, source = serve_zone(first, config)
+        if standing is not None:
+            received = standing.receiving_zone(first.hit.pts, first.hit.side)
+            if received is not None:
+                zone, source = received, "receiver"
         return _Serve(first.hit.player, first.hit.side, zone, source, first.hit.pts)
     zone = first.hit.zone if first.hit.position is not None else None
     return _Serve(
@@ -704,7 +999,12 @@ def _serve_of(group: _Group, shots: Sequence[Shot], config: SegmentConfig) -> _S
     )
 
 
-def _judge_faults(shots: Sequence[Shot], groups: list[_Group], config: SegmentConfig) -> None:
+def _judge_faults(
+    shots: Sequence[Shot],
+    groups: list[_Group],
+    config: SegmentConfig,
+    standing: Standing | None = None,
+) -> None:
     """Marks first-serve faults and the second serves that follow them.
 
     Only consecutive attempts that are not excluded are compared, exactly
@@ -712,25 +1012,41 @@ def _judge_faults(shots: Sequence[Shot], groups: list[_Group], config: SegmentCo
     must have been seen to be called a fault (a rally followed an unseen
     one, so it was in); the second serve may be one inferred from its
     return.
+
+    When both serving sides are known and equal, that alone decides: by
+    the rules a server serves twice running from the same side only when
+    the first serve was not a point - a fault, or a let. Hits the tracker
+    placed after the first serve do not outrank that: on the real
+    recording five faults went unfolded because an inferred hit made it
+    look as if the server had played on. When a side is unknown only the
+    time is left, so there a confident hit by the server after the serve,
+    or a bounce seen in, still says the serve was played.
+
+    An attempt can be both a second serve and a fault: a let is replayed,
+    so three serves running from one side are still one point (seen
+    twice on the real footage). `reconstruct_all(fold_chains=True)` folds
+    such a chain.
     """
     playing = [g for g in groups if g.kind != EXCLUDED]
     for one, two in zip(playing, playing[1:]):
-        if one.kind != SERVED or one.second:
+        if one.kind != SERVED:
             continue
-        first, second = _serve_of(one, shots, config), _serve_of(two, shots, config)
+        first = _serve_of(one, shots, config, standing)
+        second = _serve_of(two, shots, config, standing)
         if first.server != second.server or first.side != second.side:
             continue
-        if any(shots[i].hit.side == first.side for i in one.members[1:]):
-            continue  # the server played on: the serve was in
-        result = shots[one.members[0]].result
-        if result.value == RESULT_IN and result.provenance in _BOUNCE_SEEN:
-            continue  # a bounce put it in: a let, or a point, as reconstruct reads it
         gap = second.pts - first.pts
         zones = first.zone, second.zone
         if zones[0] is not None and zones[1] is not None:
             fault = zones[0] == zones[1] and gap <= config.second_serve_max_seconds
         else:
-            fault = gap <= config.second_serve_unzoned_seconds
+            result = shots[one.members[0]].result
+            played = any(
+                shots[i].hit.side == first.side and _confident(shots[i], config)
+                for i in one.members[1:]
+            )
+            seen_in = result.value == RESULT_IN and result.provenance in _BOUNCE_SEEN
+            fault = not played and not seen_in and gap <= config.second_serve_unzoned_seconds
             two.unzoned = fault
         one.fault = two.second = fault
 
@@ -754,6 +1070,7 @@ def _attempt(
     shots: Sequence[Shot],
     labels: dict[int, StrokeLabel],
     config: SegmentConfig,
+    standing: Standing | None = None,
 ) -> Attempt:
     """Builds one numbered attempt from a decided group."""
     mine = [shots[i] for i in group.members]
@@ -771,7 +1088,7 @@ def _attempt(
         for n, (shot, place) in enumerate(zip(mine, places), start=1 if seen else 2)
     )
     first = mine[0].hit
-    serve = _serve_of(group, shots, config)
+    serve = _serve_of(group, shots, config, standing)
     estimate = None
     if seen:
         label = labels[mine[0].index]
@@ -824,6 +1141,8 @@ def segment(
     config: SegmentConfig | None = None,
     stroke_config: StrokeConfig | None = None,
     tracking_start: float | None = None,
+    players: PlayerTracks | None = None,
+    audio: AudioOnsets | None = None,
 ) -> Segmentation:
     """Splits a stretch of play into numbered serve attempts.
 
@@ -837,6 +1156,13 @@ def segment(
         tracking_start: When the watched stretch began, seconds - the ball
             track's first frame if omitted. Pass an earlier time only when
             the video before the tracked stretch is known to be quiet.
+        players: The player tracks. With them, a hit struck while the
+            other player stood well up the court is not taken for a
+            serve, and a rally with no serve seen is a point only if the
+            players stood where a server and a receiver stand.
+        audio: Sharp sounds over the stretch. With them, a rally whose
+            unseen serve would have come from the camera's end is a
+            point only if a strike was heard there.
 
     Returns:
         The attempts, numbered from 1 in time order, with the re-judged
@@ -848,18 +1174,22 @@ def segment(
     frames = events.ball.frame_pts
     start = float(frames[0]) if len(frames) else float("-inf")
     start = start if tracking_start is None else tracking_start
-    picked = pick_serves(ordered, given, config, start)
+    standing = None
+    if players is not None or audio is not None:
+        standing = Standing(players, audio, config)
+    picked = pick_serves(ordered, given, config, start, standing)
+    picked.update(late_serves(ordered, picked, given, config, standing))
     relabelled = _relabel(
         events.shots, given, {ordered[i].index: score for i, (score, _) in picked.items()}
     )
     judged = apply_strokes(events, relabelled, stroke_config)
     by_index = {shot.index: shot for shot in judged.shots}
     shots = [by_index[shot.index] for shot in ordered]
-    groups = _rallies(shots, picked, config)
-    _judge_faults(shots, groups, config)
+    groups = _rallies(shots, picked, config, standing)
+    _judge_faults(shots, groups, config, standing)
     final = {label.index: label for label in relabelled}
     attempts = tuple(
-        _attempt(number, group, shots, final, config)
+        _attempt(number, group, shots, final, config, standing)
         for number, group in enumerate(groups, start=1)
     )
     segmentation = Segmentation(attempts, judged, relabelled, config)

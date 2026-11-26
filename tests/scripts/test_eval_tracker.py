@@ -92,3 +92,36 @@ def test_a_match_not_staged_by_the_tracker_is_refused(tmp_path, capsys):
     staged = _stage(tmp_path, tracking=False)
     assert eval_tracker.main([str(staged)]) == 2
     assert "was not staged by the tracker" in capsys.readouterr().err
+
+
+def test_points_and_footage_labels_are_scored_too(tmp_path, monkeypatch, capsys):
+    monkeypatch.setattr(eval_tracker, "SwingVisionParser", FakeParser)
+    staged = _stage(tmp_path)
+    record = review.load_pending(staged)
+    record.tracking["ends"] = {"swaps": [{"pts": 25.0}]}
+    review.save_pending(record, tmp_path)
+    labels = tmp_path / "labels.json"
+    labels.write_text(
+        json.dumps(
+            {
+                "points": [
+                    {"start": 10.0, "end": 11.4, "real": True, "server": "host", "host_won": True}
+                ],
+                "ends": [{"start": 12.0, "end": 39.0, "changed": True}],
+            }
+        ),
+        encoding="utf-8",
+    )
+    out = tmp_path / "score.json"
+    code = eval_tracker.main(
+        [str(staged), "--reference", "export.xlsx", "--clock-offset", "2.0",
+         "--footage-labels", str(labels), "--json", str(out)]
+    )
+    assert code == 0
+    printed = capsys.readouterr().out
+    assert "one_to_one    2 group(s)" in printed
+    assert "real points found as one point   1/1 (100%)" in printed
+    assert "changes of ends                  1/1 (100%)" in printed
+    results = json.loads(out.read_text(encoding="utf-8"))
+    assert results["points"]["groups"]["one_to_one"] == [2, 2, 2]
+    assert results["footage"]["file"] == "labels.json"

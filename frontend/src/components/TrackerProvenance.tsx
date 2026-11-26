@@ -136,6 +136,11 @@ export function PointTrackingPanel({ tracking }: { tracking: PointTracking }) {
         {tracking.server_side && ` Served from the ${tracking.server_side} end.`}
         {tracking.second_serve && ' A second serve.'}
       </p>
+      {tracking.ending && tracking.ending.known !== 'seen' && (
+        <p className="mt-2 text-[13px] leading-relaxed" data-testid="tracker-ending">
+          {tracking.ending.note}
+        </p>
+      )}
       {tracking.reasons.length > 0 && (
         <p className="mt-1 text-[12px] leading-relaxed text-[var(--color-dim)]">
           {tracking.reasons.join(' · ')}

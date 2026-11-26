@@ -116,6 +116,19 @@ def test_a_point_without_a_fault_lists_only_its_own_shots():
     point = review_view.point_provenance(_attempt([SERVE]))
     assert point["folded_fault"] is False
     assert len(point["shots"]) == 1
+    assert point["ending"] is None  # staged before endings were recorded
+
+
+def test_how_the_ending_is_known_reaches_the_reviewer():
+    block = dict(_attempt([SERVE]), ending={"known": "unseen", "note": "A placeholder."})
+    assert review_view.point_provenance(block)["ending"] == {
+        "known": "unseen",
+        "note": "A placeholder.",
+    }
+    match = review_view.match_provenance(
+        {"summary": {"endings": {"seen": 3, "rules": 1, "unseen": 2}}, "ends": {"swaps": []}}
+    )
+    assert match["endings"]["unseen"] == 2 and match["ends"] == {"swaps": []}
 
 
 def test_a_match_without_a_block_has_no_provenance():
@@ -150,6 +163,8 @@ def test_a_match_summary_carries_the_coverage_line_and_its_denominators():
         "range": [0.0, 600.0],
         "setup": None,
         "retraining": None,
+        "endings": None,
+        "ends": None,
     }
 
 

@@ -121,9 +121,11 @@ def point_provenance(block: Mapping | None) -> dict | None:
     Returns:
         None when there is no block. Otherwise the attempt's kind, its
         segmentation confidence and the reasons behind it, the server's
-        end, whether a first-serve fault was folded into it, and one
-        `shot_provenance` per shot - the folded fault's shots first (part
-        "folded_fault"), as they happened first.
+        end, whether a first-serve fault was folded into it, how the
+        point's ending is known (`ending`: "seen", "rules" or "unseen",
+        with a sentence - None for blocks staged before it existed), and
+        one `shot_provenance` per shot - the folded fault's shots first
+        (part "folded_fault"), as they happened first.
     """
     if not block:
         return None
@@ -139,6 +141,7 @@ def point_provenance(block: Mapping | None) -> dict | None:
         "server_side": attempt.server_side,
         "second_serve": attempt.second_serve,
         "folded_fault": attempt.folded_fault is not None,
+        "ending": attempt.ending,
         "shots": shots,
     }
 
@@ -159,6 +162,9 @@ def match_provenance(block: Mapping | None) -> dict | None:
         camera position's score and what it makes weak) and `retraining`
         (whether a ball model retrained on footage like this is
         suggested, and why). Either is None when the block lacks it.
+        `endings` counts the points by how their ending is known, and
+        `ends` is the change-of-ends review (`ends.EndsReview.to_dict`);
+        both None for blocks staged before they existed.
     """
     if not block:
         return None
@@ -178,6 +184,8 @@ def match_provenance(block: Mapping | None) -> dict | None:
         "range": parsed.extra.get("range"),
         "setup": _setup(parsed.extra.get("calibration")),
         "retraining": _retraining(parsed.extra.get("retraining")),
+        "endings": summary.get("endings"),
+        "ends": parsed.extra.get("ends"),
     }
 
 

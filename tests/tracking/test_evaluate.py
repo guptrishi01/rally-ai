@@ -244,3 +244,182 @@ def test_tracker_confidence_reads_every_trace_including_folded_faults():
     }
     assert evaluate.tracker_confidence(tracking) == {(2, 1): 0.7, (1, 1): 0.3, (3, 1): 0.9}
     assert evaluate.tracker_confidence(None) == {}
+
+
+# --------------------------------------------------------------------------
+# Who served and who won, by person; and points lined up in time
+# --------------------------------------------------------------------------
+
+
+def test_who_served_and_who_won_are_scored_by_person_not_only_by_end():
+    result = _compare()
+    assert str(result.server_identity) == "3/3 (100%)"
+    assert str(result.host_won) == "3/3 (100%)"
+    assert {k: str(v) for k, v in result.precision_by_side.items()} == {
+        "near": "2/3 (67%)",  # the extra hit at 45s was at the near end
+        "far": "4/4 (100%)",
+    }
+    lines = "\n".join(result.lines())
+    assert "server is host   3/3" in lines and "host won point   3/3" in lines
+    assert "precision, near 2/3" in lines
+    assert result.to_dict()["precision_by_side"]["far"]["total"] == 4
+
+
+def test_a_missed_change_of_ends_shows_as_server_identity_not_server_end():
+    # The same shots at the same ends, but the tracker has host and guest
+    # the wrong way round - what one missed change of ends does.
+    swapped = [
+        _row(r.point_number, r.shot_number, r.video_time, {"Me": "Them", "Them": "Me"}[r.player],
+             r.hit_side, r.stroke, r.shot_type, r.result)
+        for r in _tracker()
+    ]
+    result = evaluate.compare_shots(
+        _reference(), swapped, reference_host="Ref", tracker_host="Me", clock_offset=OFFSET
+    )
+    assert str(result.server_side) == "3/3 (100%)"
+    assert str(result.server_identity) == "0/3 (0%)"
+    # "The server won" cannot see it; "the host won" can.
+    assert str(result.winner) == "3/3 (100%)" and str(result.host_won) == "0/3 (0%)"
+
+
+def _points(*specs):
+    """Rows for points given as (number, start, server, shots, last result)."""
+    rows = []
+    for number, start, server, shots, result in specs:
+        for n in range(shots):
+            host = (n % 2 == 0) == (server == "host")
+            rows.append(
+                _row(
+                    number,
+                    n + 1,
+                    start + 1.5 * n,
+                    "Me" if host else "Them",
+                    "near" if host else "far",
+                    "Serve" if n == 0 else "Forehand",
+                    "first_serve" if n == 0 else "in_play",
+                    result if n == shots - 1 else "In",
+                )
+            )
+    return rows
+
+
+def test_points_are_reconstructed_and_placed_in_time():
+    fault = _points((1, 10.0, "host", 1, "Net"))
+    fault[0] = evaluate.RawShotRow(**{**asdict(fault[0]), "hit_zone": "deuce"})
+    second = _points((2, 18.0, "host", 3, "Out"))
+    second[0] = evaluate.RawShotRow(
+        **{**asdict(second[0]), "hit_zone": "deuce", "shot_type": "second_serve"}
+    )
+    untimed = _row(2, 9, None, "Me", "near", "Forehand", "in_play")
+    spans, result = evaluate.point_spans(fault + second + [untimed], "Me", offset=2.0)
+    (span,) = spans
+    assert (span.number, span.fault_number, span.shots) == (2, 1, 3)
+    assert (span.start, span.end) == (12.0, 23.0)  # from the folded fault's serve
+    assert span.host_serving and not span.host_won and span.server_side == "near"
+    assert span.to_dict()["fault_number"] == 1
+    assert evaluate.set_scores(result) == [(0, 0)]
+
+
+def test_points_align_as_one_to_one_missed_split_merged_complex_and_extra():
+    def span(number, start, end):
+        return evaluate.PointSpan(number, start, end, True, True, "near", 2)
+
+    reference = [span(1, 10, 15), span(2, 40, 50), span(3, 70, 72), span(4, 76, 80),
+                 span(5, 100, 105), span(6, 130, 140), span(7, 143, 150)]
+    tracker = [span(11, 10.2, 15.5), span(12, 40, 44), span(13, 46, 50), span(14, 70, 80),
+               span(15, 130, 142.0), span(16, 142.5, 150), span(17, 200, 205)]
+    groups = evaluate.align_points(reference, tracker)
+    assert groups == [
+        (evaluate.ONE_TO_ONE, [0], [0]),
+        (evaluate.SPLIT, [1], [1, 2]),
+        (evaluate.MERGED, [2, 3], [3]),
+        (evaluate.MISSED, [4], []),
+        (evaluate.COMPLEX, [5, 6], [4, 5]),
+        (evaluate.EXTRA, [], [6]),
+    ]
+
+
+def test_the_point_comparison_counts_every_category_and_scores_the_one_to_one():
+    reference = _points(
+        (1, 8.0, "host", 3, "In"), (2, 38.0, "guest", 2, "Net"), (3, 68.0, "host", 2, "In")
+    )
+    tracker = _points(
+        (1, 10.0, "host", 3, "In"),  # agrees
+        (2, 40.0, "host", 2, "Net"),  # the same point with host and guest swapped
+        (4, 120.0, "guest", 2, "Out"),  # nothing in the reference
+    )
+    result = evaluate.compare_points(
+        reference, tracker, reference_host="Me", tracker_host="Me", clock_offset=OFFSET,
+        window=(0.0, 200.0),
+    )
+    assert (result.reference_points, result.tracker_points) == (3, 3)
+    assert result.groups[evaluate.ONE_TO_ONE] == (2, 2, 2)
+    assert result.groups[evaluate.MISSED] == (1, 1, 0)
+    assert result.groups[evaluate.EXTRA] == (1, 0, 1)
+    assert str(result.server_identity) == "1/2 (50%)" and str(result.host_won) == "1/2 (50%)"
+    assert str(result.server_won) == "2/2 (100%)"
+    assert [row["category"] for row in result.table] == [
+        "one_to_one", "one_to_one", "missed", "extra"
+    ]
+    assert result.table[1]["tracker"][0]["host_serving"] is True
+    text = "\n".join(result.lines())
+    assert "one_to_one    2 group(s): 2 reference, 2 tracker" in text
+    assert "Set scores (host first): reference 0-0; tracker 1-0." in text
+    assert json.dumps(result.to_dict())
+    empty = evaluate.compare_points(
+        [], [], reference_host="Me", tracker_host="Me", clock_offset=0.0
+    )
+    assert "reference none; tracker none" in "\n".join(empty.lines())
+
+
+# --------------------------------------------------------------------------
+# Labels checked against the footage
+# --------------------------------------------------------------------------
+
+
+def test_the_tracker_is_scored_against_labels_made_from_the_footage():
+    tracker = _points(
+        (1, 10.0, "host", 3, "In"),
+        (2, 40.0, "host", 2, "Net"),
+        (3, 60.0, "guest", 2, "Net"),
+        (4, 64.0, "guest", 2, "Out"),
+        (5, 120.0, "guest", 2, "Out"),
+    )
+    labels = {
+        "points": [
+            {"start": 10.0, "end": 13.0, "real": True, "server": "host", "host_won": True},
+            {"start": 40.0, "end": 42.0, "real": True, "server": "guest", "host_won": None},
+            {"start": 59.0, "end": 66.0, "real": True},  # the tracker split it in two
+            {"start": 90.0, "end": 95.0, "real": True, "server": "host", "host_won": False},
+            {"start": 119.0, "end": 122.0, "real": False, "note": "a ball knocked back"},
+            {"start": 150.0, "end": 152.0, "real": False},
+        ],
+        "ends": [
+            {"start": 20.0, "end": 39.0, "changed": True},
+            {"start": 70.0, "end": 85.0, "changed": False},
+            {"start": 100.0, "end": 118.0, "changed": True},
+        ],
+    }
+    result = evaluate.compare_footage(labels, tracker, "Me", swap_times=[30.0, 75.0])
+    assert (result.labelled_points, result.labelled_non_points) == (4, 2)
+    assert str(result.points_found) == "2/4 (50%)"
+    assert str(result.points_missed) == "1/4 (25%)" and str(result.points_split) == "1/4 (25%)"
+    assert str(result.non_points_clean) == "1/2 (50%)"
+    assert str(result.server) == "1/2 (50%)" and str(result.host_won) == "1/1 (100%)"
+    assert str(result.ends) == "1/3 (33%)"
+    assert len(result.rows) == 9 and result.rows[-1]["tracker_swaps"] == 0
+    assert "Only 9 label(s)" in result.notes[0]
+    text = "\n".join(result.lines())
+    assert "the truth, as far as it was sampled" in text and "changes of ends" in text
+    assert result.to_dict()["server"] == {"hits": 1, "total": 2, "value": 0.5}
+    nothing = evaluate.compare_footage({}, tracker, "Me")
+    assert str(nothing.points_found) == "0/0 (n/a)"
+    # Labels outside the stretch that was tracked are left out, not scored as missed.
+    part = evaluate.compare_footage(labels, tracker, "Me", [30.0], window=(0.0, 45.0))
+    assert (part.labelled_points, part.labelled_non_points) == (2, 0)
+    assert str(part.points_found) == "2/2 (100%)" and str(part.ends) == "1/1 (100%)"
+
+
+def test_many_labels_carry_no_small_sample_note():
+    labels = {"ends": [{"start": k, "end": k + 1, "changed": False} for k in range(30)]}
+    assert evaluate.compare_footage(labels, [], "Me").notes == ()

@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import json
 import logging
+from dataclasses import replace
 from types import SimpleNamespace
 
 import cv2
@@ -654,7 +655,7 @@ def _judged(calibration, ids, looks, away=60.0):
     tracker = players.PlayerTracker(ScriptedDetector([]), calibration, QUICK, crop=False)
     tracker._settled_ids = {"near": {1}, "far": {2}}
     tracker._settled_last = 10.0
-    tracker._known = {"near": look(RED), "far": look(BLUE)}
+    tracker._templates = {("A", "near"): look(RED), ("B", "far"): look(BLUE)}
     arrangement = players._Run(
         pts=10.0 + away,
         frame=700,
@@ -817,3 +818,82 @@ def test_a_recalibrated_tracker_places_feet_and_crops_through_the_new_court(cali
     whole = players.PlayerTracker(ScriptedDetector([]), calibration, QUICK, crop=False)
     whole.recalibrate(moved)
     assert whole._calibration is moved and whole._region is None
+
+
+# ------------------------------------------- looks per person and end; the log
+
+
+def _look(colour):
+    image = np.full((40, 40, 3), colour, dtype=np.uint8)
+    return players.appearance(image, (0.0, 0.0, 40.0, 40.0))
+
+
+def test_every_judged_arrangement_is_logged_with_its_margin(calibration):
+    swapped = _judged(calibration, {"near": {16}, "far": {2}}, (BLUE, RED))
+    (logged,) = swapped.candidates
+    assert logged.accepted and logged.margin == pytest.approx(1.0) and not logged.same_end
+    assert (logged.pts, logged.judged_pts, logged.away) == (70.0, 70.0, 60.0)
+    assert logged.to_dict()["margin"] == 1.0 and "earlier selves" in logged.reason
+
+    same = _judged(calibration, {"near": {5}, "far": {6}}, (RED, BLUE))
+    (logged,) = same.candidates
+    assert not logged.accepted and logged.margin == pytest.approx(-1.0)
+    assert not logged.same_end  # neither has yet been seen at the other end
+    assert "under the 0.15 a change of ends needs" in logged.reason
+
+    hasty = _judged(calibration, {"near": {1, 2}, "far": {3}}, (BLUE, RED), away=2.0)
+    assert "too soon for a change of ends" in hasty.candidates[0].reason
+
+    slip = _judged(calibration, {"near": {2}, "far": {1}}, (RED, BLUE))
+    assert "tracking slip" in slip.candidates[0].reason and not slip.candidates[0].accepted
+
+
+def test_a_person_is_matched_with_how_they_looked_at_either_end(calibration):
+    tracker = players.PlayerTracker(ScriptedDetector([]), calibration, QUICK, crop=False)
+    assert tracker._match(_look(RED), "A", "near") == (0.0, False)  # nothing remembered yet
+    tracker._templates = {("A", "far"): _look(RED)}
+    assert tracker._match(_look(RED), "A", "near") == (pytest.approx(1.0), False)
+    tracker._templates[("A", "near")] = _look(BLUE)
+    assert tracker._match(_look(RED), "A", "near") == (pytest.approx(1.0), True)
+
+
+def test_a_look_is_remembered_as_a_long_running_mean(calibration):
+    config = replace(QUICK, appearance_memory=3)
+    tracker = players.PlayerTracker(ScriptedDetector([]), calibration, config, crop=False)
+    tracker._learn("near", _look(RED))
+    assert players.similarity(tracker._templates[("A", "near")], _look(RED)) == pytest.approx(1.0)
+    for _ in range(3):
+        tracker._learn("near", _look(BLUE))
+    # Three sightings of something else move it three quarters of the way...
+    assert players.similarity(tracker._templates[("A", "near")], _look(BLUE)) == pytest.approx(0.75)
+    for _ in range(20):
+        tracker._learn("near", _look(RED))
+    # ...and beyond its memory the oldest sightings count for no more.
+    assert tracker._template_counts[("A", "near")] == 4
+
+
+def test_only_sightings_on_the_court_are_remembered(calibration):
+    # Players standing out by the benches settle an arrangement but teach
+    # nothing about what the players of this court look like.
+    steps = standing(30, near_spot=(-7.0, 2.0), far_spot=(7.0, 22.0))
+    tracker = players.PlayerTracker(ScriptedDetector(scene(calibration, steps)[1]), calibration,
+                                    QUICK, crop=False)
+    for frame in scene(calibration, steps)[0]:
+        tracker.update(frame)
+    assert tracker._templates == {}
+    steps = standing(30)
+    tracker = players.PlayerTracker(ScriptedDetector(scene(calibration, steps)[1]), calibration,
+                                    QUICK, crop=False)
+    for frame in scene(calibration, steps)[0]:
+        tracker.update(frame)
+    assert set(tracker._templates) == {("A", "near"), ("B", "far")}
+
+
+def test_a_snapshot_from_before_looks_were_kept_per_person_still_resumes(calibration):
+    tracker = players.PlayerTracker(ScriptedDetector([]), calibration, QUICK, crop=False)
+    del tracker._templates, tracker._template_counts, tracker._candidates
+    tracker._known = {"near": _look(RED), "far": _look(BLUE)}
+    resumed = players.PlayerTracker.resume(tracker.snapshot(), ScriptedDetector([]))
+    assert set(resumed._templates) == {("A", "near"), ("B", "far")}
+    assert resumed._template_counts == {("A", "near"): 1, ("B", "far"): 1}
+    assert resumed.candidates == () and not hasattr(resumed, "_known")

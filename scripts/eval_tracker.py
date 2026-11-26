@@ -15,6 +15,18 @@ are reported as agreement, never as accuracy. Confirmed points (the review
 modal's "confirm") are human judgements and are always scored when there
 are any.
 
+Against the export the output has two parts: shots (recall and precision by
+end, who served, who won) and **points** - which reference points the
+tracker found one-to-one, missed, split, merged or added, with host-won and
+server-identity agreement on the one-to-one ones and both set scores. The
+full point-alignment table goes into `--json`.
+
+`--footage-labels` is the scorer that matters most: a small JSON file of
+points and changes of ends that somebody checked **against the video
+itself** (see `tracking.evaluate.compare_footage` for its shape; times are
+on the video's own clock). The footage is the truth; the export is only a
+convenient index of where to look.
+
 `--clock-offset` is added to the export's `Video Time` to put it on the
 video's clock (1.99s on the 2026-08-21 recording, measured from its audio).
 Without it the offset is estimated by pairing shots, and the output says
@@ -55,6 +67,9 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--end", type=float, help="score up to here")
     parser.add_argument("--tolerance", type=float, default=0.15, help="shot pairing, seconds")
     parser.add_argument("--serve-tolerance", type=float, default=0.3, help="serve pairing")
+    parser.add_argument(
+        "--footage-labels", type=Path, help="JSON labels checked against the video itself"
+    )
     parser.add_argument("--json", type=Path, help="also write the results here as JSON")
     return parser
 
@@ -66,7 +81,8 @@ def evaluate_staged(args: argparse.Namespace) -> dict:
         args: Parsed arguments.
 
     Returns:
-        The results, JSON-ready: "reference" (or None) and "confirmed".
+        The results, JSON-ready: "reference" (or None), "points" and
+        "footage" when asked for, and "confirmed".
 
     Raises:
         ValueError: If the staged match was not made by the tracker.
@@ -76,6 +92,7 @@ def evaluate_staged(args: argparse.Namespace) -> dict:
         raise ValueError(f"{args.pending.name} was not staged by the tracker: nothing to score.")
     tracking = record.tracking
     rows = [RawShotRow(**row) for row in tracking["shots"]]
+    host = (tracking.get("settings") or {}).get("host_name", "")
     results: dict = {"pending": str(args.pending), "reference": None}
     if args.reference is not None:
         export = SwingVisionParser(ImportConfig()).parse(args.reference)
@@ -89,7 +106,7 @@ def evaluate_staged(args: argparse.Namespace) -> dict:
             export.shots,
             rows,
             reference_host=export.settings.host_name,
-            tracker_host=(tracking.get("settings") or {}).get("host_name", ""),
+            tracker_host=host,
             clock_offset=args.clock_offset,
             tolerance=args.tolerance,
             serve_tolerance=args.serve_tolerance,
@@ -98,6 +115,25 @@ def evaluate_staged(args: argparse.Namespace) -> dict:
         )
         print("\n".join(comparison.lines()))
         results["reference"] = {"file": args.reference.name, **comparison.to_dict()}
+        points = evaluate.compare_points(
+            export.shots,
+            rows,
+            reference_host=export.settings.host_name,
+            tracker_host=host,
+            clock_offset=comparison.clock_offset,
+            window=window,
+        )
+        print("\n".join(points.lines()))
+        results["points"] = points.to_dict()
+    if args.footage_labels is not None:
+        labels = json.loads(args.footage_labels.read_text(encoding="utf-8"))
+        swaps = [swap["pts"] for swap in (tracking.get("ends") or {}).get("swaps") or []]
+        covered = tracking.get("range")
+        footage = evaluate.compare_footage(
+            labels, rows, host, swaps, window=tuple(covered) if covered else None
+        )
+        print("\n".join(footage.lines()))
+        results["footage"] = {"file": args.footage_labels.name, **footage.to_dict()}
     confirmed = evaluate.compare_confirmed(record)
     print("\n".join(confirmed.lines()))
     results["confirmed"] = confirmed.to_dict()
@@ -117,7 +153,7 @@ def main(argv: list[str] | None = None) -> int:
     configure_logging()
     try:
         results = evaluate_staged(args)
-    except (ValueError, OSError, KeyError, zipfile.BadZipFile) as error:
+    except (ValueError, OSError, KeyError, zipfile.BadZipFile, json.JSONDecodeError) as error:
         print(f"error: {error}", file=sys.stderr)
         return 2
     if args.json is not None:

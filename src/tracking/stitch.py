@@ -61,8 +61,16 @@ import numpy as np
 
 from .ball import _GAP_BUCKETS, _LONGEST_BUCKET, BallQuality, BallTrack, SceneStats
 from .config import BallConfig, EventConfig, PipelineConfig, PlayerConfig
-from .events import BounceEvent, EventTrack, HitEvent, NetEvent, join_shots
-from .players import EndSwap, PlayerObservation, PlayerTracks, label_tracks
+from .events import (
+    BounceEvent,
+    EventTrack,
+    HitEvent,
+    KinkDiscard,
+    NetEvent,
+    drop_hasty_returns,
+    join_shots,
+)
+from .players import EndSwap, PlayerObservation, PlayerTracks, SwapCandidate, label_tracks
 from .provenance import Provenance
 from .strokes import PoseSample
 
@@ -452,6 +460,13 @@ class ChunkResult:
             decoding never produced - a corrupt or cut stretch.
         skipped_frames: Frames of its stretch the dead-time pre-pass
             skipped (decoded, not tracked).
+        swap_candidates: Every arrangement the player tracker has judged
+            so far in the run, accepted or not (cumulative, like
+            `swaps`); empty for checkpoints written before they were
+            logged.
+        discards: Why each kink in its stretch was taken for no event
+            (`events.KinkDiscard`); empty for checkpoints written before
+            reasons were kept.
     """
 
     window: ChunkWindow
@@ -479,6 +494,8 @@ class ChunkResult:
     expected_frames: int | None = None
     decode_holes: tuple[tuple[float, float, int], ...] = ()
     skipped_frames: int = 0
+    swap_candidates: tuple[SwapCandidate, ...] = ()
+    discards: tuple[KinkDiscard, ...] = ()
 
 
 def decode_holes(
@@ -701,6 +718,45 @@ class StitchedMatch:
     report: StitchReport
 
 
+def relabel_players(
+    stitched: StitchedMatch,
+    swaps: Sequence[EndSwap],
+    events: EventConfig | None = None,
+    players: PlayerConfig | None = None,
+) -> StitchedMatch:
+    """Names every observation and hit again from a revised list of changes of ends.
+
+    Used when `ends.review_ends` moved a change of ends into its break
+    or added one the rules called for: who is "A" and who "B" at each
+    moment follows from the changes of ends alone.
+
+    Args:
+        stitched: The merged match.
+        swaps: The changes of ends to label by.
+        events: How shots are joined and judged.
+        players: Supplies how far `PlayerTracks.at` interpolates.
+
+    Returns:
+        The same match with `players` and every hit's `player` relabelled
+        and the shots joined again; poses and scene are unchanged.
+    """
+    old = stitched.players
+    tracks = label_tracks(
+        near=old.near,
+        far=old.far,
+        swaps=swaps,
+        detector_times=old.detector_times,
+        source=old.source,
+        config=players,
+        rejected_people=old.rejected_people,
+    )
+    track = stitched.events
+    hits = [replace(hit, player=tracks.player_at(hit.pts, hit.side)) for hit in track.hits]
+    shots, kept = join_shots(hits, track.bounces, track.nets, events or track.config)
+    relabelled = replace(track, hits=tuple(hits), bounces=tuple(kept), shots=tuple(shots))
+    return replace(stitched, events=relabelled, players=tracks)
+
+
 def merge_chunks(
     chunks: Sequence[ChunkResult],
     pipeline: PipelineConfig | None = None,
@@ -740,6 +796,7 @@ def merge_chunks(
     # A chunk named each hitter from the changes of ends it knew of; a
     # change judged in a later chunk can still rename them.
     hits = [replace(hit, player=tracks.player_at(hit.pts, hit.side)) for hit in hits]
+    hits = drop_hasty_returns(hits, events)
     shots, kept = join_shots(hits, bounces, nets, events)
     scene = merge_scenes([chunk.scene for chunk in chunks])
     ball = CompactBallTrack.concatenate([chunk.ball for chunk in chunks], scene)
@@ -751,6 +808,7 @@ def merge_chunks(
         ball=ball,
         config=events,
         discarded_kinks=sum(chunk.discarded_kinks for chunk in chunks),
+        discards=tuple(d for chunk in chunks for d in chunk.discards),
     )
     found: dict[float, tuple[PoseSample, ...]] = {}
     for chunk in chunks:

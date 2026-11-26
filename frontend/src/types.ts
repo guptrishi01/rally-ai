@@ -252,6 +252,8 @@ export interface PointTracking {
   server_side: string | null
   second_serve: boolean
   folded_fault: boolean
+  /** How the point's ending is known; absent for matches staged before it existed. */
+  ending?: { known: 'seen' | 'rules' | 'unseen'; note: string } | null
   shots: ShotProvenance[]
 }
 

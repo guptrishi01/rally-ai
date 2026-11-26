@@ -27,13 +27,21 @@ Field by field
   `guesses` with its reason: a shot hit back is `In`; a serve judged a
   fault is `Out` if the ball crossed the net (the receiver swatted it or a
   bounce was seen beyond it) and `Net` otherwise; a lone first serve not
-  served again from that side is `In` (unreturned); a rally's last shot
-  is `Out` if it crossed and `Net` otherwise - on the real sheet 62% of
-  points end on an error. Before those priors, a bounce too close to call
-  leans the way its measured margin points. After them, the rules of
-  scoring settle what they can (`endings`): a game's length and its seen
-  winners often leave one possible winner for an unseen point, and that
-  point's last result is set to match, tagged `endings-v1`. A fault
+  served again from that side is `In` (unreturned). A bounce too close to
+  call leans the way its measured margin points. **A rally's last shot
+  whose landing was not seen has no result at all** (`None`), and neither
+  has a lone second serve: it used to be written as `Net` ("62% of points
+  end on an error"), which was right for 31 of 61 such points on the real
+  recording - a coin toss dressed as a finding. `reconstruct` still has
+  to give the point to someone and gives it against the last hitter, so
+  the point's `tracking` block says `ending: unseen` and the notes count
+  them: that winner is a placeholder for review, not a reading. The rules
+  of scoring then settle what they can (`endings`): a game's length and
+  its seen winners often leave one possible winner for an unseen point,
+  and that point's last result is set to match, tagged `endings-v1` -
+  `In` when the last hitter must have won, `Out` when they lost and the
+  ball was seen past the net, and left `None` when they lost and it was
+  not. A fault
   overrides an *inferred* `In` (the events stage infers `In` whenever the
   other player hits next, and receivers swat faults back); an `In` read
   off a bounce is never overridden.
@@ -82,6 +90,7 @@ from .events import (
     RESULT_NET,
     RESULT_OUT,
     RESULTS,
+    AudioOnsets,
     EventTrack,
     Shot,
 )
@@ -262,7 +271,7 @@ def validate_row(
     check(row.player in (settings.host_name, settings.guest_name), f"player {row.player!r}")
     check(row.shot_type in SHOT_TYPES, f"shot_type {row.shot_type!r}")
     check(row.stroke in STROKES + (FEED, unknown_stroke), f"stroke {row.stroke!r}")
-    check(row.result in RESULTS, f"result {row.result!r}")
+    check(row.result is None or row.result in RESULTS, f"result {row.result!r}")
     check(row.video_time is not None and row.video_time >= 0, f"video_time {row.video_time!r}")
     check(row.hit_side in SIDES, f"hit_side {row.hit_side!r}")
     check(row.hit_zone is None or row.hit_zone in ZONES, f"hit_zone {row.hit_zone!r}")
@@ -418,6 +427,9 @@ class AttemptBlock:
             this attempt, when there was one.
         serve_estimate: For a serve inferred from its return, when it was
             struck (seconds); None otherwise.
+        ending: How the point's ending is known: `{"known": "seen" |
+            "rules" | "unseen", "note": ...}`; None for a fault or play
+            between points, and for blocks staged before it existed.
     """
 
     number: int
@@ -435,12 +447,14 @@ class AttemptBlock:
     shots: tuple[ShotTrace, ...]
     folded_fault: AttemptBlock | None = None
     serve_estimate: float | None = None
+    ending: dict | None = None
 
     def to_dict(self) -> dict:
         """Serialises to the form `TrackedMatch.attempt_block` writes.
 
         Returns:
-            Every attribute; `folded_fault` only when there is one.
+            Every attribute; `folded_fault` and `ending` only when there
+            is one.
         """
         out = {
             "number": self.number,
@@ -460,6 +474,8 @@ class AttemptBlock:
         }
         if self.folded_fault is not None:
             out["folded_fault"] = self.folded_fault.to_dict()
+        if self.ending is not None:
+            out["ending"] = dict(self.ending)
         return out
 
     @classmethod
@@ -490,6 +506,7 @@ class AttemptBlock:
             shots=tuple(ShotTrace.from_dict(shot) for shot in data.get("shots", ())),
             folded_fault=None if folded is None else cls.from_dict(folded),
             serve_estimate=data.get("serve_estimate"),
+            ending=data.get("ending"),
         )
 
 
@@ -615,13 +632,12 @@ def _result(attempt: Attempt, place: int) -> tuple[Tagged, str | None]:
         )
     if segmented.position == 0 and not attempt.second_serve:
         return _guess(RESULT_IN, "a lone first serve not served again from that side: unreturned")
-    value = RESULT_OUT if _crossed(shot) else RESULT_NET
-    if segmented.position == 0:
-        what = "a lone second serve, read as a double fault"
-    else:
-        what = "the last shot of the rally, read as an error (62% of points end on one)"
-    side = "crossed the net" if value == RESULT_OUT else "was not seen past the net"
-    return _guess(value, f"{what}: {value} because the ball {side}")
+    what = "a lone second serve" if segmented.position == 0 else "the last shot of the rally"
+    side = "crossed the net" if _crossed(shot) else "was not seen past the net"
+    return Tagged(None, Provenance.INFERRED, None, SOURCE), (
+        f"{what}: the ball {side} and its landing was not seen, so no result is given and who "
+        "won the point is not known"
+    )
 
 
 def _zone(attempt: Attempt, segmented: SegmentedShot, config: AssembleConfig) -> Tagged | None:
@@ -852,6 +868,10 @@ def _settle_endings(
             hitter = _person(rows[index].player, setup)
             winner = servers[number] if server_won else _other_person(servers[number])
             value = RESULT_IN if winner == hitter else _error(shot_of[number])
+            if value == RESULT_NET:
+                # They lost the point on this shot, but whether into the
+                # net or long was not seen.
+                value = None
             rows[index] = replace(rows[index], result=value)
             trace = traces[index]
             fields = dict(trace.fields)
@@ -892,6 +912,8 @@ class TrackedMatch:
         summary: Counts, provenance, model versions and quality - the
             match-level `tracking` block.
         source: What produced it.
+        endings: Attempt number -> how its ending is known (see
+            `point_endings`), for every attempt that is a point.
     """
 
     export: RawMatchExport
@@ -901,6 +923,7 @@ class TrackedMatch:
     notes: tuple[str, ...] = ()
     summary: dict = field(default_factory=dict)
     source: str = SOURCE
+    endings: dict[int, dict] = field(default_factory=dict)
 
     def attempt_block(self, number: int) -> dict | None:
         """The `tracking` block of one serve attempt.
@@ -919,6 +942,8 @@ class TrackedMatch:
         del block["shots"]
         block["server"] = None if attempt.server is None else self.setup.name(attempt.server)
         block["shots"] = [t.to_dict() for t in self.traces if t.point_number == number]
+        if number in self.endings:
+            block["ending"] = dict(self.endings[number])
         return block
 
     def point_blocks(self, result: ReconstructionResult) -> dict[int, dict]:
@@ -936,10 +961,15 @@ class TrackedMatch:
         """
         numbers = sorted(point.point_number for point in result.points)
         blocks = {n: self.attempt_block(n) for n in numbers}
-        for fault in result.merged_fault_points:
+        for fault in sorted(result.merged_fault_points):
             into = next((n for n in numbers if n > fault), None)
             if into is not None and blocks[into] is not None:
-                blocks[into]["folded_fault"] = self.attempt_block(fault)
+                folded = self.attempt_block(fault)
+                # A chain (fault, let, serve): the earlier attempt hangs
+                # under the later one, nearest first.
+                if folded is not None and "folded_fault" in blocks[into]:
+                    folded["folded_fault"] = blocks[into]["folded_fault"]
+                blocks[into]["folded_fault"] = folded
         return {n: block for n, block in blocks.items() if block is not None}
 
     def tracking_block(self) -> dict:
@@ -954,6 +984,53 @@ class TrackedMatch:
             "notes": list(self.notes),
             "attempts": [self.attempt_block(a.number) for a in self.segmentation.attempts],
         }
+
+
+SEEN = "seen"
+RULES = "rules"
+UNSEEN = "unseen"
+
+
+def point_endings(traces: Sequence[ShotTrace], segmentation: Segmentation) -> dict[int, dict]:
+    """Says, for every attempt that is a point, how its ending is known.
+
+    Args:
+        traces: One per emitted row, after `_settle_endings`.
+        segmentation: The attempts.
+
+    Returns:
+        Attempt number -> `{"known": ..., "note": ...}`: "rules" when
+        the scoring rules left one possible winner; "seen" when the last
+        shot has a result of its own (a bounce, the net, a lone first
+        serve never served again); "unseen" when it has none - the
+        point's winner is then a placeholder. Faults and play between
+        points are left out.
+    """
+    last = {}
+    for trace in traces:
+        last[trace.point_number] = trace
+    found = {}
+    for attempt in segmentation.attempts:
+        if attempt.kind == EXCLUDED or attempt.fault:
+            continue
+        trace = last[attempt.number]
+        result = trace.fields["result"]
+        if result.source == endings.SOURCE:
+            found[attempt.number] = {
+                "known": RULES,
+                "note": "The ending was not seen; the winner is the only one the game's "
+                "score allows.",
+            }
+        elif result.value is not None:
+            found[attempt.number] = {"known": SEEN, "note": ""}
+        else:
+            found[attempt.number] = {
+                "known": UNSEEN,
+                "note": "The ending was not seen and the score does not settle it: the winner "
+                "shown (the last hitter's opponent) is a placeholder, not a reading. Watch the "
+                "point to decide it.",
+            }
+    return found
 
 
 def _ball_notes(events: EventTrack, attempts: Sequence[Attempt]) -> list[str]:
@@ -978,6 +1055,7 @@ def tracking_notes(
     calibration: Calibration | None = None,
     config: AssembleConfig | None = None,
     verdicts: Sequence[endings.GameVerdict] = (),
+    known: dict[int, dict] | None = None,
 ) -> list[str]:
     """Informational notes on what the tracker could and could not see.
 
@@ -991,9 +1069,12 @@ def tracking_notes(
         calibration: The calibration, for its warnings.
         config: Supplies the far-end threshold and the unknown stroke.
         verdicts: What scoring settled about unseen endings, if checked.
+        known: How each point's ending is known (`point_endings`).
 
     Returns:
-        Sentences, most important first.
+        Sentences, most important first. Anything the tracker could not
+        determine starts "UNDETERMINED" and says what is unknown, why,
+        and what would resolve it.
     """
     config = config or AssembleConfig()
     attempts = segmentation.attempts
@@ -1023,12 +1104,42 @@ def tracking_notes(
             "served again from the same side; the second serve is its own point number, as "
             "SwingVision numbers them, and reconstruction folds the two."
         )
+    unseen = [n for n, ending in (known or {}).items() if ending["known"] == UNSEEN]
+    if unseen:
+        shown = ", ".join(str(n) for n in unseen[:20]) + (" and more" if len(unseen) > 20 else "")
+        notes.insert(
+            1,
+            f"UNDETERMINED - who won {len(unseen)} of {len(known)} points: their last shot's "
+            "landing was not seen and the game's score does not settle it. Each is staged as "
+            "lost by its last hitter only because a point must have a winner - a placeholder, "
+            f"not a reading (point numbers {shown}). Why: the ball is lost over the far court "
+            "and whenever it stops moving, so a ball into the net and a winner past the other "
+            "player look the same - the track just ends. What would resolve it: watching those "
+            "points in review; a learned ball model; a camera placed higher and centred behind "
+            "the baseline.",
+        )
     if counts[EXCLUDED]:
         hits = sum(len(a.shots) for a in attempts if a.kind == EXCLUDED)
         notes.append(
             f"{hits} hit(s) in {counts[EXCLUDED]} group(s) were taken for play between points "
             "or warm-up and are excluded from the score."
         )
+        doubtful = [
+            a
+            for a in attempts
+            if a.kind == EXCLUDED and "hits by both players" in " ".join(a.reasons)
+        ]
+        if doubtful:
+            shown = ", ".join(f"{a.start:.0f}s" for a in doubtful[:20])
+            more = " and more" if len(doubtful) > 20 else ""
+            notes.append(
+                f"UNDETERMINED - whether {len(doubtful)} of those groups were points: both "
+                "players hit the ball, but nobody was standing to serve or receive, or no serve "
+                f"was heard (at {shown}{more}). They are left out of the score. Why: the serve "
+                "itself was not seen, and a ball knocked back between points looks the same. "
+                "What would resolve it: if a point is missing from the score, look at those "
+                "times first."
+            )
     by_side = {
         side: sum(t.tracked for t in playing if t.fields["hit_side"].value == side)
         for side in SIDES
@@ -1132,6 +1243,7 @@ def assemble(
     calibration: Calibration | None = None,
     config: TrackerConfig | None = None,
     tracking_start: float | None = None,
+    audio: AudioOnsets | None = None,
 ) -> TrackedMatch:
     """Turns the tracker's events and strokes into a `RawMatchExport`.
 
@@ -1145,13 +1257,22 @@ def assemble(
         calibration: The calibration, for the `tracking` block.
         config: Segmentation and assembly settings.
         tracking_start: Passed to `segment.segment`.
+        audio: Sharp sounds over the stretch, passed to `segment.segment`
+            (as `players` is): what was heard and where the players stood
+            decide whether a hit was a serve.
 
     Returns:
         The export, the segmentation, a trace per row, notes and summary.
     """
     config = config or TrackerConfig()
     segmentation = segment(
-        events, labels, config.segment, setup.stroke_config(config.strokes), tracking_start
+        events,
+        labels,
+        config.segment,
+        setup.stroke_config(config.strokes),
+        tracking_start,
+        players,
+        audio,
     )
     rows, traces = [], []
     spans = {}
@@ -1168,9 +1289,16 @@ def assemble(
         spans[attempt.number] = (begin, len(rows))
     verdicts = _settle_endings(segmentation, spans, rows, traces, setup, config.assemble)
     export = RawMatchExport(settings=setup.settings(), shots=rows)
+    known = point_endings(traces, segmentation)
     notes = tracking_notes(
-        traces, segmentation, players, calibration, config.assemble, verdicts
+        traces, segmentation, players, calibration, config.assemble, verdicts, known
     )
     summary = _summary(traces, segmentation, players, calibration, verdicts)
+    summary["endings"] = {
+        name: sum(ending["known"] == name for ending in known.values())
+        for name in (SEEN, RULES, UNSEEN)
+    }
     logger.info("Assembled %d shot rows in %d attempts", len(rows), len(segmentation.attempts))
-    return TrackedMatch(export, segmentation, tuple(traces), setup, tuple(notes), summary)
+    return TrackedMatch(
+        export, segmentation, tuple(traces), setup, tuple(notes), summary, endings=known
+    )

@@ -1,8 +1,11 @@
 from __future__ import annotations
 
+import pytest
+
 from swingvision_import.raw import RawShotRow
 from swingvision_import.reconstruct import (
     ReconstructedPoint,
+    assign_boundaries_by_server,
     assign_game_set_boundaries,
     build_shot_pattern_summary,
     group_shots_by_point,
@@ -541,3 +544,178 @@ def test_an_unreturned_second_serve_after_a_fault_is_an_ace():
 
     assert point.point_end_type == "ace"
     assert point.point_won is True
+
+
+# --------------------------------------------------------------------------
+# Chains of serve attempts (fold_chains) - what the independent tracker passes
+# --------------------------------------------------------------------------
+
+
+def test_a_let_after_a_fault_is_still_one_point_when_chains_are_folded():
+    shots = [
+        _serve(1, HOST, "first_serve", "Net", "deuce"),
+        _serve(2, HOST, "second_serve", "Net", "deuce"),  # replayed: a let
+        _serve(3, HOST, "second_serve", "In", "deuce"),
+        _shot(3, 2, GUEST, "second_return", "Forehand", "Out"),
+        _serve(4, HOST, "first_serve", "In", "ad"),
+    ]
+    chained = reconstruct_all(shots, HOST, fold_chains=True)
+    assert [p.point_number for p in chained.points] == [3, 4]
+    assert chained.merged_fault_points == [1, 2]
+    first = chained.points[0]
+    assert (first.first_serve_in, first.second_serve_in, first.point_won) == (False, True, True)
+    # Today's behaviour for SwingVision exports is unchanged: the pair folds, the third stands.
+    plain = reconstruct_all(shots, HOST)
+    assert [p.point_number for p in plain.points] == [2, 3, 4]
+    assert plain.merged_fault_points == [1]
+
+
+def test_a_chain_at_the_end_of_the_match_is_closed_as_one_point():
+    shots = [
+        _serve(1, HOST, "first_serve", "Net", "deuce"),
+        _serve(2, HOST, "second_serve", "Net", "deuce"),
+        _serve(3, HOST, "second_serve", "Net", "deuce"),
+    ]
+    result = reconstruct_all(shots, HOST, fold_chains=True)
+    (point,) = result.points
+    assert point.point_number == 3 and point.point_end_type == "double_fault"
+    assert result.merged_fault_points == [1, 2]
+
+
+# --------------------------------------------------------------------------
+# Game boundaries from who served (boundaries="serve")
+# --------------------------------------------------------------------------
+
+
+def _served(serving: bool, won: bool) -> ReconstructedPoint:
+    return ReconstructedPoint(
+        point_number=0,
+        is_serving=serving,
+        point_won=won,
+        first_serve_in=True,
+        second_serve_in=None,
+        point_end_type="winner",
+        net_approach=False,
+    )
+
+
+def _game_of(serving: bool, host_wins: bool, points: int = 4) -> list[ReconstructedPoint]:
+    """One game: `points` points with one server, its winner taking all but (points - 4)."""
+    lost = [_served(serving, not host_wins)] * (points - 4)
+    return lost + [_served(serving, host_wins)] * 4
+
+
+def _games(points):
+    return [(s.games_won, s.games_lost, s.is_tiebreak_set, len(s.points)) for s in points]
+
+
+def test_a_change_of_server_is_a_game_boundary():
+    points = []
+    for game in range(8):  # the host wins every game but the sixth and the eighth
+        host_wins = game not in (5, 7)
+        points += _game_of(game % 2 == 0, host_wins, points=6 if game == 2 else 4)
+    sets = assign_boundaries_by_server(points)
+    # 6-1 after seven games ends the set; the eighth game opens the next.
+    assert _games(sets) == [(6, 1, False, 30), (0, 1, False, 4)]
+    assert [p.game_number for p in sets[0].points[:5]] == [1, 1, 1, 1, 2]
+    assert [p.point_number for p in sets[0].points[8:14]] == [1, 2, 3, 4, 5, 6]
+
+
+def test_one_wrong_winner_does_not_move_the_boundaries_as_replaying_the_score_does():
+    points = []
+    for game in range(6):
+        points += _game_of(game % 2 == 0, True)
+    points[1] = _served(True, False)  # one point of the first game misread
+    assert _games(assign_boundaries_by_server(points)) == [(6, 0, False, 24)]
+    assert _games(assign_game_set_boundaries(points)) != [(6, 0, False, 24)]
+
+
+def test_a_single_point_by_the_other_server_stays_inside_the_game():
+    points = _game_of(True, True)[:2] + [_served(False, False)] + _game_of(True, True)[:3]
+    points += _game_of(False, False)
+    sets = assign_boundaries_by_server(points)
+    assert [p.game_number for p in sets[0].points] == [1] * 6 + [2] * 4
+    assert (sets[0].games_won, sets[0].games_lost) == (1, 1)
+
+
+def test_a_game_tied_on_misread_points_goes_to_whoever_won_its_last_point():
+    points = [_served(True, True), _served(True, False), _served(True, False), _served(True, True)]
+    points += _game_of(False, True)
+    sets = assign_boundaries_by_server(points)
+    assert (sets[0].games_won, sets[0].games_lost) == (2, 0)
+
+
+def _tiebreak(turns, host_first=True, host_wins=True):
+    points, serving = [], host_first
+    for count in turns:
+        points += [_served(serving, host_wins)] * count
+        serving = not serving
+    return points
+
+
+def test_twelve_games_into_short_turns_of_serve_is_a_tiebreak_set():
+    twelve = []
+    for game in range(12):
+        twelve += _game_of(game % 2 == 0, True)  # the winners are read as all the host's...
+    points = twelve + _tiebreak([1, 2, 2, 2]) + _game_of(True, False) + _game_of(False, False)
+    sets = assign_boundaries_by_server(points)
+    # ...yet the set is not closed at 6-0: twelve games then a tiebreak is 7-6.
+    assert _games(sets) == [(7, 6, True, 55), (0, 2, False, 8)]
+    assert [p.is_tiebreak_game for p in sets[0].points[-7:]] == [True] * 7
+    assert sets[0].points[-1].game_number == 13
+    lost = twelve + _tiebreak([1, 2, 2, 2], host_wins=False) + _game_of(True, False)
+    assert _games(assign_boundaries_by_server(lost))[0] == (6, 7, True, 55)
+
+
+def test_a_tiebreak_turn_left_open_runs_into_the_next_sets_first_game():
+    twelve = []
+    for game in range(12):
+        twelve += _game_of(game % 2 == 0, game % 2 == 0)
+    # 1,2,2,2 = seven points, then the same server serves on: two more
+    # tiebreak points (7-2) and a game of four.
+    points = twelve + _tiebreak([1, 2, 2, 2])[:5] + [_served(False, False)] * 2
+    points += [_served(True, True)] * 2 + _game_of(True, True) + _game_of(False, False)
+    sets = assign_boundaries_by_server(points)
+    assert _games(sets)[0] == (7, 6, True, 48 + 9)
+    assert _games(sets)[1] == (1, 1, False, 8)
+    # With no score that ends a tiebreak, the open turn belongs to the next game.
+    unfinished = twelve + _tiebreak([1, 2, 2, 2], host_wins=False)[:5]
+    unfinished += [_served(False, True)] * 2 + [_served(True, True)] * 6
+    assert len(assign_boundaries_by_server(unfinished)[0].points) == 48 + 7
+
+
+def test_short_turns_before_twelve_games_are_not_a_tiebreak():
+    points = _game_of(True, True) + _tiebreak([1, 2, 2, 2], host_first=False)
+    sets = assign_boundaries_by_server(points)
+    assert not any(p.is_tiebreak_game for p in sets[0].points)
+    # A match of eleven games has no twelfth to run into a tiebreak.
+    eleven = []
+    for game in range(11):
+        eleven += _game_of(game % 2 == 0, game % 2 == 0)
+    assert not assign_boundaries_by_server(eleven)[0].is_tiebreak_set
+    # Twelve games that run into a thirteenth game, not a tiebreak: 7-5.
+    seven_five = []
+    for game in range(14):
+        seven_five += _game_of(game % 2 == 0, game % 2 == 0 or game == 11)
+    assert _games(assign_boundaries_by_server(seven_five)) == [
+        (7, 5, False, 48),
+        (1, 1, False, 8),
+    ]
+
+
+def test_a_last_game_that_was_not_played_out_is_left_uncounted():
+    points = _game_of(True, True) + [_served(False, False)] * 2
+    sets = assign_boundaries_by_server(points)
+    assert _games(sets) == [(1, 0, False, 6)]
+    assert assign_boundaries_by_server([]) == []
+
+
+def test_reconstruct_all_takes_boundaries_from_serves_when_asked():
+    shots = []
+    for point in range(1, 9):
+        server = HOST if point <= 4 else GUEST
+        shots.append(_shot(point, 1, server, "first_serve", "Serve", "In"))
+    served = reconstruct_all(shots, HOST, boundaries="serve")
+    assert [(s.games_won, s.games_lost) for s in served.sets] == [(1, 1)]
+    with pytest.raises(ValueError, match="'score' or 'serve'"):
+        reconstruct_all(shots, HOST, boundaries="guess")

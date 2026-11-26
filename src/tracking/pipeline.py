@@ -38,6 +38,14 @@ returns the staged file, unless `force` is given - which also discards
 the checkpoints. Checkpoints written under different settings are
 refused rather than mixed in (`CheckpointMismatchError`).
 
+`restage=True` is the third way: stage the match again from the
+checkpoints that exist, tracking nothing. Everything after the chunks -
+stitching, the change-of-ends review, strokes, segmentation, scoring,
+notes - is done afresh with the current code and settings, so a change
+there costs seconds, not hours. Checkpoints tracked under earlier
+settings are accepted for this (their chunk-level results are used as
+they are) and a note says so.
+
 Nothing about the court is guessed: when calibration abstains, the run
 stops with `CalibrationFailedError`, which says why and how to supply the
 court's keypoints by hand (`ManualKeypoints`).
@@ -70,6 +78,7 @@ from . import ball as ball_stage
 from . import calibrate, court, models
 from . import conditions as conditions_stage
 from . import deadtime as deadtime_stage
+from . import ends as ends_stage
 from . import events as events_stage
 from . import players as players_stage
 from . import strokes as strokes_stage
@@ -92,6 +101,7 @@ from .stitch import (
     merge_chunks,
     plan_chunks,
     pose_key,
+    relabel_players,
 )
 from .strokes import PoseEstimator, PoseSample, StrokeClassifier
 from .video import PtsIndex, VideoFrame, VideoSource
@@ -114,6 +124,13 @@ class CalibrationFailedError(TrackingError):
 
 class CheckpointMismatchError(TrackingError):
     """Checkpoints exist from a run with different settings."""
+
+
+@dataclass(frozen=True)
+class _Named:
+    """Stands in for a model when staging again: only its name is needed."""
+
+    name: str
 
 
 # --------------------------------------------------------------------------
@@ -728,6 +745,30 @@ class TrackerPipeline:
             return self.stages.audio_reader(video, start, end)
         return events_stage.read_audio_onsets(video, start, end, self.config.events)
 
+    def _match_audio(self, run: _Run) -> AudioOnsets | None:
+        """The whole run's sharp sounds, read chunk by chunk.
+
+        Each chunk's stretch is read with its overlap, exactly as it was
+        when the chunk was tracked (onset strengths are scaled within
+        the stretch read), and only the onsets inside the stretch it
+        owns are kept.
+
+        Returns:
+            The onsets in time order, or None when no chunk's audio could
+            be read.
+        """
+        times, strengths = [], []
+        for window in run.windows:
+            heard = self._audio(run.video, window.read_start, window.read_end)
+            if heard is None:
+                continue
+            keep = np.array([window.owns(float(t)) for t in heard.times], dtype=bool)
+            times.append(np.asarray(heard.times)[keep])
+            strengths.append(np.asarray(heard.strengths)[keep])
+        if not times:
+            return None
+        return AudioOnsets(np.concatenate(times), np.concatenate(strengths))
+
     def _calibrate_at(self, video: Path, at: float) -> CalibrationResult:
         """Calibrates the court from the recording at one moment."""
         if self.stages.calibrator is not None:
@@ -915,6 +956,29 @@ class TrackerPipeline:
                 )
         return person, pose, notes
 
+    def _kept(
+        self, store: CheckpointStore, windows: Sequence[ChunkWindow]
+    ) -> tuple[Calibration, _Named, None, list[str]]:
+        """What a re-stage takes from the checkpoints instead of making afresh.
+
+        Returns:
+            (the stored calibration, a stand-in carrying the person
+            detector's name, no pose estimator, no notes).
+
+        Raises:
+            TrackingError: When the calibration or any chunk is missing.
+        """
+        calibration = store.load_calibration()
+        missing = [window.index for window in windows if not store.has_chunk(window.index)]
+        first = None if missing else store.load_chunk(0)
+        if calibration is None or first is None:
+            raise TrackingError(
+                f"Cannot stage again from {store.folder}: "
+                + (f"chunk(s) {missing} have no checkpoint" if missing else "it is unreadable")
+                + ". Run without restage to track what is missing."
+            )
+        return calibration, _Named(first.detector_name), None, []
+
     def _fingerprint(self, run: _Run) -> str:
         """Identifies the settings a chunk's output depends on."""
         config = self.config
@@ -995,6 +1059,7 @@ class TrackerPipeline:
         end: float | None = None,
         keypoints: ManualKeypoints | None = None,
         force: bool = False,
+        restage: bool = False,
         progress: Callable[[TrackingProgress], None] | None = None,
         **match_overrides: object,
     ) -> Path:
@@ -1018,6 +1083,10 @@ class TrackerPipeline:
                 automatic calibration.
             force: Track again even when the video is already staged, and
                 discard its checkpoints.
+            restage: Stage again from the checkpoints that exist, without
+                tracking anything and without loading a model - even
+                when they were tracked under earlier settings. Replaces
+                the staged file.
             progress: Called as the run advances.
             **match_overrides: Additional `MatchRecord` fields (e.g.
                 energy_rating, pros, cons, player_appearance).
@@ -1030,7 +1099,9 @@ class TrackerPipeline:
         Raises:
             CalibrationFailedError: When the court cannot be calibrated.
             CheckpointMismatchError: When checkpoints from other settings
-                exist and `force` is not given.
+                exist and neither `force` nor `restage` is given.
+            TrackingError: When `restage` is given and a chunk has no
+                checkpoint.
             ValueError: When the range is empty.
             tracking.video.VideoError: When the video cannot be read.
         """
@@ -1045,7 +1116,7 @@ class TrackerPipeline:
             if progress is not None:
                 progress(update)
 
-        if staged.exists() and not force:
+        if staged.exists() and not force and not restage:
             message = f"{video.name} is already staged at {staged}; pass force to track it again."
             logger.info(message)
             report(TrackingProgress("skipped", message=message))
@@ -1080,9 +1151,12 @@ class TrackerPipeline:
         calibration = None
         if stored is not None and stored.get("calibration_source") == calibration_source:
             calibration = store.load_calibration()
-        if calibration is None:
-            calibration = self._calibration(video, source, at, keypoints)
-        person, pose, notes = self._models(calibration)
+        if restage:
+            calibration, person, pose, notes = self._kept(store, windows)
+        else:
+            if calibration is None:
+                calibration = self._calibration(video, source, at, keypoints)
+            person, pose, notes = self._models(calibration)
         plan = None
         if self.config.dead_time.enabled:
             report(
@@ -1102,6 +1176,8 @@ class TrackerPipeline:
         ball_factory = self.stages.ball_detector or (
             lambda cal, fps: ball_stage.MotionBallDetector(cal, self.config.ball, fps)
         )
+        if restage:
+            calibration_source = (stored or {}).get("calibration_source", calibration_source)
         run = _Run(
             video=video,
             source=source,
@@ -1119,9 +1195,21 @@ class TrackerPipeline:
             dead_time=plan,
         )
         manifest = self._manifest(run)
-        self._check_manifest(run, manifest)
-        store.write_manifest(manifest)
-        store.save_calibration(calibration)
+        if restage:
+            then = (stored or {}).get("fingerprint")
+            if then != manifest["fingerprint"]:
+                run.notes.append(
+                    "Staged again from checkpoints tracked under earlier settings (fingerprint "
+                    f"{then} then, {manifest['fingerprint']} now). Everything after tracking - "
+                    "the change-of-ends review, segmentation, scoring, these notes - is "
+                    "current; what is decided while the video is tracked (how the players are "
+                    "told apart, which hits are found, why a kink was discarded) is as it was "
+                    "then. Track again to have all of it."
+                )
+        else:
+            self._check_manifest(run, manifest)
+            store.write_manifest(manifest)
+            store.save_calibration(calibration)
 
         self._track_all(run, report)
         report(
@@ -1241,7 +1329,7 @@ class TrackerPipeline:
         sampler = SceneSampler(calibration, config.ball.scene_sample_stride)
         plan = run.dead_time
         found = []
-        core = state = swaps = None
+        core = state = swaps = judged = None
         owned: list[float] = []
         skipped = 0
         live = True
@@ -1260,14 +1348,14 @@ class TrackerPipeline:
             live = True
             if frame.pts >= window.start:
                 if not mine and core is None:
-                    core, state, swaps = _hand_over(tracker)
+                    core, state, swaps, judged = _hand_over(tracker)
                 tracker.update(frame)
                 if core is None:
                     sampler.add(frame.image)
             found.extend(stream.push(frame))
         found.extend(stream.finish())
         if core is None:
-            core, state, swaps = _hand_over(tracker)
+            core, state, swaps, judged = _hand_over(tracker)
         after = tracker.take_observations()
         before = (
             ((), (), ())
@@ -1320,6 +1408,7 @@ class TrackerPipeline:
             poses=poses,
             scene=sampler.result(),
             discarded_kinks=events.discarded_kinks,
+            discards=tuple(d for d in events.discards if window.owns(d.pts)),
             drift_px=check.drift_px,
             drift_checked=check.checked,
             seconds=time.perf_counter() - began,
@@ -1332,6 +1421,7 @@ class TrackerPipeline:
             expected_frames=expected,
             decode_holes=holes,
             skipped_frames=skipped,
+            swap_candidates=judged,
         )
 
     def _poses(
@@ -1439,25 +1529,27 @@ class TrackerPipeline:
                 "run again to track them."
             )
         stitched = merge_chunks(chunks, config.pipeline, config.events, config.players)
-        stroke_config = setup.stroke_config(config.strokes)
-        labels = strokes_stage.classify_strokes(
-            stitched.events,
-            stitched.players,
-            stitched.poses,
-            self.stages.stroke_classifier,
-            stroke_config,
+        audio = self._match_audio(run)
+        events, tracked = self._assemble(run, stitched, setup, audio)
+        # Who is who is checked against the serving pattern once the
+        # points exist; if that moves or adds a change of ends, everyone
+        # is named again and the match assembled again.
+        ends = ends_stage.review_ends(
+            stitched.players.swaps,
+            chunks[-1].swap_candidates,
+            [
+                ends_stage.ServedPoint(a.start, a.end, a.server_side)
+                for a in tracked.segmentation.attempts
+                if a.kind != EXCLUDED
+            ],
+            config.ends,
         )
-        events = strokes_stage.apply_strokes(stitched.events, labels, stroke_config)
-        tracked = assemble_stage.assemble(
-            events,
-            labels,
-            setup,
-            players=stitched.players,
-            calibration=run.calibration,
-            config=config,
-            tracking_start=run.start,
+        if ends.changed:
+            stitched = relabel_players(stitched, ends.swaps, config.events, config.players)
+            events, tracked = self._assemble(run, stitched, setup, audio)
+        reconstruction = reconstruct.reconstruct_all(
+            tracked.export.shots, setup.host_name, fold_chains=True, boundaries="serve"
         )
-        reconstruction = reconstruct.reconstruct_all(tracked.export.shots, setup.host_name)
         by_point = reconstruct.group_shots_by_point(tracked.export.shots)
         blocks = tracked.point_blocks(reconstruction)
         for set_record in reconstruction.sets:
@@ -1487,6 +1579,10 @@ class TrackerPipeline:
             conditions_stage.load_reference(config.retraining.reference_path),
         )
         record.tracking = self._block(run, chunks, setup, tracked, stitched, advice)
+        record.tracking["ends"] = ends.to_dict()
+        record.tracking["discards"] = discards_block(
+            stitched.events, [(a.start, a.end) for a in playing], config.pipeline
+        )
         importer = SwingVisionImportPipeline(self.import_config)
         reconstruction_notes = importer._build_import_notes(
             record,
@@ -1497,7 +1593,8 @@ class TrackerPipeline:
             tracked_identity,
         )
         notes = self._notes(run, chunks, tracked, stitched, advice)
-        record.import_notes = notes + reconstruction_notes
+        # What could not be determined comes straight after the headline.
+        record.import_notes = notes[:1] + list(ends.notes) + notes[1:] + reconstruction_notes
         record.pending_name = name
         path = review.save_pending(record, self.import_config.pending_dir)
         logger.info(
@@ -1509,6 +1606,32 @@ class TrackerPipeline:
             sum(len(s.points) for s in record.sets),
         )
         return path
+
+    def _assemble(
+        self, run: _Run, stitched: StitchedMatch, setup: MatchSetup, audio: AudioOnsets | None
+    ) -> tuple[EventTrack, TrackedMatch]:
+        """Names the strokes and assembles the match from the stitched events."""
+        config = self.config
+        stroke_config = setup.stroke_config(config.strokes)
+        labels = strokes_stage.classify_strokes(
+            stitched.events,
+            stitched.players,
+            stitched.poses,
+            self.stages.stroke_classifier,
+            stroke_config,
+        )
+        events = strokes_stage.apply_strokes(stitched.events, labels, stroke_config)
+        tracked = assemble_stage.assemble(
+            events,
+            labels,
+            setup,
+            players=stitched.players,
+            calibration=run.calibration,
+            config=config,
+            tracking_start=run.start,
+            audio=audio,
+        )
+        return events, tracked
 
     def _notes(
         self,
@@ -1637,6 +1760,49 @@ class TrackerPipeline:
             }
         )
         return block
+
+
+def discards_block(
+    events: EventTrack, spans: Sequence[tuple[float, float]], config: PipelineConfig
+) -> dict:
+    """What the staged match says about kinks in the ball's path taken for nothing.
+
+    So that "the ball was tracked there - why is there no hit?" can be
+    answered from the staged file: a count per reason over the whole
+    run, and each discarded kink that fell inside a point (within
+    `discard_pad_seconds` of it), up to `max_staged_discards`.
+
+    Args:
+        events: The run's events.
+        spans: (start, end) of every point.
+        config: Supplies the padding and the limit.
+
+    Returns:
+        `{"total", "recorded", "by_reason", "in_points", "note"}`.
+        `recorded` is how many reasons were kept; it is below `total`
+        for checkpoints tracked before reasons were stored (then 0, and
+        the note says so) or beyond `EventConfig.max_discards_kept`.
+    """
+    pad = config.discard_pad_seconds
+    reasons: dict[str, int] = {}
+    inside = []
+    for discard in events.discards:
+        reasons[discard.reason] = reasons.get(discard.reason, 0) + 1
+        if any(start - pad <= discard.pts <= end + pad for start, end in spans):
+            inside.append(discard.to_dict())
+    note = None
+    if events.discarded_kinks and not events.discards:
+        note = (
+            "Why each kink was discarded was not recorded in these checkpoints (they were "
+            "tracked before reasons were kept): track again to have them."
+        )
+    return {
+        "total": events.discarded_kinks,
+        "recorded": len(events.discards),
+        "by_reason": reasons,
+        "in_points": inside[: config.max_staged_discards],
+        "note": note,
+    }
 
 
 def _drift_notes(chunks: Sequence[ChunkResult], config: PipelineConfig) -> list[str]:
@@ -1771,8 +1937,8 @@ def _write_progress(path: Path, progress: TrackingProgress) -> None:
 
 
 def _hand_over(tracker: PlayerTracker) -> tuple:
-    """Takes a tracker's observations and its state at a chunk's edge."""
-    return tracker.take_observations(), tracker.snapshot(), tracker.swaps
+    """Takes a tracker's observations, state, swaps and judgements at a chunk's edge."""
+    return tracker.take_observations(), tracker.snapshot(), tracker.swaps, tracker.candidates
 
 
 def _rate(elapsed: float, tracked_video: float) -> float | None:

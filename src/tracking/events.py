@@ -398,6 +398,56 @@ class NetEvent:
 
 
 @dataclass(frozen=True)
+class KinkDiscard:
+    """A kink in the ball's path that was taken for nothing, and why.
+
+    Kept so that "the ball was tracked there, why was no hit reported?"
+    has an answer after the run instead of only a count.
+
+    Attributes:
+        pts: When, seconds.
+        kind: "kink", "junction" or "appearance".
+        reason: One of `DISCARD_REASONS`.
+        reach: Metres from the ball to each player's box then ("near",
+            "far"); None where that player was not known or the ball
+            looked the wrong size to be at their distance.
+        strength: How hard it was as a hit by the nearer player, m/s at
+            their distance; None when no player was within reach.
+    """
+
+    pts: float
+    kind: str
+    reason: str
+    reach: dict[str, float | None]
+    strength: float | None = None
+
+    def to_dict(self) -> dict:
+        """Serialises to plain JSON-ready types.
+
+        Returns:
+            Every field, numbers rounded.
+        """
+        return {
+            "pts": round(self.pts, 3),
+            "kind": self.kind,
+            "reason": self.reason,
+            "reach": {
+                side: None if value is None else round(value, 2)
+                for side, value in self.reach.items()
+            },
+            "strength": None if self.strength is None else round(self.strength, 2),
+        }
+
+
+ON_TAPE = "on the net tape: nothing there can be read"
+OUT_OF_REACH = "not within reach of either player"
+TOO_SOON = "within reach, but too soon after the last hit for that player to hit"
+TOO_SOFT = "within reach, but not hard enough to be a hit and not a bounce or net contact"
+BEFORE_HIT = "an earlier kink of the visit the hit was taken from"
+DISCARD_REASONS = (ON_TAPE, OUT_OF_REACH, TOO_SOON, TOO_SOFT, BEFORE_HIT)
+
+
+@dataclass(frozen=True)
 class LineCall:
     """Whether a bounce was in, judged against the lines.
 
@@ -560,6 +610,8 @@ class EventTrack:
         config: The settings the shots were judged with.
         discarded_kinks: Kinks taken for no event.
         source: What produced the events.
+        discards: Why each of those kinks was taken for nothing, in time
+            order - at most `EventConfig.max_discards_kept` of them.
     """
 
     hits: tuple[HitEvent, ...]
@@ -570,6 +622,7 @@ class EventTrack:
     config: EventConfig = field(default_factory=EventConfig)
     discarded_kinks: int = 0
     source: str = SOURCE
+    discards: tuple[KinkDiscard, ...] = ()
 
     def rejudged(self, serves: Iterable[int]) -> EventTrack:
         """Judges the named shots as serves and every other as a rally shot.
@@ -1616,27 +1669,49 @@ def _net_from(reading: _Reading, last: HitEvent | None, scene: _Scene) -> NetEve
     )
 
 
+def _discard(reading: _Reading, reason: str, scene: _Scene) -> KinkDiscard:
+    """Records a kink that was taken for nothing."""
+    reach = {
+        side: None if not np.isfinite(reading.reach.get(side, np.inf)) else reading.reach[side]
+        for side in SIDES
+    }
+    near = [side for side in SIDES if reach[side] is not None and reading.people.get(side)]
+    strength = None
+    if near and reading.kink.before is not None:
+        strength = _strength(reading, min(near, key=lambda side: reach[side]), scene)
+    return KinkDiscard(float(reading.kink.pts), reading.kink.kind, reason, reach, strength)
+
+
+def _why_ineligible(reading: _Reading, scene: _Scene) -> str:
+    """Why no player could have hit the ball at a kink (`_eligible` said None)."""
+    if scene.behind_tape(reading.kink.xy):
+        return ON_TAPE
+    if min(reading.reach.values()) > scene.config.reach_m:
+        return OUT_OF_REACH
+    return TOO_SOON
+
+
 def _decode(
     readings: list[_Reading], scene: _Scene
-) -> tuple[list[HitEvent], list[BounceEvent], list[NetEvent], int]:
+) -> tuple[list[HitEvent], list[BounceEvent], list[NetEvent], list[KinkDiscard]]:
     """Walks the kinks in time order, naming each a hit, bounce, net or nothing."""
     config = scene.config
     hits: list[HitEvent] = []
     bounces: list[BounceEvent] = []
     nets: list[NetEvent] = []
-    discarded = 0
+    discarded: list[KinkDiscard] = []
     last: HitEvent | None = None
 
-    def settle(reading: _Reading) -> int:
-        """Files a kink that is not a hit; returns 1 when it is nothing."""
+    def settle(reading: _Reading, reason: str) -> None:
+        """Files a kink that is not a hit: a bounce, a net contact, or nothing."""
         if reading.bounce_like:
             bounces.append(_bounce_from(reading, scene))
-            return 0
+            return
         net = _net_from(reading, last, scene)
         if net is not None:
             nets.append(net)
-            return 0
-        return 1
+            return
+        discarded.append(_discard(reading, reason, scene))
 
     index = 0
     while index < len(readings):
@@ -1653,19 +1728,48 @@ def _decode(
                 end += 1
             pick = _choose(readings[index:end], readings[end:], side, scene)
         if pick is None:
-            discarded += settle(reading)
+            settle(reading, TOO_SOFT if side is not None else _why_ineligible(reading, scene))
             index += 1
             continue
         for earlier in readings[index : index + pick]:
-            discarded += settle(earlier)
+            settle(earlier, BEFORE_HIT)
         hit = _hit_from(readings[index + pick], side, scene)
         if last is not None and hit.side == last.side:
-            if hit.pts - last.pts <= config.max_exchange_seconds:
+            if config.min_exchange_seconds <= hit.pts - last.pts <= config.max_exchange_seconds:
                 hits.append(_unseen_hit(last, hit, bounces, scene))
         hits.append(hit)
         last = hit
         index += pick + 1
     return hits, bounces, nets, discarded
+
+
+def drop_hasty_returns(
+    hits: Sequence[HitEvent], config: EventConfig | None = None
+) -> list[HitEvent]:
+    """Removes inferred "returned" hits the ball had no time to make.
+
+    A hit is inferred between two by one player when the ball "went and
+    came back". It cannot have in less than `min_exchange_seconds`.
+    `detect_events` no longer infers such hits; this takes them out of
+    hits gathered from chunks tracked before that rule existed.
+
+    Args:
+        hits: Every hit, in time order.
+        config: Supplies `min_exchange_seconds`.
+
+    Returns:
+        The hits, without any hit whose only cue is "returned" and whose
+        neighbours - the same player's hits either side - are closer
+        together than that.
+    """
+    config = config or EventConfig()
+    kept = []
+    for index, hit in enumerate(hits):
+        inferred = hit.cues == (_RETURNED,) and 0 < index < len(hits) - 1
+        if inferred and hits[index + 1].pts - hits[index - 1].pts < config.min_exchange_seconds:
+            continue
+        kept.append(hit)
+    return kept
 
 
 def _assemble(
@@ -1767,9 +1871,9 @@ def detect_events(
     config = config or EventConfig()
     scene = _Scene(ball, players, calibration, audio, config)
     readings = [_read(kink, scene) for kink in find_kinks(ball, calibration, config)]
-    hits, bounces, nets, discarded = _decode(readings, scene)
+    hits, bounces, nets, reasons = _decode(readings, scene)
     shots, kept = _assemble(hits, bounces, nets, config)
-    discarded += len(bounces) - len(kept)
+    discarded = len(reasons) + len(bounces) - len(kept)
     moments = [observation.pts for observation in ball.observations]
     landed = {
         bisect.bisect_left(moments, bounce.pts - 1e-6): bounce
@@ -1795,4 +1899,5 @@ def detect_events(
         ball=replace(ball, observations=observations, _times=[]),
         config=config,
         discarded_kinks=discarded,
+        discards=tuple(reasons[: config.max_discards_kept]),
     )

@@ -290,8 +290,14 @@ class PlayerConfig:
             reading before an end swap is recorded.
         appearance_bins: Hue and saturation bins of the appearance
             histogram.
-        appearance_rate: How fast a player's stored appearance follows
-            new sightings (0..1 per detection).
+        appearance_rate: How fast the appearance of a *new* arrangement
+            follows its sightings while it settles (0..1 per detection).
+        appearance_memory: Sightings a person's stored look at an end is
+            a running mean over. Long on purpose - at five detections a
+            second 600 is two minutes of play - so a few seconds of the
+            players standing somewhere odd barely moves it.
+        max_swap_candidates: Most judged arrangements kept in the log
+            (`SwapCandidate`); the oldest are dropped beyond it.
         motion_width: Width the classic motion fallback detector works at.
         motion_learning_rate: How fast its background model follows the
             scene; a still player fades into it at this rate.
@@ -322,6 +328,8 @@ class PlayerConfig:
     swap_margin: float = 0.15
     appearance_bins: tuple[int, int] = (12, 4)
     appearance_rate: float = 0.1
+    appearance_memory: int = 600
+    max_swap_candidates: int = 2000
     motion_width: int = 480
     motion_learning_rate: float = 0.02
     motion_threshold: float = 28.0
@@ -533,6 +541,15 @@ class EventConfig:
         max_exchange_seconds: Two hits by one player no further apart than
             this, with no hit by the other seen between them, mean the
             other player's hit was missed; it is added, tagged inferred.
+        min_exchange_seconds: ...and no closer than this. The ball has to
+            reach the other player and come back: on the real sheet the
+            same player's consecutive rally shots are never under 1.55s
+            apart and 99% are over 2.25s. Of the hits inferred across a
+            shorter interval on the real recording, 1 of 22 under 2.0s
+            sat within 0.6s of any shot the sheet has at that end.
+        max_discards_kept: Most discarded kinks whose reason is kept per
+            stretch (`events.KinkDiscard`); beyond it only the count
+            grows.
         visit_gap_seconds: Events within reach of one player and no
             further apart than this belong to one visit of the ball, in
             which at most one is the hit.
@@ -614,6 +631,8 @@ class EventConfig:
     rehit_seconds: float = 1.0
     max_return_seconds: float = 3.5
     max_exchange_seconds: float = 4.5
+    min_exchange_seconds: float = 2.2
+    max_discards_kept: int = 5000
     visit_gap_seconds: float = 1.0
     min_hit_mps: float = 1.0
     ball_diameter_m: float = 0.067
@@ -745,8 +764,12 @@ class SegmentConfig:
             between, are one serve: the strongest is kept. The ball bounced
             before serving is taken for a hit on the real recording.
         second_serve_max_seconds: A serve attempt by the same server from
-            the same side within this long of a first serve that was not
-            played on makes that first serve a fault.
+            the same side within this long of the one before makes that
+            one a fault (or a let). The side decides, not the time: by
+            the rules the next *point* is served from the other side. The
+            limit only guards against a misread side, and is set at the
+            sheet's longest fault-to-second-serve gap (34s) - at 20s a
+            fault 20.8s before its second serve went unfolded.
         second_serve_unzoned_seconds: The same when either serving side is
             unknown - shorter, since only the time is left to go on.
         min_unserved_hits: A rally with no serve seen is taken for a point
@@ -760,6 +783,28 @@ class SegmentConfig:
         return_delay_seconds: How long before a return its serve was
             struck, for a serve inferred from the return: the sheet's
             median (90% of returns came 1.0-1.6s after the serve).
+        standing_lookup_seconds: When the players' track has no position
+            at a moment, a detection at most this far away in time says
+            where that player stood.
+        receiver_max_inside_m: A receiver stands at their baseline. A
+            player seen further inside it than this when a "serve" was
+            struck was not receiving, so it was not a serve; and a rally
+            with no serve seen whose first hit was struck from further
+            inside than this did not start with a return. Two metres
+            allows a receiver stepping in on a weak second serve plus the
+            metre a far footpoint can be off.
+        serve_max_behind_m: A server stands at the baseline, not this far
+            behind it.
+        audible_serve_sides: Ends a serve is reliably *heard* from. Only
+            the camera's end: far-end strikes are no louder than the
+            neighbouring court.
+        unseen_serve_sound_window: (latest, earliest) seconds before a
+            rally's first seen hit in which the strike of its unseen
+            serve must be heard, when the server is at an audible end.
+            Wider than the sheet's 1.0-1.6s because the return's own time
+            is an estimate.
+        unseen_serve_min_strength: Weakest onset that counts as that
+            strike, on `EventConfig.audio_min_strength`'s scale.
     """
 
     rally_gap_seconds: float = 5.0
@@ -771,12 +816,50 @@ class SegmentConfig:
     serve_strokes: tuple[str, ...] = ("Serve", "Overhead", "unknown")
     serve_lead_hits: int = 2
     serve_cluster_seconds: float = 4.0
-    second_serve_max_seconds: float = 20.0
+    second_serve_max_seconds: float = 35.0
     second_serve_unzoned_seconds: float = 12.0
     min_unserved_hits: int = 2
     match_start: float | None = None
     zone_doubt_m: float = 1.0
     return_delay_seconds: float = 1.14
+    standing_lookup_seconds: float = 1.5
+    receiver_max_inside_m: float = 2.0
+    serve_max_behind_m: float = 3.0
+    audible_serve_sides: tuple[str, ...] = ("near",)
+    unseen_serve_sound_window: tuple[float, float] = (0.8, 2.5)
+    unseen_serve_min_strength: float = 1.0
+
+
+@dataclass(frozen=True)
+class EndsConfig:
+    """Settings for checking changes of ends against the serving pattern.
+
+    Not part of what a chunk's output depends on: changing these needs no
+    re-tracking, only a re-stage.
+
+    Attributes:
+        min_run_points: A run of points served from one end is judged
+            only when it has at least this many. Eight is the fewest
+            points two games can have, and far more than one turn of
+            serve in a tiebreak (two points) - a rule of the game, not a
+            fitted number.
+        min_changeover_seconds: A break shorter than this is not where
+            the players changed ends: walking round the net alone takes
+            about this long. (On the real recording every change of ends
+            sat in a break of 83s or more.)
+        lean_margin: The appearance margin (`players.SwapCandidate`)
+            above which the players' look counts as leaning toward a
+            change, when the rules call for one. Zero: any lean. On
+            appearance alone `PlayerConfig.swap_margin` is still needed.
+        candidate_grace_seconds: An arrangement judged up to this long
+            after a break ended is evidence about that break (it settles
+            a few seconds into the next point).
+    """
+
+    min_run_points: int = 8
+    min_changeover_seconds: float = 30.0
+    lean_margin: float = 0.0
+    candidate_grace_seconds: float = 20.0
 
 
 @dataclass(frozen=True)
@@ -955,6 +1038,9 @@ class PipelineConfig:
             as a hole in the footage.
         calibrate_at: Where in the run the court is calibrated from,
             seconds after its start.
+        discard_pad_seconds: A discarded kink this close to a point is
+            listed with it in the staged match (`pipeline.discards_block`).
+        max_staged_discards: Most discarded kinks listed there.
     """
 
     chunk_seconds: float = 150.0
@@ -970,6 +1056,8 @@ class PipelineConfig:
     alignment_frames: int = 5
     decode_hole_frames: int = 3
     calibrate_at: float = 0.0
+    discard_pad_seconds: float = 1.0
+    max_staged_discards: int = 500
 
 
 @dataclass(frozen=True)
@@ -987,6 +1075,7 @@ class TrackerConfig:
         strokes: Stroke classification settings.
         segment: Serve-attempt and point segmentation settings.
         assemble: `RawShotRow` emission settings.
+        ends: Change-of-ends review settings.
         pipeline: Chunking, overlap and checkpoint settings.
         retraining: When the "retraining recommended" note is given.
         dead_time: The dead-time pre-pass.
@@ -1002,6 +1091,7 @@ class TrackerConfig:
     strokes: StrokeConfig = field(default_factory=StrokeConfig)
     segment: SegmentConfig = field(default_factory=SegmentConfig)
     assemble: AssembleConfig = field(default_factory=AssembleConfig)
+    ends: EndsConfig = field(default_factory=EndsConfig)
     pipeline: PipelineConfig = field(default_factory=PipelineConfig)
     retraining: RetrainingConfig = field(default_factory=RetrainingConfig)
     dead_time: DeadTimeConfig = field(default_factory=DeadTimeConfig)

@@ -257,10 +257,10 @@ def estimate_clock_offset(
     return best[0], best[1]
 
 
-def _server_won(point_number: int, rows: list[RawShotRow], host: str) -> bool:
-    """Whether the server won a point, by the same rule for both sources."""
+def _point_facts(point_number: int, rows: list[RawShotRow], host: str) -> tuple[bool, bool]:
+    """(the host served, the host won) for a point, by one rule for both sources."""
     point = reconstruct.reconstruct_point(point_number, rows, host)
-    return point.is_serving == point.point_won
+    return point.is_serving, point.point_won
 
 
 @dataclass(frozen=True)
@@ -298,6 +298,16 @@ class ShotComparison:
         confidence_calibration: Per tracker-confidence bin, how many of
             its shots were paired with a reference shot.
         notes: Plain caveats.
+        precision_by_side: Shot precision split by the tracker's hitter
+            end.
+        server_identity: Points (paired by their serve) where both name
+            the same person - host or guest - as the server. The server's
+            *end* can agree while this does not: that is a missed change
+            of ends.
+        host_won: Points (paired by their serve) where both say the same
+            thing about whether the host won. `winner` compares "the
+            server won", which a host/guest mix-up leaves untouched; this
+            does not.
     """
 
     clock_offset: float
@@ -323,6 +333,9 @@ class ShotComparison:
     speed_abs_difference_mph: Distribution
     confidence_calibration: list[dict]
     notes: tuple[str, ...] = ()
+    precision_by_side: dict[str, Ratio] = field(default_factory=dict)
+    server_identity: Ratio = Ratio(0, 0)
+    host_won: Ratio = Ratio(0, 0)
 
     def to_dict(self) -> dict:
         """Serialises to plain JSON-ready types.
@@ -368,13 +381,17 @@ class ShotComparison:
         ]
         for side, ratio in sorted(self.recall_by_side.items()):
             out.append(f"  recall, {side:4s} end {ratio}")
+        for side, ratio in sorted(self.precision_by_side.items()):
+            out.append(f"  precision, {side:4s} {ratio}")
         out += [
             f"  hitter end       {self.hitter_side}",
             f"  stroke family    {self.stroke}  (tracker abstained on {self.stroke_abstained})",
             f"  shot role        {self.shot_type}",
             f"  serve recall     {self.serve_recall}",
             f"  server end       {self.server_side}",
+            f"  server is host   {self.server_identity}  (who served, not which end)",
             f"  server won point {self.winner}",
+            f"  host won point   {self.host_won}",
             f"  bounce error, m  {self.bounce_error_m}",
         ]
         for half, spread in sorted(self.bounce_error_by_half.items()):
@@ -511,15 +528,21 @@ def compare_shots(
     server_ok = sum(
         ref[ref_serves[a]].hit_side == ours[our_serves[b]].hit_side for a, b in serve_pairs
     )
-    winner_ok = winner_n = 0
+    winner_ok = identity_ok = host_ok = 0
     ref_points = reconstruct.group_shots_by_point(ref)
     our_points = reconstruct.group_shots_by_point(ours)
     for a, b in serve_pairs:
         ref_row, our_row = ref[ref_serves[a]], ours[our_serves[b]]
-        mine = _server_won(ref_row.point_number, ref_points[ref_row.point_number], reference_host)
-        theirs = _server_won(our_row.point_number, our_points[our_row.point_number], tracker_host)
-        winner_n += 1
-        winner_ok += mine == theirs
+        mine = _point_facts(ref_row.point_number, ref_points[ref_row.point_number], reference_host)
+        theirs = _point_facts(our_row.point_number, our_points[our_row.point_number], tracker_host)
+        winner_ok += (mine[0] == mine[1]) == (theirs[0] == theirs[1])
+        identity_ok += mine[0] == theirs[0]
+        host_ok += mine[1] == theirs[1]
+    our_sides: dict[str, list[int]] = defaultdict(lambda: [0, 0])
+    for j, row in enumerate(ours):
+        tally = our_sides[row.hit_side or "unknown"]
+        tally[1] += 1
+        tally[0] += j in paired_ours
     if not ref:
         notes.append("No reference shots fall in the window: nothing could be scored.")
     if bounce and len(bounce) < 10:
@@ -541,12 +564,498 @@ def compare_shots(
         shot_type=Ratio(role_ok, role_n),
         serve_recall=Ratio(len(serve_pairs), len(ref_serves)),
         server_side=Ratio(server_ok, len(serve_pairs)),
-        winner=Ratio(winner_ok, winner_n),
+        winner=Ratio(winner_ok, len(serve_pairs)),
         bounce_error_m=Distribution.of(bounce),
         bounce_error_by_half={half: Distribution.of(v) for half, v in bounce_half.items()},
         speed_difference_mph=Distribution.of(speed),
         speed_abs_difference_mph=Distribution.of(abs(v) for v in speed),
         confidence_calibration=_calibration(ours, paired_ours, confidence or {}),
+        notes=tuple(notes),
+        precision_by_side={side: Ratio(*tally) for side, tally in our_sides.items()},
+        server_identity=Ratio(identity_ok, len(serve_pairs)),
+        host_won=Ratio(host_ok, len(serve_pairs)),
+    )
+
+
+# --------------------------------------------------------------------------
+# Points: which of the reference's points the tracker found, and as what
+# --------------------------------------------------------------------------
+
+# How `pipeline.TrackerPipeline` reconstructs the tracker's own rows.
+TRACKER_RULES = {"fold_chains": True, "boundaries": "serve"}
+
+ONE_TO_ONE = "one_to_one"
+MISSED = "missed"
+SPLIT = "split"
+MERGED = "merged"
+COMPLEX = "complex"
+EXTRA = "extra"
+ALIGNMENTS = (ONE_TO_ONE, MISSED, SPLIT, MERGED, COMPLEX, EXTRA)
+
+
+@dataclass(frozen=True)
+class PointSpan:
+    """One reconstructed point, placed in time.
+
+    Attributes:
+        number: Its `source_point_number` (the second attempt's, when a
+            first-serve fault was folded into it).
+        start: Its first shot's time on the video clock - the folded
+            fault's serve when there is one.
+        end: Its last shot's time.
+        host_serving: Whether the host served it.
+        host_won: Whether the host won it.
+        server_side: The end the serve was struck from, or None.
+        shots: Shot rows in it (the folded fault's not counted).
+        fault_number: The (earliest) folded first-serve fault's point number,
+            or None.
+    """
+
+    number: int
+    start: float
+    end: float
+    host_serving: bool
+    host_won: bool
+    server_side: str | None
+    shots: int
+    fault_number: int | None = None
+
+    def to_dict(self) -> dict:
+        """Serialises to plain JSON-ready types.
+
+        Returns:
+            Every field.
+        """
+        return dict(self.__dict__)
+
+
+def set_scores(result: reconstruct.ReconstructionResult) -> list[tuple[int, int]]:
+    """A reconstruction's set scores, host's games first.
+
+    Args:
+        result: The reconstruction.
+
+    Returns:
+        (games won, games lost) per set, in order.
+    """
+    return [(s.games_won, s.games_lost) for s in result.sets]
+
+
+def point_spans(
+    rows: Sequence[RawShotRow], host: str, offset: float = 0.0, tracker: bool = False
+) -> tuple[list[PointSpan], reconstruct.ReconstructionResult]:
+    """Reconstructs rows into points and places each in time.
+
+    Args:
+        rows: Shot rows with times, from either source.
+        host: That source's host name.
+        offset: Added to every time (the reference's clock offset).
+        tracker: True for the tracker's rows, which are reconstructed as
+            `pipeline.TrackerPipeline` stages them (`TRACKER_RULES`).
+
+    Returns:
+        (the points in time order, the reconstruction they came from).
+    """
+    rows = [row for row in rows if row.video_time is not None]
+    result = reconstruct.reconstruct_all(list(rows), host, **(TRACKER_RULES if tracker else {}))
+    grouped = reconstruct.group_shots_by_point(list(rows))
+    merged = set(result.merged_fault_points)
+    played = sorted(number for number in grouped if number not in result.excluded_points)
+    spans = []
+    for point in result.points:
+        shots = grouped[point.point_number]
+        at = played.index(point.point_number)
+        fault = None
+        while at and played[at - 1] in merged:
+            at -= 1
+            fault = played[at]
+        first = shots[0] if fault is None else grouped[fault][0]
+        serve = next((s for s in shots if s.shot_type in _SERVE_TYPES), None)
+        spans.append(
+            PointSpan(
+                number=point.point_number,
+                start=first.video_time + offset,
+                end=shots[-1].video_time + offset,
+                host_serving=point.is_serving,
+                host_won=point.point_won,
+                server_side=None if serve is None else serve.hit_side,
+                shots=len(shots),
+                fault_number=fault,
+            )
+        )
+    return sorted(spans, key=lambda span: span.start), result
+
+
+def align_points(
+    reference: Sequence[PointSpan], tracker: Sequence[PointSpan], pad: float = 0.75
+) -> list[tuple[str, list[int], list[int]]]:
+    """Groups reference and tracker points that overlap in time.
+
+    Two points overlap when their spans, each grown by `pad` seconds on
+    both sides, share a moment. Overlap is followed transitively, so a
+    group is everything connected.
+
+    Args:
+        reference: The reference's points.
+        tracker: The tracker's points.
+        pad: Seconds each span is grown by.
+
+    Returns:
+        (category, reference indexes, tracker indexes) per group, in time
+        order: `one_to_one`; `missed` (a reference point with nothing from
+        the tracker); `split` (one reference point, several tracker
+        points); `merged` (several reference points, one tracker point);
+        `complex` (several of each); `extra` (a tracker point with no
+        reference point).
+    """
+    links: dict[tuple[str, int], set[tuple[str, int]]] = defaultdict(set)
+    for i, a in enumerate(reference):
+        for j, b in enumerate(tracker):
+            if min(a.end, b.end) + pad > max(a.start, b.start) - pad:
+                links[("r", i)].add(("t", j))
+                links[("t", j)].add(("r", i))
+    nodes = [("r", i) for i in range(len(reference))] + [("t", j) for j in range(len(tracker))]
+    seen: set[tuple[str, int]] = set()
+    groups = []
+    for node in nodes:
+        if node in seen:
+            continue
+        stack, members = [node], {node}
+        while stack:
+            for other in links[stack.pop()] - members:
+                members.add(other)
+                stack.append(other)
+        seen |= members
+        refs = sorted(i for kind, i in members if kind == "r")
+        ours = sorted(j for kind, j in members if kind == "t")
+        if not refs:
+            category = EXTRA
+        elif not ours:
+            category = MISSED
+        elif len(refs) == 1 and len(ours) == 1:
+            category = ONE_TO_ONE
+        elif len(refs) == 1:
+            category = SPLIT
+        else:
+            category = MERGED if len(ours) == 1 else COMPLEX
+        when = min([reference[i].start for i in refs] + [tracker[j].start for j in ours])
+        groups.append((when, category, refs, ours))
+    return [(category, refs, ours) for _, category, refs, ours in sorted(groups)]
+
+
+@dataclass(frozen=True)
+class PointComparison:
+    """How the tracker's points line up with a reference export's.
+
+    Agreement with a weak reference, never accuracy: where the two differ
+    the footage decides (`compare_footage`).
+
+    Attributes:
+        reference_points: Points the reference reconstructs to.
+        tracker_points: Points the tracker's rows reconstruct to.
+        groups: Per alignment category, (groups, reference points in
+            them, tracker points in them).
+        server_end: One-to-one points whose server's end agrees.
+        server_identity: One-to-one points where both name the same
+            person (host or guest) as server.
+        host_won: One-to-one points where both say the same about whether
+            the host won.
+        server_won: The same about whether the server won - untouched by
+            a host/guest mix-up, so read it beside `host_won`.
+        reference_sets: The reference's reconstructed set scores.
+        tracker_sets: The tracker's.
+        table: One row per group: category, and both sides' points with
+            their numbers, times, and who each says served and won.
+    """
+
+    reference_points: int
+    tracker_points: int
+    groups: dict[str, tuple[int, int, int]]
+    server_end: Ratio
+    server_identity: Ratio
+    host_won: Ratio
+    server_won: Ratio
+    reference_sets: list[tuple[int, int]]
+    tracker_sets: list[tuple[int, int]]
+    table: list[dict]
+
+    def to_dict(self) -> dict:
+        """Serialises to plain JSON-ready types.
+
+        Returns:
+            Every field.
+        """
+        out = dict(self.__dict__)
+        for name in ("server_end", "server_identity", "host_won", "server_won"):
+            out[name] = out[name].to_dict()
+        out["groups"] = {name: list(counts) for name, counts in self.groups.items()}
+        out["reference_sets"] = [list(score) for score in self.reference_sets]
+        out["tracker_sets"] = [list(score) for score in self.tracker_sets]
+        return out
+
+    def lines(self) -> list[str]:
+        """The comparison as lines for a person.
+
+        Returns:
+            One line per measure, each with its denominator.
+        """
+
+        def score(sets: list[tuple[int, int]]) -> str:
+            """Set scores as "7-6, 6-2"."""
+            return ", ".join(f"{won}-{lost}" for won, lost in sets) or "none"
+
+        out = [
+            f"Points: {self.reference_points} in the reference (reconstructed), "
+            f"{self.tracker_points} from the tracker. Overlapping in time:"
+        ]
+        for name in ALIGNMENTS:
+            groups, refs, ours = self.groups[name]
+            out.append(f"  {name:11s} {groups:3d} group(s): {refs} reference, {ours} tracker")
+        out += [
+            "On the one-to-one points (agreement with a weak reference, not accuracy):",
+            f"  server end       {self.server_end}",
+            f"  server is host   {self.server_identity}",
+            f"  host won point   {self.host_won}",
+            f"  server won point {self.server_won}",
+            f"Set scores (host first): reference {score(self.reference_sets)}; "
+            f"tracker {score(self.tracker_sets)}.",
+        ]
+        return out
+
+
+def compare_points(
+    reference: Sequence[RawShotRow],
+    tracker: Sequence[RawShotRow],
+    *,
+    reference_host: str,
+    tracker_host: str,
+    clock_offset: float,
+    window: tuple[float, float] | None = None,
+    pad: float = 0.75,
+) -> PointComparison:
+    """Lines the tracker's points up with a reference export's.
+
+    Args:
+        reference: The export's shot rows.
+        tracker: The tracker's shot rows (video-clock times).
+        reference_host: The export's host name.
+        tracker_host: The tracker's host name.
+        clock_offset: Added to reference times to put them on the video
+            clock.
+        window: (start, end) on the video clock; everything when None.
+        pad: Seconds each point's span is grown by before overlap is
+            tested.
+
+    Returns:
+        The comparison, with a row per group of overlapping points.
+    """
+    start, end = window if window is not None else (None, None)
+    ref, ref_result = point_spans(
+        in_window(reference, start, end, clock_offset), reference_host, clock_offset
+    )
+    ours, our_result = point_spans(
+        in_window(tracker, start, end, 0.0), tracker_host, tracker=True
+    )
+    counts = {name: [0, 0, 0] for name in ALIGNMENTS}
+    end_ok = identity_ok = host_ok = server_ok = 0
+    table = []
+    for category, refs, mine in align_points(ref, ours, pad):
+        tally = counts[category]
+        tally[0] += 1
+        tally[1] += len(refs)
+        tally[2] += len(mine)
+        table.append(
+            {
+                "category": category,
+                "reference": [ref[i].to_dict() for i in refs],
+                "tracker": [ours[j].to_dict() for j in mine],
+            }
+        )
+        if category == ONE_TO_ONE:
+            a, b = ref[refs[0]], ours[mine[0]]
+            end_ok += a.server_side == b.server_side
+            identity_ok += a.host_serving == b.host_serving
+            host_ok += a.host_won == b.host_won
+            server_ok += (a.host_serving == a.host_won) == (b.host_serving == b.host_won)
+    paired = counts[ONE_TO_ONE][0]
+    return PointComparison(
+        reference_points=len(ref),
+        tracker_points=len(ours),
+        groups={name: tuple(tally) for name, tally in counts.items()},
+        server_end=Ratio(end_ok, paired),
+        server_identity=Ratio(identity_ok, paired),
+        host_won=Ratio(host_ok, paired),
+        server_won=Ratio(server_ok, paired),
+        reference_sets=set_scores(ref_result),
+        tracker_sets=set_scores(our_result),
+        table=table,
+    )
+
+
+# --------------------------------------------------------------------------
+# Footage: labels made by looking at the video itself
+# --------------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class FootageComparison:
+    """How the tracker compares with labels checked against the footage.
+
+    The footage is the truth; the labels are a hand-checked sample of it.
+    Every ratio's denominator is the number of labels that state the thing
+    measured, so a file with few labels reads as few.
+
+    Attributes:
+        labelled_points: Stretches labelled as a real point.
+        labelled_non_points: Stretches labelled as not a point (a ball
+            sent back, a let replayed, warm-up).
+        points_found: Real points the tracker has exactly one point for.
+        points_missed: Real points it has no point for.
+        points_split: Real points it has more than one point for.
+        non_points_clean: Labelled non-points the tracker has no point in.
+        server: Found points, with a labelled server, where the tracker
+            names the same server.
+        host_won: Found points, with a labelled winner, where it names
+            the same winner.
+        ends: Labelled stretches between points where the tracker's
+            count of changes of ends (odd or even) matches whether the
+            players changed ends.
+        rows: One row per label with what the tracker had there.
+        notes: Plain caveats.
+    """
+
+    labelled_points: int
+    labelled_non_points: int
+    points_found: Ratio
+    points_missed: Ratio
+    points_split: Ratio
+    non_points_clean: Ratio
+    server: Ratio
+    host_won: Ratio
+    ends: Ratio
+    rows: list[dict] = field(default_factory=list)
+    notes: tuple[str, ...] = ()
+
+    def to_dict(self) -> dict:
+        """Serialises to plain JSON-ready types.
+
+        Returns:
+            Every field.
+        """
+        out = dict(self.__dict__)
+        for name, value in self.__dict__.items():
+            if isinstance(value, Ratio):
+                out[name] = value.to_dict()
+        out["notes"] = list(self.notes)
+        return out
+
+    def lines(self) -> list[str]:
+        """The comparison as lines for a person.
+
+        Returns:
+            One line per measure, each with its denominator.
+        """
+        out = [
+            "Against labels checked on the footage (the truth, as far as it was sampled): "
+            f"{self.labelled_points} real point(s), {self.labelled_non_points} stretch(es) "
+            "labelled as not a point.",
+            f"  real points found as one point   {self.points_found}",
+            f"  real points missed               {self.points_missed}",
+            f"  real points split in two or more {self.points_split}",
+            f"  non-points left out              {self.non_points_clean}",
+            f"  server                           {self.server}",
+            f"  host won point                   {self.host_won}",
+            f"  changes of ends                  {self.ends}",
+        ]
+        out.extend(f"Note: {note}" for note in self.notes)
+        return out
+
+
+def compare_footage(
+    labels: Mapping,
+    tracker: Sequence[RawShotRow],
+    tracker_host: str,
+    swap_times: Sequence[float] = (),
+    pad: float = 0.75,
+    window: tuple[float, float] | None = None,
+) -> FootageComparison:
+    """Scores the tracker against labels made by looking at the footage.
+
+    `labels` is a JSON-shaped mapping on the **video's own clock**:
+
+    * `"points"`: a list of `{"start", "end", "real", "server",
+      "host_won", "note"}`. `real` false marks a stretch that is not a
+      point. `server` is "host" or "guest"; it and `host_won` may be
+      null or absent when the footage did not show them.
+    * `"ends"`: a list of `{"start", "end", "changed"}` - a stretch
+      between points and whether the players changed ends in it.
+
+    Args:
+        labels: The labels.
+        tracker: The tracker's shot rows.
+        tracker_host: The tracker's host name.
+        swap_times: When the tracker says the players changed ends.
+        pad: Seconds each span is grown by before overlap is tested.
+        window: (start, end) the tracker covered; a label not wholly
+            inside it is left out rather than scored as missed.
+
+    Returns:
+        The comparison.
+    """
+    ours, _ = point_spans(tracker, tracker_host, tracker=True)
+
+    def covered(label: Mapping) -> bool:
+        """Whether a label lies in the stretch that was tracked."""
+        return window is None or (
+            float(label["start"]) >= window[0] and float(label["end"]) <= window[1]
+        )
+
+    found = missed = split = clean = server_ok = server_n = won_ok = won_n = 0
+    real = fake = 0
+    rows = []
+    for label in filter(covered, labels.get("points") or []):
+        low, high = float(label["start"]) - pad, float(label["end"]) + pad
+        inside = [span for span in ours if span.end + pad > low and span.start - pad < high]
+        rows.append({**label, "tracker": [span.to_dict() for span in inside]})
+        if not label.get("real", True):
+            fake += 1
+            clean += not inside
+            continue
+        real += 1
+        missed += not inside
+        split += len(inside) > 1
+        if len(inside) != 1:
+            continue
+        found += 1
+        if label.get("server") in ("host", "guest"):
+            server_n += 1
+            server_ok += inside[0].host_serving == (label["server"] == "host")
+        if label.get("host_won") is not None:
+            won_n += 1
+            won_ok += inside[0].host_won == bool(label["host_won"])
+    ends = list(filter(covered, labels.get("ends") or []))
+    ends_ok = 0
+    for label in ends:
+        swaps = sum(float(label["start"]) <= t <= float(label["end"]) for t in swap_times)
+        agrees = (swaps % 2 == 1) == bool(label["changed"])
+        ends_ok += agrees
+        rows.append({**label, "tracker_swaps": swaps, "agrees": agrees})
+    notes = []
+    if real + fake + len(ends) < 30:
+        notes.append(
+            f"Only {real + fake + len(ends)} label(s): a sample of the footage, not the match."
+        )
+    return FootageComparison(
+        labelled_points=real,
+        labelled_non_points=fake,
+        points_found=Ratio(found, real),
+        points_missed=Ratio(missed, real),
+        points_split=Ratio(split, real),
+        non_points_clean=Ratio(clean, fake),
+        server=Ratio(server_ok, server_n),
+        host_won=Ratio(won_ok, won_n),
+        ends=Ratio(ends_ok, len(ends)),
+        rows=rows,
         notes=tuple(notes),
     )
 
@@ -635,7 +1144,7 @@ def compare_confirmed(record) -> ConfirmedComparison:
     rows = [RawShotRow(**row) for row in shots]
     guesses = {}
     if rows:
-        result = reconstruct.reconstruct_all(rows, host)
+        result = reconstruct.reconstruct_all(rows, host, **TRACKER_RULES)
         guesses = {
             point.source_point_number: point
             for set_record in result.sets
