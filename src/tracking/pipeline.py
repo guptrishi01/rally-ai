@@ -71,7 +71,7 @@ import numpy as np
 from swingvision_import import reconstruct, review
 from swingvision_import.config import ImportConfig
 from swingvision_import.pipeline import SwingVisionImportPipeline
-from swingvision_import.records import MatchRecord
+from swingvision_import.records import MatchRecord, SetRecord
 
 from . import assemble as assemble_stage
 from . import ball as ball_stage
@@ -81,6 +81,8 @@ from . import deadtime as deadtime_stage
 from . import ends as ends_stage
 from . import events as events_stage
 from . import players as players_stage
+from . import rules as rules_stage
+from . import segment as segment_stage
 from . import strokes as strokes_stage
 from . import video as video_stage
 from .assemble import MatchSetup, TrackedMatch, TrackingBlock
@@ -1548,7 +1550,7 @@ class TrackerPipeline:
             stitched = relabel_players(stitched, ends.swaps, config.events, config.players)
             events, tracked = self._assemble(run, stitched, setup, audio)
         reconstruction = reconstruct.reconstruct_all(
-            tracked.export.shots, setup.host_name, fold_chains=True, boundaries="serve"
+            tracked.export.shots, setup.host_name, **assemble_stage.RECONSTRUCTION
         )
         by_point = reconstruct.group_shots_by_point(tracked.export.shots)
         blocks = tracked.point_blocks(reconstruction)
@@ -1558,15 +1560,26 @@ class TrackerPipeline:
                 # is a guess from pixels, so this is stated, not assumed.
                 point.needs_review = True
                 point.tracking = blocks.get(point.source_point_number)
+                if first_serve_unknown(point.tracking):
+                    point.first_serve_in = None
+        # Reconstruction has to give every point a winner and tallies its
+        # sets from them. The tracker does not: a point it is not
+        # confident of is staged with no winner, and the games and sets
+        # are the ones the serving pattern (and the entered score) give.
+        sets, score = stage_sets(reconstruction.sets, tracked, setup.host_player)
+        confident = {
+            point.source_point_number
+            for one in sets
+            for point in one.points
+            if point.point_won is not None
+        }
         record = MatchRecord(
             date=date,
             opponent=opponent,
             result=result,
             source_file=str(run.video),
-            sets=reconstruction.sets,
-            shot_pattern_summary=reconstruct.build_shot_pattern_summary(
-                reconstruction.points, by_point
-            ),
+            sets=sets,
+            shot_pattern_summary=shot_patterns(reconstruction.points, by_point, confident),
             **match_overrides,
         )
         playing = [a for a in tracked.segmentation.attempts if a.kind != EXCLUDED]
@@ -1593,8 +1606,13 @@ class TrackerPipeline:
             tracked_identity,
         )
         notes = self._notes(run, chunks, tracked, stitched, advice)
+        record.tracking["score"] = score
+        record.tracking["scoring"] = asdict(config.scoring)
+        score = score_notes(setup.score, score, tracked.review.structure)
         # What could not be determined comes straight after the headline.
-        record.import_notes = notes[:1] + list(ends.notes) + notes[1:] + reconstruction_notes
+        record.import_notes = (
+            notes[:1] + score + list(ends.notes) + notes[1:] + reconstruction_notes
+        )
         record.pending_name = name
         path = review.save_pending(record, self.import_config.pending_dir)
         logger.info(
@@ -1760,6 +1778,181 @@ class TrackerPipeline:
             }
         )
         return block
+
+
+def first_serve_unknown(block: Mapping | None) -> bool:
+    """Whether a point's first serve cannot be called in or out.
+
+    Reconstruction reads every attempt folded into a point as a
+    first-serve fault. The tracker knows better for some of them
+    (`segment.Attempt.fault_kind`): an attempt after which play went on,
+    or whose serve was not seen, may have been a let or a replayed point.
+
+    Args:
+        block: The point's `tracking` block, or None.
+
+    Returns:
+        True when attempts were folded into the point and every one of
+        them is "unclear" - no clear fault among them.
+    """
+    kinds = []
+    folded = (block or {}).get("folded_fault")
+    while folded:
+        kinds.append(folded.get("fault_kind"))
+        folded = folded.get("folded_fault")
+    return bool(kinds) and all(kind == segment_stage.FAULT_UNCLEAR for kind in kinds)
+
+
+def stage_sets(
+    reconstructed: Sequence[SetRecord], tracked: TrackedMatch, host: str
+) -> tuple[list[SetRecord], dict]:
+    """Stages the points in the games and sets the rules found, winners only where called.
+
+    Each reconstructed point is put in the game and set
+    `tracked.review.structure` gives it. A point whose winner call is
+    not "confident" (`assemble.WinnerCall`) is staged with **no winner
+    and no ending type** - `point_won` and `point_end_type` are None -
+    for a person to fill in during review; its suggestion, if any,
+    stays in its `tracking` block.
+
+    A set's games are the entered score's when one was entered and
+    fitted. Otherwise they count only the games whose winner is known,
+    and the returned block says so and how many are not.
+
+    Args:
+        reconstructed: The sets `reconstruct` made of the tracker's rows
+            (used for the points, not for their boundaries or tallies).
+        tracked: The assembled match, with its structure and calls.
+        host: Which tracked person the host is.
+
+    Returns:
+        (the sets to stage, the `tracking["score"]` block: per set its
+        games, how its tally was obtained - "entered" or
+        "known_winners" - and each game's winner, "host", "guest" or
+        None).
+    """
+    structure = tracked.review.structure
+    points = {p.source_point_number: p for one in reconstructed for p in one.points}
+    winners = {verdict.keys: verdict.winner for verdict in tracked.review.verdicts}
+    sets, described = [], []
+    for number, span in enumerate(structure.sets, start=1):
+        games = structure.games[span.first : span.stop]
+        staged, game_winners = [], []
+        for game_number, game in enumerate(games, start=1):
+            # Reconstruction and the structure are built from the same
+            # attempts, so every key has its point; were one ever
+            # missing it is left out here rather than made up.
+            keys = [key for key in game.keys if key in points]
+            for point_number, key in enumerate(keys, start=1):
+                point = points[key]
+                point.game_number, point.point_number = game_number, point_number
+                point.is_tiebreak_game = game.tiebreak
+                if tracked.endings[key]["call"] != assemble_stage.CONFIDENT:
+                    point.point_won = None
+                    point.point_end_type = None
+                staged.append(point)
+            winner = winners.get(game.keys)
+            game_winners.append(None if winner is None else ("host" if winner == host else "guest"))
+        won, lost = game_winners.count("host"), game_winners.count("guest")
+        source = "known_winners"
+        if span.entered is not None:
+            won, lost, source = span.entered.host, span.entered.guest, "entered"
+        tiebreak = games[-1].tiebreak
+        sets.append(SetRecord(number, won, lost, tiebreak, staged))
+        described.append(
+            {
+                "set_number": number,
+                "games": len(games),
+                "games_won": won,
+                "games_lost": lost,
+                "source": source,
+                "complete": span.complete,
+                "tiebreak": tiebreak,
+                "game_winners": game_winners,
+                "unknown_games": game_winners.count(None),
+            }
+        )
+    return sets, {"sets": described, "entered_used": structure.entered_used}
+
+
+def shot_patterns(
+    points: Sequence, by_point: Mapping[int, list], confident: set[int]
+) -> dict[str, float] | None:
+    """Rally-length patterns, with win rates only over points whose winner is known.
+
+    Args:
+        points: The reconstructed points.
+        by_point: Point number -> its shot rows.
+        confident: Numbers of the points staged with a winner.
+
+    Returns:
+        `reconstruct.build_shot_pattern_summary`'s keys - the average
+        rally length over every point, the two win rates over the
+        points with a known winner only - plus how many those are
+        (`points_with_known_winner`); None when there are no points.
+    """
+    summary = reconstruct.build_shot_pattern_summary(list(points), by_point)
+    if summary is None:
+        return None
+    known = [point for point in points if point.point_number in confident]
+    rates = reconstruct.build_shot_pattern_summary(known, by_point) or {}
+    return {
+        "avg_rally_length": summary["avg_rally_length"],
+        "rally_win_rate_short": rates.get("rally_win_rate_short", 0.0),
+        "rally_win_rate_long": rates.get("rally_win_rate_long", 0.0),
+        "points_with_known_winner": float(len(known)),
+    }
+
+
+def score_notes(
+    entered: Sequence[rules_stage.EnteredSet],
+    score: Mapping,
+    structure: rules_stage.Structure,
+) -> list[str]:
+    """Says what the staged score is made of - never a tally that hides unknowns.
+
+    Args:
+        entered: The entered score; empty when none was.
+        score: `stage_sets`'s block.
+        structure: What the rules made of the match.
+
+    Returns:
+        One or two sentences: how the entered score sits with the games
+        found, and how many games' winners the tracker itself knows.
+    """
+    sets = score["sets"]
+    games = sum(one["games"] for one in sets)
+    unknown = sum(one["unknown_games"] for one in sets)
+    known = (
+        f"From the footage alone the tracker knows who won {games - unknown} of the {games} "
+        f"game(s) it found and not the other {unknown}"
+    )
+    wanted = ", ".join(f"{one.host}-{one.guest}" for one in entered)
+    if entered and structure.entered_used:
+        return [
+            f"The score shown ({wanted}) is the one you entered: it fits the games the tracker "
+            "found, and was used to narrow which unseen point winners are possible, never to "
+            f"change anything that was seen. {known}."
+        ]
+    shape = ", ".join(str(one["games"]) for one in sets) or "no"
+    tally = ", ".join(f"{one['games_won']}-{one['games_lost']}" for one in sets) or "nothing"
+    notes = [
+        f"UNDETERMINED - the set score: the serving pattern gives {shape} game(s) per set "
+        "(a set is only known to end at a tiebreak). The tally staged "
+        f"({tally}) counts ONLY the games whose winner is known - it is not the score, and "
+        f"games with an unknown winner are counted for nobody. {known}. What would resolve "
+        "it: entering the final score, or choosing the unknown points' winners in review - "
+        "the tally is counted again from the points when the match is finalized."
+    ]
+    if entered:
+        notes.insert(
+            0,
+            f"UNDETERMINED - how the score you entered ({wanted}) fits: it does not match the "
+            "games the tracker found, so it was not used and nothing seen was changed to make "
+            "it fit. Why: a game was missed or added, or the score was entered wrongly. What "
+            "would resolve it: the notes below name the games that do not add up.",
+        )
+    return notes
 
 
 def discards_block(

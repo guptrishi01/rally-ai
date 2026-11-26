@@ -493,6 +493,9 @@ def test_segmentation_serialises_to_plain_json():
         SERVE_UNSEEN: 0,
         EXCLUDED: 0,
         "faults": 1,
+        "faults_seen": 1,
+        "faults_rule": 0,
+        "faults_unclear": 0,
         "second_serves": 1,
     }
     assert data["attempts"][1]["shots"][0]["role"] == SECOND_SERVE
@@ -524,9 +527,14 @@ def test_a_quiet_spell_nobody_watched_vouches_only_for_a_contact_seen_struck():
     found = segment.segment(events, labels)
     assert kinds(found) == [EXCLUDED, SERVED]
     assert not found.attempts[1].second_serve
-    # Told the stretch before it was quiet, the same serve stands.
-    told = segment.segment(events, labels, tracking_start=0.0)
+    # Told the stretch before it was quiet, the same serve stands (with the
+    # camera-end bounce rule off: a lone guessed serve there is otherwise
+    # taken for the ball being bounced).
+    serves_only = SegmentConfig(bounce_before_serve_sides=())
+    told = segment.segment(events, labels, serves_only, tracking_start=0.0)
     assert kinds(told) == [SERVED, SERVED] and told.attempts[1].second_serve
+    bounced = segment.segment(events, labels, tracking_start=0.0)
+    assert kinds(bounced) == [EXCLUDED, SERVED] and not bounced.attempts[1].second_serve
 
 
 # --------------------------------------------------------------------------
@@ -738,9 +746,113 @@ def test_late_serves_leave_warm_up_alone():
     assert kinds(found) == [EXCLUDED]
 
 
-def test_an_unseen_serve_is_never_called_a_fault():
+def unseen_then_served(silence, zone="deuce", **config):
+    """A rally whose serve was missed (near server, deuce side), then a near serve."""
     piece = P.Piece(
         [(P.hit(0.0, FAR, -2.5, 24.0), FOREHAND), (P.hit(1.5, NEAR, 2.0, -0.5), FOREHAND)]
     )
-    one, two = run(piece, (7.0, P.rally(NEAR, "deuce", 2))).attempts
+    return run(piece, (silence, P.rally(NEAR, zone, 2)), config=SegmentConfig(**config)).attempts
+
+
+def test_an_unseen_serve_is_not_a_fault_when_a_point_could_lie_between():
+    one, two = unseen_then_served(30.0)
     assert one.kind == SERVE_UNSEEN and not one.fault and not two.second_serve
+    assert one.fault_kind is None
+    # Nor when the next serve is from the other side: that is the next point.
+    one, two = unseen_then_served(7.0, "ad")
+    assert not one.fault and not two.second_serve
+
+
+def test_a_rally_with_no_serve_seen_then_the_same_side_served_again_is_one_point():
+    one, two = unseen_then_served(7.0)
+    assert one.kind == SERVE_UNSEEN and one.fault and two.second_serve
+    assert one.fault_kind == segment.FAULT_UNCLEAR
+    assert "a fault hit back, a let or a replayed point" in one.reasons[-1]
+    # Too soon for a point between is a setting, not a constant.
+    one, two = unseen_then_served(7.0, replay_fold_seconds=5.0)
+    assert not one.fault and not two.second_serve
+
+
+def test_a_fold_says_what_the_tracker_could_tell_about_it():
+    def kind(first, **config):
+        found = run(first, (8.0, P.rally(NEAR, "deuce", 2)), config=SegmentConfig(**config))
+        return found.attempts[0].fault_kind, found
+
+    seen, found = kind(P.serve(NEAR, "deuce", landing="net"))
+    assert seen == segment.FAULT_SEEN and found.counts()["faults_seen"] == 1
+    assert "a first-serve fault: seen" in found.attempts[0].reasons[-1]
+    by_rule, found = kind(P.serve(NEAR, "deuce", landing="unseen"))
+    assert by_rule == segment.FAULT_RULE and found.counts()["faults_rule"] == 1
+    assert "a service let would look the same" in found.attempts[0].reasons[-1]
+    # Its bounce was seen in, yet it was served again: a let, or called out.
+    seen_in, _ = kind(P.serve(NEAR, "deuce", landing="in"))
+    assert seen_in == segment.FAULT_UNCLEAR
+    # Play went on after it.
+    played_on, found = kind(P.rally(NEAR, "deuce", 4, serve_landing="unseen", end="unknown"))
+    assert played_on == segment.FAULT_UNCLEAR and found.counts()["faults_unclear"] == 1
+    swatted, _ = kind(P.rally(NEAR, "deuce", 2, serve_landing="unseen", end="unknown"))
+    assert swatted == segment.FAULT_RULE
+    assert found.attempts[0].to_dict()["fault_kind"] == "unclear"
+
+
+def guessed_serve(side, zone):
+    """A lone hit the classifier only guessed was a serve."""
+    piece = P.serve(side, zone, landing="unseen")
+    return piece
+
+
+def bounce_then_serve(side, before=None, **config):
+    """A lone guessed "serve", then a seen serve from the same side."""
+    pieces = [] if before is None else [before, (8.0, guessed_serve(side, "deuce"))]
+    pieces = pieces or [guessed_serve(side, "deuce")]
+    events, labels = P.build(*pieces, (7.0, P.rally(side, "deuce", 2)))
+    at = len(pieces) - 1
+    labels = list(labels)
+    labels[at] = P.label(labels[at].index, SERVE, 0.45, Provenance.INFERRED)
+    return segment.segment(events, tuple(labels), SegmentConfig(**config), tracking_start=0.0)
+
+
+def test_a_lone_guessed_serve_before_a_serve_at_the_camera_end_is_the_ball_being_bounced():
+    found = bounce_then_serve(NEAR)
+    assert kinds(found) == [EXCLUDED, SERVED]
+    bounce, serve = found.attempts
+    assert "bouncing the ball" in bounce.reasons[0] and bounce.fault_kind is None
+    assert not serve.second_serve and serve.shots[0].role == segment.FIRST_SERVE
+    assert found.counts()["faults"] == 0
+
+
+def test_at_the_far_end_a_guessed_serve_is_still_a_fault():
+    found = bounce_then_serve(FAR)
+    assert kinds(found) == [SERVED, SERVED] and found.attempts[0].fault
+
+
+def test_a_bounce_after_a_real_fault_leaves_the_serve_a_second_serve():
+    found = bounce_then_serve(NEAR, before=P.serve(NEAR, "deuce", landing="net"))
+    assert kinds(found) == [SERVED, EXCLUDED, SERVED]
+    fault, _, serve = found.attempts
+    assert fault.fault and serve.second_serve and serve.shots[0].role == segment.SECOND_SERVE
+
+
+def test_an_attempt_can_be_demoted_to_play_between_points():
+    attempt = run(P.rally(NEAR, "deuce", 3)).attempts[0]
+    out = segment.demote(attempt, "not a point")
+    assert out.kind == EXCLUDED and out.server is None and out.reasons == ("not a point",)
+    assert [s.role for s in out.shots] == ["none"] * 3
+    assert [s.shot_number for s in out.shots] == [1, 2, 3] and out.number == attempt.number
+
+
+def test_a_served_attempt_can_be_re_read_as_one_whose_serve_was_not_seen():
+    attempt = run(P.rally(NEAR, "deuce", 3)).attempts[0]
+    out = segment.as_unseen(attempt, "B", FAR, "the game's server", SegmentConfig())
+    assert out.kind == SERVE_UNSEEN and out.server == "B" and out.server_side == FAR
+    assert [s.shot_number for s in out.shots] == [2, 3, 4]
+    assert [s.role for s in out.shots] == ["first_return", "serve_plus_one", "return_plus_one"]
+    assert out.shots[0].label.stroke.value == UNKNOWN and out.shots[0].shot.result.value is None
+    assert out.serve_estimate == pytest.approx(attempt.start - 1.14)
+    assert out.zone_source == "rules" and out.reasons[-1] == "the game's server"
+    # A first hit that was never called a serve keeps its label; no zone, no source.
+    bare = replace(
+        attempt, serve_zone=None, shots=(replace(attempt.shots[0], label=None),) + attempt.shots[1:]
+    )
+    again = segment.as_unseen(bare, "B", FAR, "why", SegmentConfig())
+    assert again.shots[0].label is None and again.zone_source is None

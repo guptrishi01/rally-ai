@@ -69,3 +69,20 @@ def test_the_phase_five_stages_have_their_own_configs():
     assert config.assemble.unknown_stroke == "Unclear"
     with pytest.raises(dataclasses.FrozenInstanceError):
         config.segment.serve_max_x_m = 3.0
+
+
+def test_the_scoring_format_defaults_to_the_standard_game_and_refuses_nonsense():
+    from tracking.config import ScoringConfig
+
+    scoring = TrackerConfig().scoring
+    assert (scoring.ad_scoring, scoring.games_per_set, scoring.tiebreak_at) == (True, 6, 6)
+    assert (scoring.tiebreak_points, scoring.match_tiebreak_points, scoring.best_of) == (7, 10, 3)
+    assert not scoring.match_tiebreak
+    assert ScoringConfig(tiebreak_at=None, games_per_set=4).tiebreak_at is None
+    assert ScoringConfig(games_per_set=4, tiebreak_at=3).tiebreak_at == 3  # a short set
+    with pytest.raises(ValueError, match="at least 1"):
+        ScoringConfig(games_per_set=0)
+    with pytest.raises(ValueError, match="best_of must be odd"):
+        ScoringConfig(best_of=2)
+    with pytest.raises(ValueError, match="before a set to 6 could be won"):
+        ScoringConfig(tiebreak_at=4)

@@ -1356,6 +1356,10 @@ def _reading(verdict: FootageVerdict, point: PointRecord, window: PointWindow) -
         return "inconclusive"
     if "unclear" in (verdict.winner, verdict.point_end_type):
         return "inconclusive"
+    if point.point_won is None or point.point_end_type is None:
+        # A tracked point staged with no winner: there is nothing for the
+        # footage to agree with, so it can never clear the flag.
+        return "inconclusive"
     expected_server = "tracked" if window.tracked_serving else "opponent"
     if verdict.server_seen != expected_server:
         return "inconclusive"

@@ -134,8 +134,13 @@ def _build_prompt(
         "You are a tennis point-outcome analyst. Given the shot-by-shot "
         "sequence for one point, suggest the most likely classification.\n\n"
         f"{note_block}"
-        f'Current best guess: "{point.point_end_type}" — unreliable, this is '
-        "exactly what you're being asked to double check.\n\n"
+        + (
+            "There is no current guess: the tracker could not tell how this point ended.\n\n"
+            if point.point_end_type is None
+            else f'Current best guess: "{point.point_end_type}" — unreliable, this is '
+            "exactly what you're being asked to double check.\n\n"
+        )
+        +
         f"Shot sequence (JSON):\n{shots_json}\n\n"
         "Respond with ONLY a JSON object (no prose, no markdown fences) with "
         "exactly these keys:\n"

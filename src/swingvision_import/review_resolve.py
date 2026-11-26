@@ -120,8 +120,14 @@ def _build_prompt(point: PointRecord, shot_context: list[RawShotRow]) -> str:
         "fields, make your best-effort reading and say so plainly in "
         "your reasoning.\n\n"
         f'The human\'s review answer: "{point.review_answer}"\n\n'
-        f'Current (unreliable, pre-review) point_end_type: "{point.point_end_type}", '
-        f"point_won: {point.point_won}, net_approach: {point.net_approach}.\n\n"
+        + (
+            "There is no pre-review value: the tracker could not tell who won this point. "
+            f"net_approach: {point.net_approach}.\n\n"
+            if point.point_won is None or point.point_end_type is None
+            else f'Current (unreliable, pre-review) point_end_type: "{point.point_end_type}", '
+            f"point_won: {point.point_won}, net_approach: {point.net_approach}.\n\n"
+        )
+        +
         f"Shot sequence, if available (JSON):\n{shots_json}\n\n"
         "IMPORTANT: point_end_type is always from the tracked player's own "
         "perspective, and must always pair with point_won consistently: "

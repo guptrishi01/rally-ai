@@ -532,6 +532,18 @@ export default function Overview({ onMatchFinalized }: OverviewProps) {
                         <option value="left">Left-handed</option>
                       </select>
                     </label>
+                    <label>
+                      <span className="field-label">Final score, if you know it</span>
+                      <input
+                        name="final_score"
+                        className="field"
+                        placeholder="7-6(2), 6-2 - your games first"
+                      />
+                    </label>
+                    <label className="flex items-center gap-2 self-end">
+                      <input type="checkbox" name="no_ad" />
+                      <span className="field-label">No-ad scoring</span>
+                    </label>
                   </div>
                 </>
               ) : (

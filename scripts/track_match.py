@@ -12,6 +12,15 @@ Usage:
     # Automatic calibration abstained? Mark the court by hand:
     python scripts/track_match.py match.mp4 ... --keypoints court.json
 
+    # Say how the match was scored, and the final score if you know it:
+    python scripts/track_match.py match.mp4 ... --score "7-6(2), 6-2" \
+        [--no-ad] [--match-tiebreak] [--games-per-set 6] [--tiebreak-at 6]
+
+The rules of the game are used to read what was tracked (which hits are
+points, where one was missed) and to settle a point winner nobody saw
+only when every legal reading agrees. --score narrows the legal readings;
+it never overwrites something seen, and a contradiction is reported.
+
 Tracking is slow - roughly 80ms a 1080p frame on a laptop CPU, hours for a
 whole match - so it runs in chunks, each saved as it finishes. If the run
 is interrupted (Ctrl+C, a crash, the machine sleeping), run the same
@@ -40,9 +49,15 @@ sys.path.insert(0, str(_REPO_ROOT))
 from logging_config import configure_logging  # noqa: E402
 from swingvision_import.config import ImportConfig  # noqa: E402
 from swingvision_import.review import load_pending, unresolved_flags  # noqa: E402
+from tracking import rules  # noqa: E402
 from tracking import video as video_stage  # noqa: E402
 from tracking.assemble import MatchSetup, TrackingBlock  # noqa: E402
-from tracking.config import DeadTimeConfig, PipelineConfig, TrackerConfig  # noqa: E402
+from tracking.config import (  # noqa: E402
+    DeadTimeConfig,
+    PipelineConfig,
+    ScoringConfig,
+    TrackerConfig,
+)
 from tracking.pipeline import (  # noqa: E402
     ManualKeypoints,
     TrackerPipeline,
@@ -114,6 +129,66 @@ def _first_server(value: str) -> tuple[int, str]:
     return int(number), who.strip()
 
 
+def _score(value: str) -> tuple[rules.EnteredSet, ...]:
+    """argparse type for the final score, e.g. "7-6(2), 6-2" (your games first).
+
+    Args:
+        value: The raw argument.
+
+    Returns:
+        The sets.
+
+    Raises:
+        argparse.ArgumentTypeError: If it cannot be read.
+    """
+    try:
+        return rules.parse_score(value)
+    except ValueError as error:
+        raise argparse.ArgumentTypeError(str(error)) from error
+
+
+def _tiebreak_at(value: str) -> int | None:
+    """argparse type for the games-all a tiebreak is played at, or "none".
+
+    Args:
+        value: The raw argument.
+
+    Returns:
+        The number of games, or None for an advantage set.
+
+    Raises:
+        argparse.ArgumentTypeError: If it is neither a whole number nor "none".
+    """
+    if value.strip().lower() == "none":
+        return None
+    if not value.strip().isdigit():
+        raise argparse.ArgumentTypeError(f"expected a number of games or 'none', got {value!r}")
+    return int(value)
+
+
+def scoring_from(args: argparse.Namespace) -> ScoringConfig:
+    """The scoring format the arguments describe.
+
+    Args:
+        args: Parsed arguments.
+
+    Returns:
+        The format.
+
+    Raises:
+        ValueError: If the format is one nobody plays.
+    """
+    return ScoringConfig(
+        ad_scoring=not args.no_ad,
+        games_per_set=args.games_per_set,
+        tiebreak_at=args.tiebreak_at,
+        tiebreak_points=args.tiebreak_points,
+        match_tiebreak=args.match_tiebreak,
+        match_tiebreak_points=args.match_tiebreak_points,
+        best_of=args.best_of,
+    )
+
+
 def build_parser() -> argparse.ArgumentParser:
     """Defines the command line.
 
@@ -179,6 +254,37 @@ def build_parser() -> argparse.ArgumentParser:
         help="Who served first in a set (me or opponent), e.g. 1=me; repeat per set. "
         "Cross-checked against the tracked serve order.",
     )
+    scoring = parser.add_argument_group(
+        "scoring", "How the match was scored. The defaults are the standard game."
+    )
+    scoring.add_argument(
+        "--score",
+        type=_score,
+        default=(),
+        help='The final score, your games first, e.g. "7-6(2), 6-2" (a match tiebreak as its '
+        'points, "10-7"). Narrows which unseen point winners are possible; never overwrites '
+        "what was seen.",
+    )
+    scoring.add_argument(
+        "--no-ad", action="store_true", help="No-ad scoring: the point at deuce decides the game."
+    )
+    scoring.add_argument("--games-per-set", type=int, default=ScoringConfig.games_per_set)
+    scoring.add_argument(
+        "--tiebreak-at",
+        type=_tiebreak_at,
+        default=ScoringConfig.tiebreak_at,
+        help="Games-all at which a tiebreak is played (6), or 'none' for advantage sets.",
+    )
+    scoring.add_argument("--tiebreak-points", type=int, default=ScoringConfig.tiebreak_points)
+    scoring.add_argument(
+        "--match-tiebreak",
+        action="store_true",
+        help="The deciding set is a match tiebreak.",
+    )
+    scoring.add_argument(
+        "--match-tiebreak-points", type=int, default=ScoringConfig.match_tiebreak_points
+    )
+    scoring.add_argument("--best-of", type=int, default=ScoringConfig.best_of)
     parser.add_argument("--energy-rating", type=_rating, help="Your energy, 1-5.")
     parser.add_argument("--mental-rating", type=_rating, help="Your mental state, 1-5.")
     parser.add_argument("--location", help="Where the match was played.")
@@ -224,7 +330,9 @@ def build_pipeline(args: argparse.Namespace) -> TrackerPipeline:
     imports = ImportConfig(pending_dir=args.pending_dir) if args.pending_dir else ImportConfig()
     stages = TrackerStages(use_pose=not args.no_pose)
     config = TrackerConfig(
-        pipeline=pipeline, dead_time=DeadTimeConfig(enabled=args.skip_dead_time)
+        pipeline=pipeline,
+        dead_time=DeadTimeConfig(enabled=args.skip_dead_time),
+        scoring=scoring_from(args),
     )
     return TrackerPipeline(config, imports, stages)
 
@@ -329,6 +437,7 @@ def main(argv: list[str] | None = None) -> int:
             args.host_starts,
             host_hand=args.host_hand,
             guest_hand=args.guest_hand,
+            score=args.score,
         )
         keypoints = ManualKeypoints.from_file(args.keypoints) if args.keypoints else None
         overrides = {

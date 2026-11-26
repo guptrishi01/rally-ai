@@ -39,6 +39,7 @@ from swingvision_import.db import get_connection
 from swingvision_import.pipeline import SwingVisionImportPipeline
 from swingvision_import.records import parse_footage_rally_count
 from swingvision_import.review import ConfirmationError, load_pending, unresolved_flags
+from tracking.rules import parse_score
 
 from .config import WebAppConfig
 from .jobs import JobRegistry
@@ -166,7 +167,8 @@ def _parse_track_fields(form) -> dict:
 
     Returns:
         date, opponent, result, host, guest, host_starts, host_hand,
-        guest_hand, first_server_by_set (or None), and `extra`: the
+        guest_hand, first_server_by_set (or None), score (the final
+        score as typed, "" when not given), no_ad, and `extra`: the
         optional intake fields the tracker CLI accepts.
 
     Raises:
@@ -201,6 +203,11 @@ def _parse_track_fields(form) -> dict:
     first_server_by_set = _parse_first_server_by_set(form)
     if any(who not in ("me", "opponent") for who in (first_server_by_set or {}).values()):
         raise ValueError("Who served first must be me or opponent.")
+    score = (form.get("final_score") or "").strip()
+    try:
+        parse_score(score)
+    except ValueError as exc:
+        raise ValueError(f"Final score: {exc}") from exc
     overrides = _parse_match_overrides(form)
     return {
         "date": date,
@@ -211,6 +218,8 @@ def _parse_track_fields(form) -> dict:
         "host_starts": host_starts,
         **hands,
         "first_server_by_set": first_server_by_set,
+        "score": score,
+        "no_ad": form.get("no_ad") in ("on", "true", "1"),
         "extra": {k: overrides[k] for k in _TRACK_EXTRA_FIELDS if k in overrides},
     }
 
@@ -244,6 +253,10 @@ def _track_argv(video: Path, fields: dict, pending_dir: Path) -> list[str]:
         argv += [f"--{field.replace('_', '-')}", str(value)]
     for set_number, who in sorted((fields["first_server_by_set"] or {}).items()):
         argv += ["--first-server", f"{set_number}={who}"]
+    if fields.get("score"):
+        argv += ["--score", fields["score"]]
+    if fields.get("no_ad"):
+        argv.append("--no-ad")
     return argv
 
 
@@ -795,7 +808,9 @@ def create_api_blueprint(
         points = []
         for set_record in record.sets:
             for point in set_record.points:
-                if not point.needs_review:
+                # A point with no winner is shown whatever its flag says:
+                # it cannot be finalized until a person has chosen.
+                if not point.needs_review and point.point_won is not None:
                     continue
                 shots = (
                     shots_by_point.get(point.source_point_number, [])

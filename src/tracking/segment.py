@@ -71,8 +71,28 @@ the same player serving again from the same side within
 `second_serve_max_seconds`, the server did not play on, and no seen
 (or bridged) bounce put the serve in. The next attempt's serve is then a
 `second_serve` (its return `second_return`) - the label `reconstruct`
-uses to fold the two, alongside the serving side. A seen "In" blocks it,
-as it does in `reconstruct`: a let is replayed from the same side.
+uses to fold the two, alongside the serving side.
+
+Not every attempt served again from the same side is a fault, and the
+tracker says which it could tell (`Attempt.fault_kind`):
+
+* `seen` - the serve's bounce or the net was seen: a fault.
+* `rule` - nothing was seen of where it went, but the server served
+  again from that side and nobody played on: a fault by the rules. A
+  service let (clips the net, lands in, replayed) looks exactly the same
+  from a fixed camera and is counted here as a fault.
+* `unclear` - play went on after it, or its serve was seen in, or its
+  serve was not seen at all (a rally whose serve was missed, then the
+  same server from the same side within `replay_fold_seconds`): a fault
+  knocked back and forth, a let, or a point replayed. It is not a point
+  of its own - by the rules the next point is served from the other side
+  - but it is not counted as a first-serve fault either.
+
+A lone "serve" at the camera's end that the stroke classifier did not
+see struck as one, followed by a serve from the same side, is the server
+bouncing the ball or walking in with it (`bounce_before_serve_sides`):
+it is taken out as play between points, not folded as a fault. On the
+real recording that was all ten such attempts.
 
 Confidence
 ----------
@@ -124,6 +144,11 @@ SERVED = "served"
 SERVE_UNSEEN = "serve_unseen"
 EXCLUDED = "excluded"
 KINDS = (SERVED, SERVE_UNSEEN, EXCLUDED)
+
+FAULT_SEEN = "seen"
+FAULT_RULE = "rule"
+FAULT_UNCLEAR = "unclear"
+FAULT_KINDS = (FAULT_SEEN, FAULT_RULE, FAULT_UNCLEAR)
 
 _BOUNDARY_DOUBT_SECONDS = 1.0
 _CONTESTED = 0.85
@@ -223,8 +248,12 @@ class Attempt:
             None without a zone.
         second_serve: Whether this attempt is the second serve after a
             fault.
-        fault: Whether this attempt's serve was judged a first-serve
-            fault - the next attempt being its second serve.
+        fault: Whether this attempt was not a point of its own - the next
+            attempt being the same server from the same side again.
+        fault_kind: For such an attempt, what the tracker could tell:
+            "seen" (the fault was seen), "rule" (a fault by the rules:
+            served again, nobody played on) or "unclear" (a fault hit
+            back, a let or a replayed point). None otherwise.
         confidence: 0 to 1, a ranking heuristic (0 for excluded groups,
             which are not scored).
         reasons: What set or lowered the confidence, in words.
@@ -245,6 +274,7 @@ class Attempt:
     confidence: float = 0.0
     reasons: tuple[str, ...] = ()
     serve_estimate: float | None = None
+    fault_kind: str | None = None
 
     @property
     def start(self) -> float:
@@ -281,6 +311,7 @@ class Attempt:
             "confidence": self.confidence,
             "reasons": list(self.reasons),
             "serve_estimate": self.serve_estimate,
+            "fault_kind": self.fault_kind,
             "shots": [shot.to_dict() for shot in self.shots],
         }
 
@@ -308,11 +339,15 @@ class Segmentation:
         """Counts attempts by kind, plus faults and second serves.
 
         Returns:
-            Attempts per kind (every kind present), "faults" and
+            Attempts per kind (every kind present), "faults" (every
+            attempt folded into the next), "faults_seen", "faults_rule"
+            and "faults_unclear" (the same by `Attempt.fault_kind`) and
             "second_serves".
         """
         found = {kind: sum(a.kind == kind for a in self.attempts) for kind in KINDS}
         found["faults"] = sum(a.fault for a in self.attempts)
+        for kind in FAULT_KINDS:
+            found[f"faults_{kind}"] = sum(a.fault_kind == kind for a in self.attempts)
         found["second_serves"] = sum(a.second_serve for a in self.attempts)
         return found
 
@@ -751,6 +786,7 @@ class _Group:
     fault: bool = False
     second: bool = False
     unzoned: bool = False
+    fault_kind: str | None = None
 
 
 def _doubtful_gap(gap: float, config: SegmentConfig) -> bool:
@@ -1026,17 +1062,32 @@ def _judge_faults(
     so three serves running from one side are still one point (seen
     twice on the real footage). `reconstruct_all(fold_chains=True)` folds
     such a chain.
+
+    A rally whose serve was *not* seen is folded too when a seen serve
+    by the same server from the same side follows its last hit within
+    `replay_fold_seconds`: two points running are never served from one
+    side, and that is too soon for a point between them to have been
+    missed. Seen three times on the real recording - a first serve the
+    tracker missed whose fault was knocked back, and a ball bounced
+    before serving - each staged as a point that was never played.
+
+    Every fold is given its `fault_kind` (see the module docstring).
     """
     playing = [g for g in groups if g.kind != EXCLUDED]
     for one, two in zip(playing, playing[1:]):
-        if one.kind != SERVED:
-            continue
         first = _serve_of(one, shots, config, standing)
         second = _serve_of(two, shots, config, standing)
         if first.server != second.server or first.side != second.side:
             continue
         gap = second.pts - first.pts
         zones = first.zone, second.zone
+        if one.kind != SERVED:
+            since = second.pts - shots[one.members[-1]].hit.pts
+            same_side = zones[0] is not None and zones[0] == zones[1]
+            if two.kind == SERVED and same_side and since <= config.replay_fold_seconds:
+                one.fault = two.second = True
+                one.fault_kind = FAULT_UNCLEAR
+            continue
         if zones[0] is not None and zones[1] is not None:
             fault = zones[0] == zones[1] and gap <= config.second_serve_max_seconds
         else:
@@ -1049,6 +1100,53 @@ def _judge_faults(
             fault = not played and not seen_in and gap <= config.second_serve_unzoned_seconds
             two.unzoned = fault
         one.fault = two.second = fault
+        if fault:
+            one.fault_kind = _fault_kind(shots, one, config)
+
+
+def _fault_kind(shots: Sequence[Shot], group: _Group, config: SegmentConfig) -> str:
+    """Says what the tracker could tell about a serve that was served again."""
+    result = shots[group.members[0]].result
+    seen = result.provenance in _BOUNCE_SEEN
+    if seen and result.value is not None and result.value != RESULT_IN:
+        return FAULT_SEEN
+    after = sum(_confident(shots[i], config) for i in group.members[1:])
+    if (seen and result.value == RESULT_IN) or after >= config.played_on_hits:
+        return FAULT_UNCLEAR
+    return FAULT_RULE
+
+
+def _bounces_before_serves(
+    shots: Sequence[Shot],
+    groups: list[_Group],
+    labels: dict[int, StrokeLabel],
+    config: SegmentConfig,
+) -> None:
+    """Takes out lone "faults" that were the server bouncing the ball.
+
+    A group judged a fault that is one hit, at an end where serves are
+    seen well (`bounce_before_serve_sides`), which the stroke classifier
+    did not see struck as a serve (its label is a guess from context,
+    the classifier's or segmentation's), is not a serve: it becomes play
+    between points, and the serve after it is no longer a second serve
+    on its account (it stays one if the attempt before the bounce was
+    itself a fault).
+    """
+    playing = [g for g in groups if g.kind != EXCLUDED]
+    for one, two in zip(playing, playing[1:]):
+        shot = shots[one.members[0]]
+        unseen = labels[shot.index].stroke.provenance is not Provenance.MEASURED
+        if not (one.fault and one.kind == SERVED and len(one.members) == 1 and unseen):
+            continue
+        if shot.hit.side not in config.bounce_before_serve_sides:
+            continue
+        one.kind, one.fault, one.fault_kind = EXCLUDED, False, None
+        one.reason = (
+            "a lone hit before a serve from the same side, not seen struck as a serve: taken "
+            "for the server bouncing the ball or walking in with it, not for a fault"
+        )
+        two.second, two.unzoned = one.second, False
+        one.second = False
 
 
 def _positions(shots: Sequence[Shot], start: int) -> list[int]:
@@ -1118,7 +1216,17 @@ def _attempt(
         confidence *= _UNZONED
         reasons.append("second serve judged by time alone: a serving side was not seen")
     if group.fault:
-        reasons.append("judged a first-serve fault: the same server served again from that side")
+        reasons.append(
+            {
+                FAULT_SEEN: "a first-serve fault: seen, and the same server served again from "
+                "that side",
+                FAULT_RULE: "judged a first-serve fault: the same server served again from that "
+                "side (a service let would look the same)",
+                FAULT_UNCLEAR: "not a point of its own: the same server served again from that "
+                "side - a fault hit back, a let or a replayed point, the tracker cannot tell "
+                "which, so it is not counted as a first-serve fault",
+            }[group.fault_kind]
+        )
     return Attempt(
         number=number,
         kind=group.kind,
@@ -1132,6 +1240,77 @@ def _attempt(
         confidence=round(confidence, 3),
         reasons=tuple(reasons),
         serve_estimate=estimate,
+        fault_kind=group.fault_kind,
+    )
+
+
+def demote(attempt: Attempt, reason: str) -> Attempt:
+    """Turns an attempt into play between points.
+
+    For a "point" the rules of the game leave no room for (see
+    `tracking.rules`): its hits are kept and emitted with shot type
+    `none`, so reconstruction reports it rather than scoring it.
+
+    Args:
+        attempt: The attempt.
+        reason: Why it is not a point, for the reviewer.
+
+    Returns:
+        The attempt as kind `excluded`, with no server and that reason.
+    """
+    shots = tuple(
+        replace(shot, shot_number=number, role=NONE, position=None)
+        for number, shot in enumerate(attempt.shots, start=1)
+    )
+    return Attempt(attempt.number, EXCLUDED, shots, None, None, None, None, reasons=(reason,))
+
+
+def as_unseen(
+    attempt: Attempt, server: str, side: str | None, reason: str, config: SegmentConfig
+) -> Attempt:
+    """Re-reads a served attempt as a point whose serve was not seen.
+
+    For a point the rules say was served by the *other* player: the hit
+    taken for its serve was the return (or a hit before it), so the
+    serve becomes an inferred one by the game's server, as for any
+    `serve_unseen` point. The hit's own result, judged against the
+    service box, no longer applies and is dropped.
+
+    Args:
+        attempt: The attempt, kind `served`.
+        server: Who the rules say served it.
+        side: The end they served from.
+        reason: Why, for the reviewer.
+        config: Supplies the return's delay.
+
+    Returns:
+        The attempt as kind `serve_unseen`, its hits numbered from 2.
+    """
+    first = attempt.shots[0]
+    label = first.label
+    if label is not None and label.stroke.value == SERVE:
+        label = replace(
+            label,
+            stroke=Tagged(UNKNOWN, Provenance.INFERRED, None, SOURCE),
+            reason=f"{label.reason}; by the rules this was not the serve",
+        )
+    unjudged = replace(first.shot, result=Tagged(None, Provenance.INFERRED, None, SOURCE))
+    hits = (replace(first, shot=unjudged, label=label),) + attempt.shots[1:]
+    places = _positions([hit.shot for hit in hits], 1)
+    shots = tuple(
+        replace(hit, shot_number=number, role=role_for(place, attempt.second_serve), position=place)
+        for number, (hit, place) in enumerate(zip(hits, places), start=2)
+    )
+    return replace(
+        attempt,
+        kind=SERVE_UNSEEN,
+        shots=shots,
+        server=server,
+        server_side=side,
+        zone_source=None if attempt.serve_zone is None else "rules",
+        confidence=round(attempt.confidence * _UNSERVED_BASE, 3),
+        reasons=attempt.reasons + (reason,),
+        serve_estimate=round(attempt.start - config.return_delay_seconds, 3),
     )
 
 
@@ -1186,8 +1365,9 @@ def segment(
     by_index = {shot.index: shot for shot in judged.shots}
     shots = [by_index[shot.index] for shot in ordered]
     groups = _rallies(shots, picked, config, standing)
-    _judge_faults(shots, groups, config, standing)
     final = {label.index: label for label in relabelled}
+    _judge_faults(shots, groups, config, standing)
+    _bounces_before_serves(shots, groups, final, config)
     attempts = tuple(
         _attempt(number, group, shots, final, config, standing)
         for number, group in enumerate(groups, start=1)

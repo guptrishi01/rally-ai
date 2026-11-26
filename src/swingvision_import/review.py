@@ -242,18 +242,26 @@ def unresolved_flags(record: MatchRecord) -> list[str]:
 
     Returns:
         One human-readable description per point with needs_review=True,
-        identifying its set, game, point number, and outcome type. Empty
-        if the record is fully resolved and safe to finalize into SQL.
+        identifying its set, game, point number, and outcome type - and
+        per point with no winner or no ending type at all (a tracked
+        point the tracker could not call), whatever its flag says: such
+        a point cannot reach SQL until a person has chosen. Empty if the
+        record is fully resolved and safe to finalize into SQL.
     """
     flags = []
     for set_record in record.sets:
         for point in set_record.points:
-            if not point.needs_review:
+            unknown = point.point_won is None or point.point_end_type is None
+            if not point.needs_review and not unknown:
                 continue
-            message = (
+            where = (
                 f"set {set_record.set_number} game {point.game_number} "
-                f"point {point.point_number}: '{point.point_end_type}' needs confirmation"
+                f"point {point.point_number}"
             )
+            if unknown:
+                flags.append(f"{where}: who won is not known - a person has to choose")
+                continue
+            message = f"{where}: '{point.point_end_type}' needs confirmation"
             if point.ai_suggested_point_end_type is not None:
                 message += (
                     f" (Claude suggests '{point.ai_suggested_point_end_type}': "
@@ -261,3 +269,37 @@ def unresolved_flags(record: MatchRecord) -> list[str]:
                 )
             flags.append(message)
     return flags
+
+
+def retally_sets(record: MatchRecord) -> MatchRecord:
+    """Counts a tracked match's games again from its points.
+
+    Only for a match staged by the independent tracker, whose
+    `tracking["score"]` block says how each set's tally was obtained. A
+    set staged from "known_winners" counted only the games whose winner
+    the tracker knew; once every point has a winner (a person chose the
+    rest in review) the tally is counted from the points: a game goes to
+    whoever won more of its points, the last point deciding a tie. A
+    set whose tally the user entered is left as entered. A SwingVision
+    import is returned untouched.
+
+    Args:
+        record: The match, every point's winner known.
+
+    Returns:
+        The same record, its tracked sets' games recounted in place.
+    """
+    described = ((record.tracking or {}).get("score") or {}).get("sets") or []
+    for set_record, how in zip(record.sets, described):
+        if how.get("source") == "entered":
+            continue
+        games: dict[int, list] = {}
+        for point in set_record.points:
+            games.setdefault(point.game_number, []).append(point)
+        won = 0
+        for points in games.values():
+            mine = sum(bool(point.point_won) for point in points)
+            theirs = len(points) - mine
+            won += mine > theirs or (mine == theirs and bool(points[-1].point_won))
+        set_record.games_won, set_record.games_lost = won, len(games) - won
+    return record

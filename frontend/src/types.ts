@@ -135,7 +135,7 @@ export interface FlaggedPointShot {
 export interface FootageCheck {
   verdict: 'agrees' | 'disagrees' | 'inconclusive' | 'not_in_footage'
   point_end_type: string
-  point_won: boolean
+  point_won: boolean | null
   confidence: string
   reasoning: string
   at_net: string
@@ -194,8 +194,9 @@ export interface FlaggedPoint {
   set_number: number
   game_number: number
   point_number: number
-  point_end_type: string
-  point_won: boolean
+  /** null for a tracked point the tracker could not call: the reviewer chooses. */
+  point_end_type: string | null
+  point_won: boolean | null
   net_approach: boolean
   ai_suggested_point_end_type: string | null
   ai_suggestion_reasoning: string | null
@@ -253,7 +254,18 @@ export interface PointTracking {
   second_serve: boolean
   folded_fault: boolean
   /** How the point's ending is known; absent for matches staged before it existed. */
-  ending?: { known: 'seen' | 'rules' | 'unseen'; note: string } | null
+  ending?: {
+    known: 'seen' | 'rules' | 'unseen'
+    note: string
+    /** Only a confident call is staged as the point's winner. */
+    call?: 'confident' | 'suggestion' | 'unknown'
+    /** The called or suggested winner (did the tracked player win); null when unknown. */
+    host_won?: boolean | null
+    basis?: string
+    reason?: string
+    /** Legal readings its game has left; null when not enumerated. */
+    readings?: number | null
+  } | null
   shots: ShotProvenance[]
 }
 

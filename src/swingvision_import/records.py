@@ -42,10 +42,17 @@ class PointRecord:
         game_number: 1-based game number within the set.
         point_number: 1-based point number within the game.
         is_serving: Whether the tracked player was serving this point.
-        point_won: Whether the tracked player won this point.
+        point_won: Whether the tracked player won this point. None only
+            for a point staged by the independent tracker whose winner
+            it could not call: an explicit unknown for the reviewer to
+            fill in, never a guess. A SwingVision import always has a
+            value. A point with None here can never be finalized
+            (`review.unresolved_flags` lists it whatever needs_review
+            says).
         point_end_type: Canonical point-outcome type (e.g. "ace",
             "unforced_error") — one of the values allowed by the point
-            table's CHECK constraint.
+            table's CHECK constraint. None together with point_won, on
+            the same terms.
         first_serve_in: Whether the first serve landed in, if known.
         second_serve_in: Whether the second serve landed in, if known.
         net_approach: Whether the tracked player approached the net this
@@ -127,8 +134,8 @@ class PointRecord:
     game_number: int
     point_number: int
     is_serving: bool
-    point_won: bool
-    point_end_type: str
+    point_won: bool | None
+    point_end_type: str | None
     first_serve_in: bool | None = None
     second_serve_in: bool | None = None
     net_approach: bool = False
