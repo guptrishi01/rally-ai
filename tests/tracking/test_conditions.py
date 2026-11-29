@@ -151,6 +151,42 @@ def test_glare_and_a_clay_court_are_named():
     assert "a court colour unlike the reference's (RGB 200, 120, 70" in check.conditions[1]
 
 
+def test_footage_at_a_much_lower_resolution_is_named():
+    reference = conditions.build_reference(
+        _samples(),
+        video={"name": "match.mp4", "width": 1920, "height": 1080},
+        detector="motion-ball",
+        measured="2026-11-25",
+        method="test",
+    )
+    scene = _scene(112.0, (80, 117, 166))
+    small = conditions.compare(scene, reference, image_size=(960, 540))
+    assert len(small.conditions) == 1
+    assert small.conditions[0].startswith("footage recorded at 960x540, lower than the 1920x1080")
+    assert small.measures["image_size"] == [960, 540]
+    assert conditions.compare(scene, reference, image_size=(1920, 1080)).conditions == ()
+    # A reference that does not say its own size cannot judge resolution.
+    assert conditions.compare(scene, _reference(), image_size=(960, 540)).conditions == ()
+
+
+def test_footage_at_a_much_lower_frame_rate_is_named():
+    reference = conditions.build_reference(
+        _samples(),
+        video={"name": "match.mp4", "nominal_fps": 60.0},
+        detector="motion-ball",
+        measured="2026-11-25",
+        method="test",
+    )
+    scene = _scene(112.0, (80, 117, 166))
+    slow = conditions.compare(scene, reference, fps=30.0)
+    assert len(slow.conditions) == 1 and slow.conditions[0].startswith(
+        "footage recorded at 30 frames per second, fewer than the 60"
+    )
+    assert slow.measures["fps"] == 30.0 and slow.measures["reference_fps"] == 60.0
+    assert conditions.compare(scene, reference, fps=59.72).conditions == ()
+    assert conditions.compare(scene, _reference(), fps=30.0).conditions == ()
+
+
 def test_without_a_scene_or_a_reference_nothing_is_compared():
     assert not conditions.compare(None, _reference()).compared
     check = conditions.compare(_scene(45.0, (1, 1, 1)), None)

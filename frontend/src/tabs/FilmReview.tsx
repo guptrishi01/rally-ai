@@ -4,6 +4,7 @@ import { api } from '../api'
 import type { MatchStats } from '../types'
 import Skeleton from '../components/Skeleton'
 import Reveal from '../components/Reveal'
+import HighlightsPanel from '../components/HighlightsPanel'
 
 interface MatchWithVideos {
   match: MatchStats
@@ -75,6 +76,7 @@ function ClipCard({ match, videos, index }: MatchWithVideos & { index: number })
             {won ? 'Won' : 'Lost'}
           </span>
         </div>
+        <HighlightsPanel matchId={match.match_id} />
       </motion.div>
     </Reveal>
   )

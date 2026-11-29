@@ -258,6 +258,26 @@ class MatchRecord:
             allocated once, on collision, and every later save follows it
             rather than deriving a name that would clobber the other
             match. Staged-JSON only, never a database column.
+        loaded_match_id: The `match` row this staged record became, once
+            finalize() has written it; None while it is still under review.
+            It is how "already loaded" is decided per staged file rather
+            than per date and opponent (two matches can share both), and
+            how a finalized match finds its own footage folder. Staged-JSON
+            only, never a database column.
+        ad_scoring: The match's game format: True for advantage scoring,
+            False for no-ad (the 3-3 point decides). Stored on the match
+            row, because break points and finished games depend on it. A
+            tracked match's own stated format (tracking["scoring"]) is
+            used when it says no-ad.
+        games_review: The "Games & sets" review step of a SwingVision
+            Shots reconstruction (`games_review.py`): the score its games
+            must add up to (`target`: the Sets sheet or a score the
+            uploader entered), the reviewer's decisions on games and sets
+            (a game won by a player, a point not played, games merged or
+            split, a set accepted), and an audit entry for each (who,
+            when, what). finalize() refuses while a discrepancy is open.
+            None for a direct parse, a tracked match, or a record staged
+            before it existed. Staged-JSON only, never a database column.
         source_archive: Path to the zip the exports were packed into once
             staging succeeded, if pipeline.archive_sources() has run. When
             set, source_file/source_files hold member *names* inside that
@@ -312,10 +332,13 @@ class MatchRecord:
     source_files: list[str] | None = None
     source_archive: str | None = None
     pending_name: str | None = None
+    loaded_match_id: int | None = None
+    ad_scoring: bool = True
     sets: list[SetRecord] = field(default_factory=list)
     import_notes: list[str] = field(default_factory=list)
     shot_pattern_summary: dict[str, float] | None = None
     tracking: dict | None = None
+    games_review: dict | None = None
 
     def to_dict(self) -> dict:
         """Converts this record to a plain, JSON-serializable dict.

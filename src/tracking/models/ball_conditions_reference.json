@@ -5,7 +5,8 @@
     "sha256": "1ee15140b4803443c2c34c1264d532cd9fc2a8c3bbc5961baf76093d54dbbd91",
     "duration": 5741.9,
     "width": 1920,
-    "height": 1080
+    "height": 1080,
+    "nominal_fps": 60.0
   },
   "detector": "motion-ball",
   "measured": "2026-11-25",

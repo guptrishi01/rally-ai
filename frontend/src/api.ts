@@ -1,12 +1,22 @@
 import type {
   CareerStats,
+  CorrectionOp,
+  EventLabel,
+  LabelMatch,
+  LabelState,
+  PointCorrections,
   FootageJob,
   FootageStatus,
+  GamesAction,
+  GamesReview,
+  HighlightStatus,
   ImportResult,
   JournalFeedback,
+  Landscape,
   MatchStats,
   PendingDetail,
   Placement,
+  SetupCheckResult,
   ShotPoint,
   StagedMatch,
   TrackingJob,
@@ -71,6 +81,21 @@ export const api = {
 
   placement: (matchId: number) => request<Placement>(`/api/matches/${matchId}/placement`),
 
+  /** Where a match's raw data export downloads from (a link, not a fetch). */
+  exportUrl: (matchId: number, format: 'json' | 'csv') =>
+    `/api/matches/${matchId}/export?format=${format}`,
+
+  highlights: (matchId: number) => request<HighlightStatus>(`/api/matches/${matchId}/highlights`),
+
+  startHighlights: (
+    matchId: number,
+    body: { selection: 'longest' | 'break_points'; count?: number; overlay: boolean },
+  ) =>
+    request<{ started: boolean; output: string }>(
+      `/api/matches/${matchId}/highlights`,
+      json(body),
+    ),
+
   startTracking: (formData: FormData) =>
     request<TrackingJob>('/api/track', { method: 'POST', body: formData }),
 
@@ -87,6 +112,15 @@ export const api = {
     }),
 
   shotEmbeddings: () => request<ShotPoint[]>('/api/shots/embeddings'),
+
+  landscape: (opts: { side: string; match: string | null; provisional: boolean }) => {
+    const query = new URLSearchParams({ side: opts.side })
+    if (opts.match) query.set('match', opts.match)
+    if (opts.provisional) query.set('provisional', '1')
+    return request<Landscape>(`/api/landscape?${query}`)
+  },
+  setupCheck: (formData: FormData) =>
+    request<SetupCheckResult>('/api/setup-check', { method: 'POST', body: formData }),
 
   importMatch: (formData: FormData) =>
     request<ImportResult>('/api/import', { method: 'POST', body: formData }),
@@ -110,9 +144,18 @@ export const api = {
     }),
 
   confirmPoint: (jsonFilename: string, point: ConfirmPointInput) =>
-    request<{ flags_remaining: number }>(
+    request<{ flags_remaining: number; games_remaining?: number }>(
       `/api/pending/${encodeURIComponent(jsonFilename)}/confirm-point`,
       json(point),
+    ),
+
+  games: (jsonFilename: string) =>
+    request<GamesReview>(`/api/pending/${encodeURIComponent(jsonFilename)}/games`),
+
+  decideGames: (jsonFilename: string, action: GamesAction) =>
+    request<GamesReview>(
+      `/api/pending/${encodeURIComponent(jsonFilename)}/games`,
+      json(action),
     ),
 
   finalize: (jsonFilename: string) =>
@@ -120,4 +163,103 @@ export const api = {
       `/api/pending/${encodeURIComponent(jsonFilename)}/finalize`,
       { method: 'POST' },
     ),
+
+  pointShots: (jsonFilename: string, point: number) =>
+    request<PointCorrections>(`/api/pending/${encodeURIComponent(jsonFilename)}/shots/${point}`),
+
+  correctShots: (
+    jsonFilename: string,
+    point: number,
+    operations: CorrectionOp[],
+    reason?: string,
+  ) =>
+    request<PointCorrections>(
+      `/api/pending/${encodeURIComponent(jsonFilename)}/shots/${point}`,
+      json({ operations, reason: reason || null, by: reviewerName() }),
+    ),
+
+  labelMatches: () => request<LabelMatch[]>('/api/label'),
+
+  labelState: (jsonFilename: string) =>
+    request<LabelState>(`/api/label/${encodeURIComponent(jsonFilename)}`),
+
+  startLabelling: (jsonFilename: string, split?: string) =>
+    request<LabelState>(
+      `/api/label/${encodeURIComponent(jsonFilename)}/start`,
+      json({ split: split || null }),
+    ),
+
+  saveBall: (jsonFilename: string, body: Record<string, unknown>) =>
+    request<{ label: unknown }>(
+      `/api/label/${encodeURIComponent(jsonFilename)}/ball`,
+      json({ ...body, by: reviewerName() }),
+    ),
+
+  saveWindow: (jsonFilename: string, body: Record<string, unknown>) =>
+    request<{ events: EventLabel[] }>(
+      `/api/label/${encodeURIComponent(jsonFilename)}/window`,
+      json({ ...body, by: reviewerName() }),
+    ),
+
+  labelReport: (jsonFilename: string) =>
+    request<{ lines: string[] }>(`/api/label/${encodeURIComponent(jsonFilename)}/report`),
+}
+
+/** A decoded frame and where it sits in the video. */
+export interface FrameImage {
+  url: string
+  pts: number
+  index: number
+  exact: boolean
+  imageWidth: number
+  sourceWidth: number
+  sourceHeight: number
+}
+
+/**
+ * Fetches one frame by timestamp (PTS), stepped `step` frames on. The
+ * headers say which frame it really is, so labels store the decoded frame's
+ * own time and number - never an assumed frame rate.
+ */
+export async function fetchFrame(
+  jsonFilename: string,
+  t: number,
+  step = 0,
+  width = 1280,
+): Promise<FrameImage> {
+  const response = await fetch(
+    `/api/label/${encodeURIComponent(jsonFilename)}/frame?t=${t.toFixed(6)}&step=${step}&width=${width}`,
+  )
+  if (!response.ok) {
+    const body = await response.json().catch(() => null)
+    throw new ApiError(body?.error ?? response.statusText, response.status)
+  }
+  const blob = await response.blob()
+  const header = (name: string) => Number(response.headers.get(name) ?? 'NaN')
+  return {
+    url: URL.createObjectURL(blob),
+    pts: header('X-Frame-Pts'),
+    index: header('X-Frame-Index'),
+    exact: response.headers.get('X-Frame-Index-Exact') === '1',
+    imageWidth: header('X-Image-Width'),
+    sourceWidth: header('X-Source-Width'),
+    sourceHeight: header('X-Source-Height'),
+  }
+}
+
+/** The name stored on labels and corrections; remembered in this browser only. */
+export function reviewerName(): string {
+  try {
+    return window.localStorage.getItem('rally-reviewer') ?? ''
+  } catch {
+    return ''
+  }
+}
+
+export function setReviewerName(name: string) {
+  try {
+    window.localStorage.setItem('rally-reviewer', name)
+  } catch {
+    /* private window: the server falls back to the OS user name */
+  }
 }

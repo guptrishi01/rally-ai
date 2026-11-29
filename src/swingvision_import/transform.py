@@ -4,7 +4,13 @@ from __future__ import annotations
 
 from .config import ImportConfig
 from .raw import RawMatchExport
-from .records import MatchRecord, PointRecord, SetRecord
+from .records import (
+    LOSING_END_TYPES,
+    WINNING_END_TYPES,
+    MatchRecord,
+    PointRecord,
+    SetRecord,
+)
 
 _END_TYPE_ALIASES: dict[str, str] = {
     "winner": "winner",
@@ -41,6 +47,58 @@ def _canonical_end_type(raw_end_type: str) -> str:
         raise ValueError(f"Unrecognized SwingVision point end type: {raw_end_type!r}") from None
 
 
+_SIDES = {"host": True, "guest": False}
+
+
+def _side(token: str, what: str) -> bool:
+    """Reads a server/winner token: True for the host (the tracked player).
+
+    Args:
+        token: The raw cell ("host" or "guest" in every export seen).
+        what: Which column, for the error message.
+
+    Returns:
+        True for host, False for guest.
+
+    Raises:
+        ValueError: On anything else - a player's name, a blank - which used
+            to be read silently as "the opponent".
+    """
+    try:
+        return _SIDES[token.strip().lower()]
+    except (KeyError, AttributeError):
+        raise ValueError(
+            f"Unrecognized SwingVision {what}: {token!r} (expected host/guest)"
+        ) from None
+
+
+def _from_tracked_side(end_type: str, serving: bool, won: bool) -> tuple[str, bool]:
+    """Re-reads a SwingVision outcome label from the tracked player's side.
+
+    SwingVision labels the point; the point table records it from the
+    tracked player's side. An opponent's ace is our return_error and their
+    double fault our return_winner. Any other label that contradicts the
+    winner (a "winner" on a point the host lost) is the other player's, and
+    has no exact name on our side - it is kept as the nearest type and
+    flagged, so a person decides.
+
+    Args:
+        end_type: The canonical label.
+        serving: Whether the host served.
+        won: Whether the host won.
+
+    Returns:
+        (end_type from the tracked player's side, needs_review forced).
+    """
+    if end_type in ("ace", "double_fault") and not serving:
+        end_type = "return_error" if end_type == "ace" else "return_winner"
+    if end_type in WINNING_END_TYPES and not won:
+        return "forced_error", True
+    if end_type in LOSING_END_TYPES and won:
+        return "winner", True
+    return end_type, False
+
+
 def transform(
     raw: RawMatchExport,
     *,
@@ -72,20 +130,24 @@ def transform(
 
     Raises:
         ValueError: If any point's end_type doesn't match a known
-            SwingVision label.
+            SwingVision label, or a server/winner cell is not host/guest.
     """
     points_by_set: dict[int, list[PointRecord]] = {}
     for raw_point in raw.points:
-        end_type = _canonical_end_type(raw_point.end_type)
+        serving = _side(raw_point.server, "server")
+        won = _side(raw_point.winner, "point winner")
+        end_type, contradicted = _from_tracked_side(
+            _canonical_end_type(raw_point.end_type), serving, won
+        )
         point = PointRecord(
             game_number=raw_point.game_number,
             point_number=raw_point.point_number,
-            is_serving=raw_point.server.strip().lower() == "host",
-            point_won=raw_point.winner.strip().lower() == "host",
+            is_serving=serving,
+            point_won=won,
             point_end_type=end_type,
             first_serve_in=raw_point.first_serve_in,
             second_serve_in=raw_point.second_serve_in,
-            needs_review=end_type in config.needs_review_end_types,
+            needs_review=contradicted or end_type in config.needs_review_end_types,
         )
         points_by_set.setdefault(raw_point.set_number, []).append(point)
 

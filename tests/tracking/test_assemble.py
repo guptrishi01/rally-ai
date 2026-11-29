@@ -311,7 +311,9 @@ def test_a_rally_ending_unseen_has_no_result_and_says_so():
     assert ending["note"].startswith("UNDETERMINED - who won: staged with no winner")
     assert "placeholder" not in ending["note"]
     assert into_net.attempt_block(1)["ending"]["known"] == "unseen"
-    assert into_net.summary["endings"] == {"seen": 0, "rules": 0, "unseen": 1}
+    assert into_net.summary["endings"] == {
+        "seen": 0, "not_arrived": 0, "estimated": 0, "rules": 0, "unseen": 1
+    }
     assert into_net.summary["calls"] == {"confident": 0, "suggestion": 0, "unknown": 1}
     note = next(n for n in into_net.notes if n.startswith("UNDETERMINED - who won 1 of 1"))
     assert "staged with NO winner" in note and "0 of them carry a suggestion" in note
@@ -397,7 +399,7 @@ def test_a_serving_side_named_by_the_bounce_is_tagged_inferred():
     row = match.export.shots[0]
     assert row.hit_zone == "ad"
     zone = trace_of(match, 1, 1).fields["hit_zone"]
-    assert zone.provenance is Provenance.INFERRED and zone.source == "segment-v1"
+    assert zone.provenance is Provenance.INFERRED and zone.source == "segment-v1:bounce"
 
 
 def test_a_serve_with_no_side_at_all_has_no_zone():
@@ -762,20 +764,33 @@ def test_scoring_settles_endings_the_tracker_did_not_see():
         P.rally(FAR, "ad", 3, end="unknown", person="B"),
     ]
     match = made(*hold_near, *unseen, *hold_near)
-    # The guest's four-point game: two aces were seen, so all four were theirs.
+    # The guest's four-point game: two aces were seen, so all four were
+    # theirs - which the rules conclude, and only suggest (T4, 2026-11-27).
     rallies = [r for r in match.export.shots if r.point_number in (6, 8)]
     lasts = [r for r in rallies if r.shot_number == 3]
-    assert [r.result for r in lasts] == ["In", "In"]  # the guest's own last shots won
+    assert [r.result for r in lasts] == [None, None]  # nothing written into the rows
     trace = trace_of(match, 6, 3)
-    assert trace.fields["result"].source == "rules-v1"
-    assert "settled by the rules: Guest must have won" in trace.notes[-1]
-    assert "result" in trace.guesses  # still not seen
+    assert trace.fields["result"].source != "rules-v1"
+    assert not any("settled by the rules" in note for note in trace.notes)
     assert match.summary["guesses"]["settled_by_scoring"] == 2
     assert match.summary["rules"]["settled"] == 2 and match.summary["rules"]["games"] == 3
-    assert any(n.startswith("2 unseen point ending(s) were settled") for n in match.notes)
-    assert match.endings[6]["known"] == "rules"
-    result = reconstruct.reconstruct_all(match.export.shots, "Host")
-    assert [(s.games_won, s.games_lost) for s in result.sets] == [(2, 1)]
+    assert match.summary["rules"]["undetermined"] == 2
+    assert any(
+        n.startswith("2 unseen point ending(s) have only one winner the rules")
+        and "offered as a suggestion" in n
+        for n in match.notes
+    )
+    for number in (6, 8):
+        ending = match.endings[number]
+        assert (ending["call"], ending["basis"], ending["known"]) == (
+            "suggestion",
+            "rules",
+            "unseen",
+        )
+        assert ending["host_won"] is False
+        assert "only winner the rules allow" in ending["reason"]
+        assert ending["note"].startswith("UNDETERMINED - who won: staged with no winner.")
+    assert match.summary["calls"] == {"confident": 10, "suggestion": 2, "unknown": 0}
 
 
 def test_a_game_that_does_not_add_up_keeps_its_guesses_and_says_so():
@@ -817,10 +832,14 @@ def test_a_double_fault_the_rules_say_was_lost_stays_lost_without_a_made_up_resu
     second = next(r for r in match.export.shots if r.shot_type == "second_serve")
     # Lost on this serve, but whether into the net or long was not seen.
     assert second.result is None
-    assert match.endings[second.point_number]["known"] == "rules"
-    assert "settled by the rules: Host must have won" in trace_of(
-        match, second.point_number, 1
-    ).notes[-1]
+    ending = match.endings[second.point_number]
+    # The rules' answer is a suggestion, staged as nothing (T4, 2026-11-27).
+    assert (ending["known"], ending["call"], ending["basis"]) == ("unseen", "suggestion", "rules")
+    assert ending["host_won"] is True
+    assert not any(
+        "settled by the rules" in note
+        for note in trace_of(match, second.point_number, 1).notes
+    )
 
 
 # --------------------------------------------------------------------------
@@ -1102,3 +1121,46 @@ def test_an_unseen_serve_folded_into_the_next_keeps_its_first_hits_result():
     assert first.fault and first.fault_kind == "unclear"
     # Its first hit is a return, not a serve: it is not rewritten as a fault.
     assert trace_of(match, 1, 2).fields["result"].value == "In"
+
+
+# --- 2026-11-27 audit, T5/T6 ------------------------------------------------
+
+
+def test_a_serve_zone_named_by_the_receiver_is_inferred_not_the_feet_tag():
+    from types import SimpleNamespace
+
+    from tracking import assemble
+    from tracking.config import AssembleConfig
+
+    hit = SimpleNamespace(
+        position=(1.0, -1.0), zone="deuce", position_provenance=Provenance.MEASURED
+    )
+    segmented = SimpleNamespace(position=0, shot=SimpleNamespace(hit=hit))
+    for source in ("receiver", "return", "bounce"):
+        attempt = SimpleNamespace(kind="served", serve_zone="ad", zone_source=source)
+        zone = assemble._zone(attempt, segmented, AssembleConfig())
+        assert zone.provenance is Provenance.INFERRED and zone.source == f"segment-v1:{source}"
+    attempt = SimpleNamespace(kind="served", serve_zone="ad", zone_source="feet")
+    assert assemble._zone(attempt, segmented, AssembleConfig()).provenance is Provenance.MEASURED
+
+
+def test_an_ending_not_seen_to_arrive_has_its_own_basis():
+    from types import SimpleNamespace
+
+    from tracking import assemble
+    from tracking.config import AssembleConfig
+    from tracking.provenance import Tagged
+
+    def trace(provenance, side):
+        return SimpleNamespace(
+            fields={
+                "result": Tagged("Net", provenance),
+                "hit_side": Tagged(side, Provenance.MEASURED),
+            },
+            guesses=(),
+        )
+
+    config = AssembleConfig()
+    assert assemble._not_arrived(trace(Provenance.INFERRED, "far"), config)
+    assert not assemble._not_arrived(trace(Provenance.MEASURED, "far"), config)
+    assert not assemble._not_arrived(trace(Provenance.INFERRED, "near"), config)

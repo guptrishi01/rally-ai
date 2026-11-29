@@ -1,48 +1,61 @@
 export interface ServingStats {
   first_serves_total: number
   first_serves_in: number
-  first_serve_pct: number
+  /** null when there is nothing to divide by - shown as a dash, never 0. */
+  first_serve_pct: number | null
   second_serves_total: number
   second_serves_in: number
-  second_serve_pct: number
+  /** null when there is nothing to divide by - shown as a dash, never 0. */
+  second_serve_pct: number | null
   aces: number
   double_faults: number
   service_games_won: number
   service_games_total: number
-  service_hold_pct: number
+  /** null when there is nothing to divide by - shown as a dash, never 0. */
+  service_hold_pct: number | null
+  /** Service games cut off before they finished; in neither won nor total. */
+  service_games_incomplete: number
 }
 
 export interface ReceivingStats {
   break_points_total: number
   break_points_converted: number
-  break_point_conversion_pct: number
+  /** null when there is nothing to divide by - shown as a dash, never 0. */
+  break_point_conversion_pct: number | null
   return_games_won: number
   return_games_total: number
-  return_win_pct: number
+  /** null when there is nothing to divide by - shown as a dash, never 0. */
+  return_win_pct: number | null
+  /** Return games cut off before they finished; in neither won nor total. */
+  return_games_incomplete: number
 }
 
 export interface PointOutcomeStats {
   total_points_played: number
   total_points_won: number
-  points_won_pct: number
+  /** null when there is nothing to divide by - shown as a dash, never 0. */
+  points_won_pct: number | null
   winners: number
   unforced_errors: number
   forced_errors: number
   return_winners: number
   return_errors: number
-  winner_to_ue_ratio: number
+  /** null when there is nothing to divide by - shown as a dash, never 0. */
+  winner_to_ue_ratio: number | null
 }
 
 export interface NetStats {
   net_approaches: number
   net_points_won: number
-  net_success_pct: number
+  /** null when there is nothing to divide by - shown as a dash, never 0. */
+  net_success_pct: number | null
 }
 
 export interface ClutchStats {
   deuce_points_played: number
   deuces_converted: number
-  deuce_conversion_pct: number
+  /** null when there is nothing to divide by - shown as a dash, never 0. */
+  deuce_conversion_pct: number | null
 }
 
 export interface SelfAssessment {
@@ -78,11 +91,14 @@ export interface CareerStats {
   total_matches: number
   wins: number
   losses: number
-  win_pct: number
+  /** null when there is nothing to divide by - shown as a dash, never 0. */
+  win_pct: number | null
   current_streak_result: 'W' | 'L' | null
   current_streak_count: number
-  avg_first_serve_pct: number
-  avg_points_won_pct: number
+  /** null when there is nothing to divide by - shown as a dash, never 0. */
+  avg_first_serve_pct: number | null
+  /** null when there is nothing to divide by - shown as a dash, never 0. */
+  avg_points_won_pct: number | null
   best_match_by_points_won_pct: CareerHighlight | null
   most_aces_in_a_match: CareerHighlight | null
 }
@@ -104,6 +120,8 @@ export interface ImportResult {
   import_notes: string[]
   parts: MatchPart[]
   upload_notes: string[]
+  /** Open "Games & sets" discrepancies at staging. */
+  games_remaining?: number
 }
 
 /** A match staged by an earlier upload and still awaiting review. */
@@ -113,6 +131,8 @@ export interface StagedMatch {
   opponent: string
   total_points: number
   flags_remaining: number
+  /** Open "Games & sets" discrepancies; finalize waits for these too. */
+  games_remaining?: number
   confirmed_by_footage: number
   /** "tracker" when staged from video by the independent tracker. */
   source: 'export' | 'tracker'
@@ -124,6 +144,170 @@ export interface FlaggedPointShot {
   type: string
   stroke: string
   result: string
+  video_time?: number | null
+  /** Tracked points only: the shot's correction state. */
+  id?: string
+  status?: 'tracker' | 'edited' | 'added'
+  changed?: string[]
+  /** The tracker's own shot number, which provenance traces use. */
+  trace_shot_number?: number | null
+}
+
+/** A tracked shot as the correction API returns it. */
+export interface CorrectedShot {
+  id: string
+  row: {
+    point_number: number
+    shot_number: number
+    player: string
+    shot_type: string
+    stroke: string
+    result: string
+    video_time: number | null
+    hit_side: string | null
+  }
+  status: 'tracker' | 'edited' | 'added' | 'deleted'
+  original: CorrectedShot['row'] | null
+  changed: string[]
+  delete_kind: 'false' | 'bounce' | null
+}
+
+export interface CorrectionEntry {
+  seq: number
+  at: string
+  by: string
+  action: 'edit' | 'delete' | 'add' | 'revert'
+  shot: string
+  kind?: string
+  reason: string | null
+  before: Record<string, unknown> | null
+  after: Record<string, unknown> | null
+}
+
+export interface PointCorrections {
+  source_point_number: number
+  point_won: boolean | null
+  point_end_type: string | null
+  is_serving: boolean
+  net_approach: boolean
+  needs_review: boolean
+  confirmed_by: string | null
+  players: [string, string]
+  strokes: string[]
+  results: string[]
+  shot_types: string[]
+  shots: CorrectedShot[]
+  history: CorrectionEntry[]
+  video: { available: boolean; reason: string | null }
+  winner_basis?: string
+  notes?: string[]
+  benchmark_labels?: number | null
+}
+
+export type CorrectionOp =
+  | { op: 'edit'; shot: string; values: Record<string, string | number> }
+  | { op: 'delete'; shot: string; kind: 'false' | 'bounce' }
+  | { op: 'add'; values: Record<string, string | number> }
+  | { op: 'revert'; shot: string }
+
+/* ---- Benchmark labelling ---------------------------------------------- */
+
+export interface BallPrefill {
+  frame: number
+  pts: number
+  state: 'measured' | 'bridged' | 'none'
+  x: number | null
+  y: number | null
+  confidence: number | null
+}
+
+export interface EventPrefill {
+  kind: 'hit' | 'bounce' | 'net'
+  pts: number
+  hitter?: 'host' | 'guest' | null
+  stroke?: string | null
+  result?: 'in' | 'out' | 'net' | null
+  tracker_ref?: string
+}
+
+export interface PointPrefill {
+  real: boolean
+  start: number
+  end: number
+  server: 'host' | 'guest' | null
+  side: 'deuce' | 'ad' | null
+  host_won: boolean | null
+  attempts: number | null
+  call?: string | null
+}
+
+export interface EventLabel extends EventPrefill {
+  real?: boolean
+  really?: 'none' | 'bounce' | 'hit' | 'net' | null
+  uncertain?: boolean
+  frame?: number | null
+  prefill_index?: number
+  changed?: boolean
+  source?: string
+}
+
+export interface PointLabel {
+  real: boolean
+  start?: number | null
+  end?: number | null
+  server?: 'host' | 'guest' | null
+  side?: 'deuce' | 'ad' | null
+  host_won?: boolean | null
+  attempts?: number | null
+  uncertain?: boolean
+  note?: string | null
+}
+
+export interface LabelSample {
+  id: string
+  kind: 'ball_frame' | 'rally' | 'gap'
+  pts?: number
+  frame?: number | null
+  start?: number
+  end?: number
+  point_number?: number | null
+  stratum: Record<string, string>
+  prefill: { ball?: BallPrefill | null; events?: EventPrefill[]; point?: PointPrefill | null }
+  label:
+    | null
+    | {
+        visibility?: 'visible' | 'not_visible'
+        x?: number | null
+        y?: number | null
+        uncertain?: boolean
+        changed?: boolean
+        window?: { complete: boolean }
+        events?: EventLabel[]
+        point?: PointLabel | null
+      }
+}
+
+export interface LabelState {
+  exists: boolean
+  samples: LabelSample[]
+  video: { available: boolean; reason: string | null; width?: number; height?: number }
+  label_file: string
+  match?: { key: string }
+  split?: string
+  progress?: Record<string, { samples: number; labelled: number } | number>
+  host_name?: string
+  guest_name?: string
+  fps?: number
+  strokes?: string[]
+}
+
+export interface LabelMatch {
+  json_filename: string
+  date: string
+  opponent: string
+  started: boolean
+  split: string | null
+  progress: Record<string, { samples: number; labelled: number } | number> | null
 }
 
 /** What the footage check concluded for one point. A "disagrees" verdict
@@ -185,7 +369,12 @@ export interface FootageStatus {
    *  export - shown so "N confirmed" never reads without what is being
    *  left out. */
   not_in_footage: number
+  /** What the run will be billed: 0 on the subscription backend. */
   estimate_usd: number | null
+  /** The API's price for the same work - a reference, not a bill, on the subscription. */
+  list_price_usd: number | null
+  estimate_minutes: number | null
+  backend: 'api' | 'claude-code' | null
   model: string
   job: FootageJob | null
 }
@@ -198,12 +387,21 @@ export interface FlaggedPoint {
   point_end_type: string | null
   point_won: boolean | null
   net_approach: boolean
+  /** Serve facts as staged (read-only in review): who served, and whether
+   *  each serve was in; null when not known. */
+  is_serving: boolean
+  first_serve_in: boolean | null
+  second_serve_in: boolean | null
   ai_suggested_point_end_type: string | null
   ai_suggestion_reasoning: string | null
   footage_check: FootageCheck | null
   /** How each tracked value was obtained; null for an imported point. */
   tracking: PointTracking | null
   shots: FlaggedPointShot[]
+  /** The tracker attempt this point came from; corrections address it. */
+  source_point_number?: number | null
+  /** How many event corrections this point's history holds. */
+  corrections?: number
 }
 
 export interface PendingDetail {
@@ -223,8 +421,107 @@ export interface PendingDetail {
   source: 'export' | 'tracker'
   /** The tracker's coverage line and counts; null for an imported match. */
   tracking: MatchTracking | null
+  /** The match row this staged file became; null while under review. */
+  loaded_match_id: number | null
   points: FlaggedPoint[]
+  /** Open "Games & sets" discrepancies; finalize waits for these too. */
+  games_remaining?: number
+  /** Whether this match gets the Games & sets step (a SwingVision import). */
+  games_review_applies?: boolean
 }
+
+/** One point inside a game the Games & sets step shows. The set/game/point
+ *  numbers are its staged key, used by the per-point confirm. */
+export interface GamePoint {
+  source_point_number: number
+  set_number: number
+  game_number: number
+  point_number: number
+  server: 'host' | 'guest'
+  side: string | null
+  point_won: boolean | null
+  point_end_type: string | null
+  needs_review: boolean
+  suggested_end_type: string | null
+  video_time: number | null
+}
+
+export interface GameDetail {
+  set_number: number
+  game_number: number
+  first: number
+  server: 'host' | 'guest' | 'mixed'
+  winner: 'host' | 'guest' | 'none' | null
+  decided: boolean
+  tiebreak: boolean
+  last: boolean
+  start_time: number | null
+  part: number | null
+  points: GamePoint[]
+}
+
+export interface GamesDiscrepancy {
+  id: string
+  kind: 'unfinished_game' | 'mixed_server' | 'set_score' | 'extra_games'
+  set_number: number
+  games: number[]
+  message: string
+  /** Only when exactly one way of giving the open games adds up to the
+   *  score - offered, never applied. */
+  suggestion: { winner: 'host' | 'guest'; reason: string } | null
+  details: GameDetail[]
+}
+
+export interface GamesDecision {
+  id: number
+  action: string
+  by: string
+  at: string
+  what: string
+  [key: string]: unknown
+}
+
+export interface GamesSet {
+  set_number: number
+  target: [number, number] | null
+  counted: [number, number]
+  tally: [number, number]
+  accepted: 'score' | 'counted' | null
+  games: {
+    game_number: number
+    first: number
+    server: string
+    winner: string | null
+    decided: boolean
+    tiebreak: boolean
+    points: number
+  }[]
+}
+
+export interface GamesReview {
+  applies: boolean
+  target: {
+    source: 'sets_sheet' | 'entered'
+    sets: { set_number: number; games_won: number; games_lost: number }[]
+  } | null
+  sets: GamesSet[]
+  discrepancies: GamesDiscrepancy[]
+  decisions: GamesDecision[]
+  audit: GamesDecision[]
+  not_played: number[]
+  open: number
+  flags_remaining: number
+  /** Full-length footage only; `reason` says why not otherwise. */
+  footage: { available: boolean; reason: string | null; videos: string[] }
+}
+
+export type GamesAction =
+  | { action: 'game_won'; point: number; winner: 'host' | 'guest' | 'none'; via?: 'suggestion' }
+  | { action: 'not_played'; point: number }
+  | { action: 'merge'; before: number }
+  | { action: 'split'; before: number }
+  | { action: 'accept_set'; set_number: number; use: 'score' | 'counted' }
+  | { action: 'undo'; decision: number }
 
 /** How one stored field of a tracked shot was obtained. A `guess` is a value
  *  inferred from context with no evidence of its own. */
@@ -255,7 +552,7 @@ export interface PointTracking {
   folded_fault: boolean
   /** How the point's ending is known; absent for matches staged before it existed. */
   ending?: {
-    known: 'seen' | 'rules' | 'unseen'
+    known: 'seen' | 'not_arrived' | 'estimated' | 'rules' | 'unseen'
     note: string
     /** Only a confident call is staged as the point's winner. */
     call?: 'confident' | 'suggestion' | 'unknown'
@@ -388,4 +685,200 @@ export interface ShotPoint {
   x: number
   y: number
   z: number
+}
+
+/** One rendered highlight reel or overlay clip, read from its manifest. */
+export interface RenderedReel {
+  output: string
+  url: string
+  kind: 'clip' | 'reel'
+  overlay: boolean
+  resolution: string
+  duration_seconds: number
+  video_codec: string
+  size_bytes: number
+  generated_at: string
+  notes: string[]
+  decode_errors: string[]
+  segments: { kind: string; point_id: string | null; method: string }[]
+}
+
+/** How far a reel render has got. */
+export interface RenderProgress {
+  stage: string
+  segment: number
+  segments: number
+  frames_done: number
+  frames_total: number
+  message: string
+}
+
+/** A match's reels, whether a new one can be made (and why not), and the
+ *  render in progress. */
+export interface HighlightStatus {
+  renders: RenderedReel[]
+  available: boolean
+  reason: string | null
+  job: {
+    state: 'running' | 'done' | 'failed'
+    progress: RenderProgress | null
+    summary: RenderedReel | null
+    error: string | null
+  } | null
+}
+
+/** shot_map.landscape - see its module docstring for the method. */
+export interface LandscapeRate {
+  wins: number
+  n: number
+  rate: number | null
+  low: number
+  high: number
+}
+
+export type WinnerStatus = 'confirmed' | 'unconfirmed' | 'unknown'
+
+export interface LandscapePattern {
+  key: string
+  kind: 'pattern' | 'region'
+  name: string
+  description: string[]
+  points: number
+  rate: LandscapeRate
+  verdict: 'stronger' | 'weaker' | 'unclear' | 'too_few'
+  tip: string
+}
+
+export interface LandscapePoint {
+  match: string
+  set: number
+  game: number
+  point: number
+  x: number
+  y: number
+  status: WinnerStatus
+  point_won: boolean | null
+  in_basis: boolean
+  serving: boolean
+  end_type: string | null
+  rally_length: number
+  region: number
+  shots: string[]
+  local: { rate: number; n_eff: number; low: number; high: number }
+}
+
+export interface Landscape {
+  basis: 'confirmed' | 'provisional'
+  disclaimer: string
+  side: 'all' | 'serve' | 'return'
+  match: string | null
+  counts: {
+    points: number
+    matches: number
+    basis_points: number
+    basis_matches: number
+    confirmed: number
+    unconfirmed: number
+    unknown: number
+    won: number
+  }
+  overall: LandscapeRate | null
+  axes: { explained: number; positive: string[]; negative: string[] }[]
+  features: { name: string; label: string; measured: number }[]
+  grid: {
+    xs: number[]
+    ys: number[]
+    bandwidth: number[]
+    rate: number[][]
+    n_eff: number[][]
+    low: number[][]
+    high: number[][]
+    certain: boolean[][]
+  }
+  points: LandscapePoint[]
+  regions: LandscapePattern[]
+  patterns: LandscapePattern[]
+  strongest: LandscapePattern[]
+  weakest: LandscapePattern[]
+  matches: {
+    key: string
+    label: string
+    source: 'export' | 'tracker'
+    finalized: boolean
+    points: number
+    confirmed: number
+  }[]
+  notes: string[]
+}
+
+/** One adjustment from the pre-match camera check (tracking.setup_check.Advice). */
+export interface SetupAdvice {
+  kind: string
+  severity: 'fix' | 'improve' | 'ok'
+  text: string
+}
+
+/** A score expected after following advice - geometry, never measured. */
+export interface SetupPrediction {
+  label: string
+  predicted: true
+  record_size: [number, number]
+  height_m: number
+  lateral_m: number
+  tilt_down_deg: number
+  far_depth_m_per_px: number
+  far_visible: boolean
+  lines_share: number
+  setup_score: number
+}
+
+/** POST /api/setup-check: the camera check's verdict, or why there is none. */
+export interface SetupCheckResult {
+  ok: boolean
+  reason: string | null
+  hints: string[]
+  source: {
+    kind: 'photo' | 'clip'
+    name: string
+    original_size: [number, number]
+    analysed_size: [number, number]
+    record_size: [number, number]
+    record_fps: number | null
+    assumed: boolean
+    frames: number
+    notes: string[]
+  } | null
+  score: number | null
+  rating: 'good' | 'fair' | 'poor' | null
+  headline: string | null
+  ready: boolean
+  score_parts: { far: number; fit: number; lines: number | null } | null
+  quality: { far_depth_m_per_px: number; near_depth_m_per_px: number } | null
+  pose: {
+    height_m: number
+    setback_m: number
+    lateral_m: number
+    tilt_down_deg: number
+    yaw_deg: number
+    roll_deg: number
+    focal_px: number
+    hfov_deg: number
+  } | null
+  far_baseline: {
+    found: boolean | null
+    sight_height_at_net_m: number
+    tape_top_m: number
+    clearance_cm: number
+    clearance_px: number
+    zone_clear_px: number
+    row_fraction: number
+    height_needed_m: number
+    margin_m: number
+  } | null
+  advice: SetupAdvice[]
+  predictions: SetupPrediction[]
+  conditions: string[]
+  limits: string[]
+  /** data: URL of the annotated preview (JPEG), or null. */
+  preview: string | null
 }

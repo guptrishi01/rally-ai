@@ -288,11 +288,22 @@ def test_a_tiebreak_ends_at_the_first_point_that_does_not_fit_once_it_could_be_o
 
 
 def test_twelve_games_not_followed_by_a_tiebreaks_pattern_is_said_so():
+    # The entered score says the set reached six-all, so a tiebreak was due.
     played = points(*twelve_games(), ("A", 4), ("B", 4))
-    structure = rules.build_structure(played)
+    structure = rules.build_structure(played, entered=rules.parse_score("7-6(5)"))
     assert not any(g.tiebreak for g in structure.games)
     text = next(f.text for f in structure.findings if f.kind == rules.NOT_A_TIEBREAK)
     assert text.startswith("UNDETERMINED - what was played from")
+
+
+def test_without_a_score_twelve_games_need_not_be_six_all():
+    # 6-4 then two games of the next set is twelve games too: with no score
+    # and no winners, a missing tiebreak there is not a finding - where the
+    # sets end is (2026-11-27 audit, T1).
+    played = points(*twelve_games(), ("A", 4), ("B", 4))
+    kinds = [f.kind for f in rules.build_structure(played).findings]
+    assert rules.NOT_A_TIEBREAK not in kinds
+    assert rules.SET_ENDS in kinds
 
 
 def test_a_tiebreak_needs_three_points_to_be_recognised():
@@ -647,3 +658,56 @@ def test_the_entered_tiebreak_score_ends_the_tiebreak_where_the_rotation_would_r
     assert len(pinned.games[12].keys) == 9
     after = pinned.games[13]
     assert len(after.keys) == 4 and not after.trusted  # it began on the ad side: said so
+
+
+# --------------------------------------------------------------------------
+# 2026-11-27 audit, T1: sets end where the entered score says
+# --------------------------------------------------------------------------
+
+
+def _games(count, first="A"):
+    other = "B" if first == "A" else "A"
+    return [(first if game % 2 == 0 else other, 4) for game in range(count)]
+
+
+def test_a_set_ends_where_the_entered_score_says_with_no_tiebreak():
+    structure = rules.build_structure(
+        points(*_games(20)), entered=rules.parse_score("6-4, 6-4")
+    )
+    spans = [(s.first, s.stop, s.complete) for s in structure.sets]
+    assert spans == [(0, 10, True), (10, 20, True)]
+    assert structure.entered_used
+    assert rules.NOT_A_TIEBREAK not in [f.kind for f in structure.findings]
+
+
+def test_a_second_set_tiebreak_is_found_after_a_set_without_one():
+    played = points(*_games(10), *_games(12), *TIEBREAK_OF_NINE)
+    structure = rules.build_structure(played, entered=rules.parse_score("6-4, 7-6(2)"))
+    assert [len(g.keys) for g in structure.games if g.tiebreak] == [9]
+    assert structure.entered_used
+
+
+def test_a_match_tiebreak_after_two_sets_is_found():
+    rotation = [(rules.tiebreak_server(n, "A"), [rules.serving_side(n - 1)], None)
+                for n in range(1, 19)]
+    played = points(*_games(20), *rotation)
+    structure = rules.build_structure(
+        played, ScoringConfig(match_tiebreak=True), entered=rules.parse_score("6-4, 4-6, 10-8")
+    )
+    assert [len(g.keys) for g in structure.games if g.tiebreak] == [18]
+    assert len(structure.games) == 21 and structure.entered_used
+
+
+def test_without_a_score_a_late_tiebreak_still_places_the_set_before_it():
+    # 6-4 (10 games), then 12 games and a tiebreak: the tiebreak is found
+    # at game 22, and its set began twelve games earlier.
+    played = points(*_games(10), *_games(12), *TIEBREAK_OF_NINE)
+    structure = rules.build_structure(played)
+    assert [g.tiebreak for g in structure.games].count(True) == 1
+    assert [(s.first, s.stop) for s in structure.sets] == [(0, 10), (10, 23)]
+
+
+@pytest.mark.parametrize("text", ["76-4", "8-6", "6-4(3)", "11-4"])
+def test_scores_no_set_can_have_are_refused(text):
+    with pytest.raises(ValueError):
+        rules.parse_score(text)

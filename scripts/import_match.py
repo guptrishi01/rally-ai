@@ -122,6 +122,12 @@ def main() -> None:
         '"all rallies" export states it). Sets the ceiling a footage check can reach.',
     )
     parser.add_argument(
+        "--score",
+        metavar="SCORE",
+        help='The final score, your games first, e.g. "7-6(2), 6-2". The "Games & sets" '
+        "review step checks the games against it (ahead of the export's Sets sheet).",
+    )
+    parser.add_argument(
         "--suggest",
         action="store_true",
         help="Also run Claude-assisted review suggestions (spends real API money).",
@@ -137,6 +143,7 @@ def main() -> None:
         "result": args.result,
         "first_server_by_set": _parse_first_server(args.first_server),
         "tracked_identity": args.tracked_identity,
+        "final_score": args.score,
     }
     for name in ("player_appearance", "footage_rally_count"):
         if getattr(args, name) is not None:

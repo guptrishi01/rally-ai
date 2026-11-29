@@ -115,6 +115,24 @@ def test_a_problem_the_user_can_fix_exits_with_its_message(video, tmp_path, monk
     assert "error: Re-aim the camera." in capsys.readouterr().err
 
 
+@pytest.mark.parametrize("kind", ["WeightsMissingError", "WeightsChecksumError", "ModelError"])
+def test_missing_or_mismatched_weights_exit_with_the_message(
+    video, tmp_path, monkeypatch, capsys, kind
+):
+    from tracking import models
+
+    error = getattr(models, kind)("ball-heatmap-v1 expects its trained file at X.")
+
+    def build(_args):
+        raise error
+
+    monkeypatch.setattr(track_match, "build_pipeline", build)
+    with pytest.raises(SystemExit) as caught:
+        track_match.main([str(video), *BASE, "--date", "2026-01-01"])
+    assert caught.value.code == 2
+    assert "error: ball-heatmap-v1 expects its trained file at X." in capsys.readouterr().err
+
+
 def test_a_missing_video_is_refused(tmp_path, capsys):
     with pytest.raises(SystemExit) as caught:
         track_match.main([str(tmp_path / "nope.mp4"), *BASE])
@@ -178,6 +196,13 @@ def test_setup_and_retraining_are_printed_plainly_as_information():
         "Retraining: could not be judged - no conditions reference is installed "
         "(scripts/measure_conditions.py makes one).",
     ]
+    nothing = track_match.setup_and_retraining_lines(
+        {"retraining": {"compared": True, "measures": {"rally_frames": 0}}}
+    )
+    assert nothing == [
+        "Retraining: not suggested by the conditions, but ball tracking could not be judged - "
+        "no rally was found in the tracked footage."
+    ]
 
 
 def test_progress_lines_before_anything_was_timed():
@@ -216,4 +241,94 @@ def test_the_scoring_format_is_built_from_the_options():
 def test_a_scoring_answer_that_makes_no_sense_is_refused(video, extra, tmp_path):
     with pytest.raises(SystemExit) as caught:
         track_match.main([str(video), *BASE, *extra, "--pending-dir", str(tmp_path / "p")])
+    assert caught.value.code == 2
+
+
+class _Loaded:
+    model = object()
+    source = "ball-heatmap-v1@test"
+
+
+def _learned(monkeypatch, *extra):
+    """Builds the pipeline for `extra` with the model loader replaced; returns (pipeline, asks)."""
+    from tracking import models
+
+    asked = []
+    monkeypatch.setattr(
+        models,
+        "load_ball_heatmap",
+        lambda config, threads, size: asked.append((config.ball_model, threads, size)) or _Loaded(),
+    )
+    args = track_match.build_parser().parse_args(["v.mp4", *BASE, *extra])
+    return track_match.build_pipeline(args), asked
+
+
+def test_the_learned_ball_detector_is_opt_in_and_loads_the_pinned_model_once(monkeypatch):
+    from tracking import ball
+
+    assert track_match.build_pipeline(
+        track_match.build_parser().parse_args(["v.mp4", *BASE])
+    ).stages.ball_detector is None
+
+    pipeline, asked = _learned(monkeypatch, "--ball-detector", "learned")
+    first = pipeline.stages.ball_detector(None, 60.0)
+    second = pipeline.stages.ball_detector(None, 60.0)
+    assert asked == [("ball-heatmap-v1", None, (512, 288))]
+    assert pipeline.config.models.ball_model == "ball-heatmap-v1"
+    assert isinstance(first, ball.HeatmapBallDetector) and first is not second
+    assert first.name == "ball-heatmap-v1@test [512x288 frame]" and first.span == 1
+
+
+def test_the_hybrid_detector_runs_the_model_on_the_far_end_by_default(monkeypatch):
+    from tracking import ball
+
+    pipeline, _ = _learned(monkeypatch, "--ball-detector", "hybrid", "--ball-stride", "3")
+    detector = pipeline.stages.ball_detector(None, 60.0)
+    assert isinstance(detector, ball.HybridBallDetector)
+    assert pipeline.config.heatmap.region == "far" and pipeline.config.heatmap.stride == 3
+    assert detector.name == (
+        "motion-ball-v1+ball-heatmap-v1@test [512x288 far(6m) stride 3 dense 0.5s]"
+    )
+    # The classic span at 60fps is 4; the learned one is 1 + a look-ahead of 2.
+    assert detector.span == 4
+
+    pipeline, _ = _learned(monkeypatch, "--ball-detector", "learned", "--ball-region", "far")
+    assert pipeline.config.heatmap.region == "far"
+
+
+@pytest.mark.parametrize("detector", ["learned", "hybrid"])
+def test_restaging_does_not_load_the_learned_model(monkeypatch, detector):
+    from tracking import models
+
+    pipeline, asked = _learned(monkeypatch, "--ball-detector", detector, "--restage")
+    assert asked == []  # nothing loaded while building the pipeline
+    factory = pipeline.stages.ball_detector
+    spec = models.model_spec("ball-heatmap-v1")
+    learned = f"{spec.name}@{spec.release} [{pipeline.config.heatmap.tag()}]"
+    expected = learned if detector == "learned" else f"motion-ball-v1+{learned}"
+    assert factory.detector_name == expected
+    factory(None, 60.0)
+    factory(None, 60.0)
+    assert len(asked) == 1  # loaded once, on first use
+
+
+def test_an_eager_factory_names_its_detectors_as_they_are_named(monkeypatch):
+    for detector in ("learned", "hybrid"):
+        pipeline, asked = _learned(monkeypatch, "--ball-detector", detector)
+        assert len(asked) == 1
+        factory = pipeline.stages.ball_detector
+        assert factory(None, 60.0).name == factory.detector_name
+
+
+def test_the_backward_extension_is_switched_on_by_flag():
+    plain = track_match.build_parser().parse_args(["v.mp4", *BASE])
+    extended = track_match.build_parser().parse_args(["v.mp4", *BASE, "--extend-backward"])
+    assert not track_match.build_pipeline(plain).config.ball.extend_backward
+    assert track_match.build_pipeline(extended).config.ball.extend_backward
+
+
+@pytest.mark.parametrize("stride", ["0", "two"])
+def test_a_stride_that_is_not_a_positive_whole_number_is_refused(stride):
+    with pytest.raises(SystemExit) as caught:
+        track_match.build_parser().parse_args(["v.mp4", *BASE, "--ball-stride", stride])
     assert caught.value.code == 2

@@ -1,0 +1,346 @@
+"""Tests for the labelling tool's routes and event corrections in review.
+
+No video is read: an injected frame reader makes frames, and an injected
+view builder stands in for reading the run's checkpoints.
+"""
+
+from __future__ import annotations
+
+import json
+from types import SimpleNamespace
+
+import numpy as np
+import pytest
+
+from swingvision_import import review
+from swingvision_import.config import ImportConfig
+from tests.swingvision_import.tracked_match import GUEST, tracked_record
+from tests.tracking.benchmark_helpers import config as benchmark_config
+from tests.tracking.benchmark_helpers import view
+from webapp.app import create_app
+from webapp.benchmark_api import FrameCache
+
+FPS = 50.0
+
+
+def fake_reader(calls=None, end_of_video=60.0):
+    """Frames at 50 fps between start and end, each a flat grey image."""
+
+    def read(video, start, end, width):
+        if calls is not None:
+            calls.append((start, end))
+        k = int(np.ceil(start * FPS - 1e-9))
+        while k / FPS <= min(end, end_of_video):
+            yield SimpleNamespace(pts=k / FPS, image=np.full((36, 64, 3), 128, dtype=np.uint8))
+            k += 1
+
+    return read
+
+
+@pytest.fixture
+def setup(tmp_path):
+    import_config = ImportConfig(pending_dir=tmp_path / "pending", db_path=tmp_path / "db.sqlite")
+    from webapp.config import WebAppConfig
+
+    webapp_config = WebAppConfig(
+        uploads_dir=tmp_path / "uploads",
+        media_dir=tmp_path / "media",
+        submissions_dir=tmp_path / "submissions",
+    )
+    settings = benchmark_config(tmp_path)
+    app = create_app(
+        import_config,
+        webapp_config,
+        benchmark_config=settings,
+        frame_reader=fake_reader(end_of_video=70.0),
+        view_builder=view,
+    )
+    app.config["TESTING"] = True
+    review.save_pending(tracked_record(), import_config.pending_dir)
+    return SimpleNamespace(
+        client=app.test_client(),
+        settings=settings,
+        pending=import_config.pending_dir,
+        import_config=import_config,
+        webapp_config=webapp_config,
+    )
+
+
+def _start(client):
+    response = client.post("/api/label/m.json/start", json={"split": "test"})
+    assert response.status_code == 200, response.get_json()
+    return response.get_json()
+
+
+def test_tracked_matches_are_listed_with_their_progress(setup):
+    (setup.pending / "broken.json").write_text("{", encoding="utf-8")
+    imported = tracked_record(pending_name="imported.json")
+    imported.tracking = None
+    review.save_pending(imported, setup.pending)
+    [entry] = setup.client.get("/api/label").get_json()
+    assert entry["json_filename"] == "m.json" and entry["started"] is False
+    _start(setup.client)
+    [entry] = setup.client.get("/api/label").get_json()
+    assert entry["started"] is True and entry["split"] == "test"
+    assert entry["progress"]["ball_frame"]["samples"] == 12
+
+
+def test_starting_samples_the_match_once(setup):
+    before = setup.client.get("/api/label/m.json").get_json()
+    assert before["exists"] is False and before["samples"] == []
+    state = _start(setup.client)
+    assert {s["kind"] for s in state["samples"]} == {"ball_frame", "rally", "gap"}
+    rally = next(s for s in state["samples"] if s["kind"] == "rally")
+    assert rally["prefill"]["events"][0]["tracker_ref"] == "p1s1"
+    assert state["split"] == "test"
+    assert state["host_name"] == "Host"
+    again = _start(setup.client)
+    assert again["samples"] == state["samples"]
+    assert setup.client.get("/api/label/m.json").get_json()["samples"] == state["samples"]
+    stored = json.loads((setup.settings.labels_dir / "m.labels.json").read_text(encoding="utf-8"))
+    assert stored["format"] == "rally-ai-benchmark-labels"
+
+
+def test_a_match_cannot_change_split(setup):
+    _start(setup.client)
+    (setup.settings.labels_dir / "m.labels.json").unlink()
+    response = setup.client.post("/api/label/m.json/start", json={"split": "train"})
+    assert response.status_code == 400
+    assert "never moves" in response.get_json()["error"]
+
+
+def test_frames_are_served_by_timestamp_with_their_identity(setup):
+    response = setup.client.get("/api/label/m.json/frame?t=10.1&width=640")
+    assert response.status_code == 200
+    assert response.mimetype == "image/jpeg"
+    assert response.headers["X-Frame-Pts"] == "10.100000"
+    assert response.headers["X-Frame-Index"] == "505"
+    assert response.headers["X-Frame-Index-Exact"] == "1"
+    assert response.headers["X-Source-Width"] == "1920"
+    assert response.headers["X-Image-Width"] == "64"
+    stepped = setup.client.get("/api/label/m.json/frame?t=10.1&step=-3")
+    assert stepped.headers["X-Frame-Pts"] == "10.040000"
+    far = setup.client.get("/api/label/m.json/frame?t=10.1&step=45")  # past the decoded window
+    assert far.headers["X-Frame-Pts"] == "11.000000"
+    off_track = setup.client.get("/api/label/m.json/frame?t=65.5")  # past the ball track
+    assert off_track.headers["X-Frame-Index-Exact"] == "0"
+    assert setup.client.get("/api/label/m.json/frame?t=soon").status_code == 400
+    assert setup.client.get("/api/label/m.json/frame?t=500").status_code == 404
+
+
+def test_frame_cache_steps_across_windows_and_stops_at_the_ends():
+    calls = []
+    cache = FrameCache(fake_reader(calls, end_of_video=2.0), half_window=0.2, max_windows=2)
+    pts, jpeg, width, height = cache.frame("v.mp4", 1.0)
+    assert (pts, width, height) == (1.0, 64, 36) and jpeg[:2] == b"\xff\xd8"
+    assert cache.frame("v.mp4", 1.0, 2)[0] == pytest.approx(1.04)
+    assert len(calls) == 1  # the same window, from the cache
+    assert cache.frame("v.mp4", 1.0, 25)[0] == pytest.approx(1.5)
+    assert cache.frame("v.mp4", 1.0, -25)[0] == pytest.approx(0.5)
+    assert cache.frame("v.mp4", 0.05, -40)[0] == 0.0  # before the start: the first frame
+    assert cache.frame("v.mp4", 1.9, 40)[0] == 2.0  # past the end: the last frame
+    with pytest.raises(LookupError):
+        cache.frame("v.mp4", 5.0)
+    empty = FrameCache(lambda *a: iter(()), half_window=0.2)
+    with pytest.raises(LookupError):
+        empty.frame("v.mp4", 1.0)
+    gappy = FrameCache(fake_reader(end_of_video=1.1), half_window=0.2)
+    gappy.frame("v.mp4", 1.0)
+    gappy._decode = lambda *a: SimpleNamespace(frames=[])
+    assert gappy.frame("v.mp4", 1.0, 30)[0] == pytest.approx(1.1)  # nothing beyond: stays put
+
+
+def test_a_decode_failure_is_reported_not_raised(tmp_path):
+    def broken(*_args):
+        raise RuntimeError("codec exploded")
+        yield  # pragma: no cover
+
+    app = create_app(
+        ImportConfig(pending_dir=tmp_path / "p", db_path=tmp_path / "d.sqlite"),
+        benchmark_config=benchmark_config(tmp_path),
+        frame_reader=broken,
+        view_builder=view,
+    )
+    review.save_pending(tracked_record(), tmp_path / "p")
+    response = app.test_client().get("/api/label/m.json/frame?t=10")
+    assert response.status_code == 502
+    assert "codec exploded" in response.get_json()["error"]
+
+
+def test_without_the_recording_frames_are_refused_with_a_reason(tmp_path):
+    app = create_app(
+        ImportConfig(pending_dir=tmp_path / "p", db_path=tmp_path / "d.sqlite"),
+        benchmark_config=benchmark_config(tmp_path),
+        view_builder=view,
+    )
+    review.save_pending(tracked_record(), tmp_path / "p")
+    client = app.test_client()
+    response = client.get("/api/label/m.json/frame?t=10")
+    assert response.status_code == 404
+    assert "not on disk" in response.get_json()["error"]
+    state = client.get("/api/label/m.json").get_json()
+    assert state["video"]["available"] is False
+
+
+def test_ball_and_window_labels_are_saved_and_scored(setup):
+    state = _start(setup.client)
+    ball = next(s for s in state["samples"] if s["kind"] == "ball_frame" and s["prefill"]["ball"])
+    response = setup.client.post(
+        "/api/label/m.json/ball",
+        json={
+            "sample": ball["id"],
+            "visibility": "visible",
+            "x": 901,
+            "y": 402,
+            "pts": ball["pts"],
+            "frame": ball["frame"],
+            "by": "Labeller",
+        },
+    )
+    assert response.status_code == 200, response.get_json()
+    assert response.get_json()["label"]["by"] == "Labeller"
+    rally = next(s for s in state["samples"] if s["kind"] == "rally")
+    events = [dict(e, real=True) for e in rally["prefill"]["events"]]
+    response = setup.client.post(
+        "/api/label/m.json/window",
+        json={
+            "sample": rally["id"],
+            "events": events,
+            "point": rally["prefill"]["point"],
+            "complete": True,
+        },
+    )
+    assert response.status_code == 200, response.get_json()
+    assert response.get_json()["window"]["complete"] is True
+    state = setup.client.get("/api/label/m.json").get_json()
+    labelled = {s["id"]: s["label"] for s in state["samples"]}
+    assert labelled[ball["id"]]["visibility"] == "visible"
+    assert labelled[rally["id"]]["window"]["complete"] is True
+    report = setup.client.get("/api/label/m.json/report").get_json()
+    assert any("Ball" in line for line in report["lines"])
+    assert report["report"]["events"]["hit"]["true_positives"] == 4
+    csv = setup.client.get("/api/label/m.json/tracknet.csv")
+    assert csv.mimetype == "text/csv"
+    assert csv.get_data(as_text=True).splitlines()[1].endswith(",1,901.00,402.00")
+
+
+def test_bad_labels_are_refused(setup):
+    response = setup.client.post("/api/label/m.json/ball", json={"sample": "b0001"})
+    assert response.status_code == 400  # not started yet
+    _start(setup.client)
+    assert (
+        setup.client.post(
+            "/api/label/m.json/ball", json={"sample": "b0001", "visibility": "maybe"}
+        ).status_code
+        == 400
+    )
+    assert (
+        setup.client.post(
+            "/api/label/m.json/window", json={"sample": "b0001", "events": []}
+        ).status_code
+        == 400
+    )
+
+
+def test_reports_need_labels_and_routes_need_a_tracked_match(setup):
+    assert setup.client.get("/api/label/m.json/report").status_code == 404
+    assert setup.client.get("/api/label/m.json/tracknet.csv").status_code == 404
+    assert setup.client.get("/api/label/nope.json").status_code == 404
+    imported = tracked_record(pending_name="imported.json")
+    imported.tracking = None
+    review.save_pending(imported, setup.pending)
+    assert setup.client.get("/api/label/imported.json").status_code == 400
+    assert setup.client.get("/api/label/..%2F..%2Fsecret.json").status_code == 404
+
+
+def test_a_corrupt_label_file_is_reported(setup):
+    setup.settings.labels_dir.mkdir(parents=True)
+    (setup.settings.labels_dir / "m.labels.json").write_text('{"format": "x"}', encoding="utf-8")
+    assert setup.client.get("/api/label/m.json").status_code == 409
+    [entry] = setup.client.get("/api/label").get_json()
+    assert entry["started"] is False
+
+
+def test_tracked_points_in_review_carry_shot_ids(setup):
+    detail = setup.client.get("/api/pending/m.json").get_json()
+    point = detail["points"][0]
+    assert point["source_point_number"] == 1
+    assert point["corrections"] == 0
+    assert [s["id"] for s in point["shots"]] == ["p1s1", "p1s2", "p1s3", "p1s4"]
+    assert point["shots"][0]["trace_shot_number"] == 1
+    assert point["shots"][0]["video_time"] == 10.0
+
+
+def test_correcting_shots_regenerates_the_point_and_writes_benchmark_labels(setup):
+    view_before = setup.client.get("/api/pending/m.json/shots/1").get_json()
+    assert [s["status"] for s in view_before["shots"]] == ["tracker"] * 4
+    response = setup.client.post(
+        "/api/pending/m.json/shots/1",
+        json={
+            "operations": [
+                {"op": "edit", "shot": "p1s4", "values": {"player": "Host"}},
+                {"op": "delete", "shot": "p1s3", "kind": "bounce"},
+            ],
+            "reason": "watched it twice",
+            "by": "Reviewer",
+        },
+    )
+    assert response.status_code == 200, response.get_json()
+    body = response.get_json()
+    assert body["winner_basis"] == "cleared"
+    assert body["point_won"] is None and body["needs_review"] is True
+    assert body["benchmark_labels"] == 2
+    assert body["history"][0]["reason"] == "watched it twice"
+    assert body["notes"]
+    # The gate holds: the point is still flagged and finalize refuses.
+    finalize = setup.client.post("/api/pending/m.json/finalize")
+    assert finalize.status_code == 409
+    labels = json.loads((setup.settings.labels_dir / "m.labels.json").read_text(encoding="utf-8"))
+    assert {e["source"] for e in labels["events"]} == {"correction"}
+    detail = setup.client.get("/api/pending/m.json").get_json()
+    shots = detail["points"][0]["shots"]
+    assert [s["id"] for s in shots] == ["p1s1", "p1s2", "p1s4"]
+    assert shots[2]["status"] == "edited" and shots[2]["changed"]
+    assert detail["points"][0]["corrections"] == 2
+    # Labelling later keeps the correction labels.
+    state = _start(setup.client)
+    assert state["progress"]["from_corrections"] == 2
+
+
+def test_bad_corrections_are_refused(setup):
+    assert setup.client.get("/api/pending/m.json/shots/42").status_code == 404
+    response = setup.client.post("/api/pending/m.json/shots/1", json={"operations": "all"})
+    assert response.status_code == 400
+    response = setup.client.post(
+        "/api/pending/m.json/shots/1",
+        json={"operations": [{"op": "edit", "shot": "p1s1", "values": {"player": "Umpire"}}]},
+    )
+    assert response.status_code == 400
+    assert "player" in response.get_json()["error"]
+
+
+def test_a_correction_survives_a_failed_benchmark_copy(setup, monkeypatch):
+    setup.settings.labels_dir.mkdir(parents=True)
+    (setup.settings.labels_dir / "m.labels.json").mkdir()  # unreadable as a file
+    monkeypatch.setattr("getpass.getuser", lambda: "os-user")
+    response = setup.client.post(
+        "/api/pending/m.json/shots/1",
+        json={"operations": [{"op": "edit", "shot": "p1s2", "values": {"player": GUEST}}]},
+    )
+    assert response.status_code == 200
+    body = response.get_json()
+    assert body["history"][0]["by"] == "os-user"
+    assert any("benchmark labels were not" in note for note in body["notes"])
+    assert body["benchmark_labels"] is None
+
+
+def test_without_a_user_name_corrections_are_by_the_reviewer(setup, monkeypatch):
+    def no_user():
+        raise OSError("no user")
+
+    monkeypatch.setattr("getpass.getuser", no_user)
+    response = setup.client.post(
+        "/api/pending/m.json/shots/1",
+        json={"operations": [{"op": "edit", "shot": "p1s2", "values": {"stroke": "Backhand"}}]},
+    )
+    assert response.get_json()["history"][0]["by"] == "reviewer"

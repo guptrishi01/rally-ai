@@ -328,6 +328,16 @@ def test_the_same_side_served_again_is_never_a_second_point(first):
     assert one.fault and two.second_serve
 
 
+def test_a_fault_knocked_back_and_forth_is_never_a_fault_by_the_rule():
+    # A confident return and a hit after it: folded (the same side served
+    # again), but what it was is unclear - never "a fault by the rules"
+    # (2026-11-27 audit, T3).
+    first = P.rally(NEAR, "deuce", 3, serve_landing="unseen", end="unknown")
+    one, two = run(first, (7.0, P.rally(NEAR, "deuce", 2))).attempts
+    assert one.fault and two.second_serve
+    assert one.fault_kind == segment.FAULT_UNCLEAR
+
+
 @pytest.mark.parametrize(
     "first",
     [

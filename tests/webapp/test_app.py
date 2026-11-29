@@ -9,6 +9,7 @@ import pytest
 from swingvision_import import footage
 from swingvision_import.review import load_pending, unresolved_flags
 from tests.ai.conftest import FakeMessage, FakeTextBlock
+from tests.swingvision_import.conftest import settle_games
 
 
 def _upload(client, xlsx_bytes: bytes, *, filename: str = "export.xlsx", **extra_form):
@@ -199,6 +200,11 @@ def test_confirm_point_then_finalize_succeeds(client, xlsx_bytes, import_config)
         assert response.status_code == 200
 
     assert response.get_json()["flags_remaining"] == 0
+    # The points are settled, the games not yet: finalize waits for both.
+    assert response.get_json()["games_remaining"] == 2
+    refused = client.post("/api/pending/2026-08-06_Alex.json/finalize")
+    assert refused.status_code == 409 and "Games & sets" in refused.get_json()["error"]
+    settle_games(import_config.pending_dir / "2026-08-06_Alex.json")
 
     finalize_response = client.post("/api/pending/2026-08-06_Alex.json/finalize")
     assert finalize_response.status_code == 200
@@ -308,6 +314,7 @@ def test_shot_embeddings_returns_points_for_a_finalized_reconstructed_match(
                 "net_approach": False,
             },
         )
+    settle_games(import_config.pending_dir / "2026-08-06_Alex.json")
     match_id = client.post("/api/pending/2026-08-06_Alex.json/finalize").get_json()["match_id"]
 
     response = client.get("/api/shots/embeddings")
@@ -348,6 +355,7 @@ def test_media_lists_and_serves_an_uploaded_video(client, xlsx_bytes, import_con
                 "net_approach": False,
             },
         )
+    settle_games(import_config.pending_dir / "2026-08-06_Alex.json")
     match_id = client.post("/api/pending/2026-08-06_Alex.json/finalize").get_json()["match_id"]
 
     response = client.get(f"/api/matches/{match_id}/media")
@@ -588,10 +596,18 @@ def test_footage_status_quotes_a_cost_before_anything_is_spent(client, monkeypat
     monkeypatch.setattr(footage, "ffmpeg_exe", lambda: "ffmpeg")
     monkeypatch.setattr(footage, "probe_duration", lambda *a, **k: 10_000.0)
 
+    monkeypatch.setenv("RALLY_AI_FOOTAGE_BACKEND", "api")
     status = client.get(f"/api/pending/{upload['json_filename']}/footage").get_json()
 
     assert status["available"] is True
-    assert status["estimate_usd"] > 0
+    assert status["backend"] == "api"
+    assert status["estimate_usd"] > 0 and status["estimate_usd"] == status["list_price_usd"]
+    # On the subscription (the default) nothing is billed; the API price
+    # stays only as a labelled reference, with the time it will take.
+    monkeypatch.setenv("RALLY_AI_FOOTAGE_BACKEND", "claude-code")
+    free = client.get(f"/api/pending/{upload['json_filename']}/footage").get_json()
+    assert free["estimate_usd"] == 0.0 and free["list_price_usd"] > 0
+    assert free["estimate_minutes"] >= 2
     assert status["model"] == "claude-opus-5"
     # The denominator the UI must show alongside every verdict count.
     # Set by the backend, not derived by the caller, so the two cannot
@@ -708,3 +724,30 @@ def test_import_rejects_an_out_of_range_rating_as_a_form_error(
     assert response.status_code == 400
     assert "energy_rating must be a whole number from 1 to 5" in response.get_json()["error"]
     assert not list(import_config.pending_dir.glob("*.json"))
+
+
+def test_landscape_with_no_staged_data_is_empty_not_an_error(client):
+    response = client.get("/api/landscape")
+
+    assert response.status_code == 200
+    body = response.get_json()
+    assert body["counts"]["points"] == 0
+    assert body["basis"] == "confirmed"
+    assert "not coaching" in body["disclaimer"]
+
+
+def test_landscape_rejects_an_unknown_side_and_match(client):
+    assert client.get("/api/landscape?side=volley").status_code == 400
+    assert client.get("/api/landscape?match=nope").status_code == 404
+
+
+def test_landscape_reads_staged_points_and_is_cached(client, xlsx_bytes):
+    _upload(client, xlsx_bytes)
+
+    first = client.get("/api/landscape?provisional=1").get_json()
+    assert first["basis"] == "provisional"
+    assert first["counts"]["points"] > 0
+    assert first["counts"]["confirmed"] == 0  # every reconstructed point is still flagged
+    assert client.get("/api/landscape?provisional=1").get_json() == first
+    confirmed = client.get("/api/landscape").get_json()
+    assert confirmed["counts"]["basis_points"] == 0 and confirmed["overall"] is None

@@ -13,6 +13,14 @@ const Overview = lazy(() => import('./tabs/Overview'))
 const Journal = lazy(() => import('./tabs/Journal'))
 const Statistics = lazy(() => import('./tabs/Statistics'))
 const FilmReview = lazy(() => import('./tabs/FilmReview'))
+const LabelTool = lazy(() => import('./label/LabelTool'))
+
+/** `#/label` (match list) or `#/label/<staged file>`; undefined elsewhere. */
+function labelRoute(hash: string): string | null | undefined {
+  if (!hash.startsWith('#/label')) return undefined
+  const rest = hash.slice('#/label'.length).replace(/^\//, '')
+  return rest ? decodeURIComponent(rest) : null
+}
 
 type Tab = 'overview' | 'journal' | 'statistics' | 'film'
 
@@ -63,8 +71,15 @@ export default function App() {
   const [tab, setTab] = useState<Tab>('overview')
   const [journalMatchId, setJournalMatchId] = useState<number | null>(null)
   const [scrolled, setScrolled] = useState(false)
+  const [hash, setHash] = useState(() => window.location.hash)
 
   const active = TABS.find((t) => t.id === tab) ?? TABS[0]
+
+  useEffect(() => {
+    const onHash = () => setHash(window.location.hash)
+    window.addEventListener('hashchange', onHash)
+    return () => window.removeEventListener('hashchange', onHash)
+  }, [])
 
   // The header only earns its hairline and blur once the page has moved -
   // at rest it should read as part of the paper, not as a bar sitting on it.
@@ -84,6 +99,17 @@ export default function App() {
   function selectTab(next: Tab) {
     setTab(next)
     window.scrollTo({ top: 0, behavior: 'smooth' })
+  }
+
+  // The labelling tool is a page of its own: no masthead, and no custom
+  // cursor trailing over a ball a few pixels wide.
+  const labelling = labelRoute(hash)
+  if (labelling !== undefined) {
+    return (
+      <Suspense fallback={<Skeleton className="h-96" />}>
+        <LabelTool key={labelling ?? ''} file={labelling} />
+      </Suspense>
+    )
   }
 
   return (

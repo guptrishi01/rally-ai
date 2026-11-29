@@ -60,11 +60,16 @@ class ServedPoint:
         start: Its first hit's time, seconds.
         end: Its last hit's time.
         server_side: The end it was served from, "near" or "far".
+        server: Who served it ("A" or "B"); None when unknown.
+        fault: Whether it was a fault folded into the next attempt - an
+            attempt, not a point, so it does not count toward a game.
     """
 
     start: float
     end: float
     server_side: str
+    server: str | None = None
+    fault: bool = False
 
 
 @dataclass(frozen=True)
@@ -212,11 +217,18 @@ def review_ends(
     findings, notes, added = [], [], False
     runs = serve_runs(points)
     for first, last in runs[:-1]:
-        count = last - first + 1
+        inside = points[first : last + 1]
+        # Points, not attempts: a fault and its second serve are one point,
+        # and one deuce game alone can have eight attempts or more.
+        count = sum(1 for point in inside if not point.fault)
         low, high = points[first].start, points[last].end
         if count < config.min_run_points or any(low < swap.pts < high for swap in final):
             continue
-        inside = points[first : last + 1]
+        servers = {point.server for point in inside if point.server is not None}
+        if len(servers) == 1:
+            # One server throughout is one game (however long), not two
+            # games served from one end: no change of ends is called for.
+            continue
         gaps = [(b.start - a.end, a.end, b.start) for a, b in zip(inside, inside[1:])]
         length, start, end = max(gaps)
         finding = {

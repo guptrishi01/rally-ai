@@ -385,6 +385,36 @@ def test_an_unknown_handedness_is_refused_and_an_untracked_hitter_has_no_box(
     assert all(one.box is None for one in strokes.hit_contexts(found, nobody))
 
 
+def test_each_context_carries_its_shot_and_the_ball_around_contact(base_events):
+    _, people, found = base_events
+
+    contexts = strokes.hit_contexts(found, people)
+
+    for context, shot in zip(contexts, found.shots):
+        assert context.shot is shot
+        path = context.ball_path
+        assert path is not None and len(path.times) == len(path.image_xy)
+        assert path.times.min() >= -0.5 - 1e-9 and path.times.max() <= 0.5 + 1e-9
+
+
+def test_the_ball_path_reads_both_shapes_of_ball_state():
+    arrays = SimpleNamespace(
+        frame_pts=np.array([9.0, 9.8, 10.0, 10.2, 11.0]),
+        image_xy=np.array([[0, 0], [1, 1], [np.nan, np.nan], [3, 3], [9, 9]], dtype=float),
+    )
+    observed = SimpleNamespace(
+        observations=[SimpleNamespace(pts=t, image_xy=(t, t)) for t in (9.0, 9.9, 10.3)]
+    )
+
+    from_arrays = strokes.ball_path(arrays, 10.0, 0.5, 0.5)
+    from_observations = strokes.ball_path(observed, 10.0, 0.5, 0.5)
+
+    assert from_arrays.times == pytest.approx([-0.2, 0.2])
+    assert from_observations.times == pytest.approx([-0.1, 0.3])
+    assert strokes.ball_path(observed, 20.0, 0.5, 0.5) is None
+    assert strokes.ball_path(SimpleNamespace(), 10.0, 0.5, 0.5) is None
+
+
 def test_no_shots_means_no_contexts(calibration):
     empty = rally.BallTrack((), (), (), np.zeros(0, dtype=int), np.zeros(0), SIZE, "none")
     nothing = events.detect_events(empty, None, calibration)

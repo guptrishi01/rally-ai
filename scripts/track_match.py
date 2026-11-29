@@ -39,6 +39,7 @@ from __future__ import annotations
 
 import argparse
 import sys
+from dataclasses import replace
 from datetime import date as dates
 from pathlib import Path
 
@@ -49,11 +50,17 @@ sys.path.insert(0, str(_REPO_ROOT))
 from logging_config import configure_logging  # noqa: E402
 from swingvision_import.config import ImportConfig  # noqa: E402
 from swingvision_import.review import load_pending, unresolved_flags  # noqa: E402
-from tracking import rules  # noqa: E402
+from tracking import models, rules  # noqa: E402
 from tracking import video as video_stage  # noqa: E402
 from tracking.assemble import MatchSetup, TrackingBlock  # noqa: E402
+from tracking.ball import (  # noqa: E402
+    HeatmapBallDetector,
+    HybridBallDetector,
+    MotionBallDetector,
+)
 from tracking.config import (  # noqa: E402
     DeadTimeConfig,
+    HeatmapConfig,
     PipelineConfig,
     ScoringConfig,
     TrackerConfig,
@@ -86,6 +93,27 @@ def _seconds(value: str) -> float:
     if seconds < 0:
         raise argparse.ArgumentTypeError("seconds cannot be negative")
     return seconds
+
+
+def _stride(value: str) -> int:
+    """argparse type for a frame stride: a whole number of at least 1.
+
+    Args:
+        value: The raw argument.
+
+    Returns:
+        The stride.
+
+    Raises:
+        argparse.ArgumentTypeError: If it is not a whole number of at least 1.
+    """
+    try:
+        stride = int(value)
+    except ValueError as error:
+        raise argparse.ArgumentTypeError(f"{value!r} is not a whole number.") from error
+    if stride < 1:
+        raise argparse.ArgumentTypeError("a stride must be at least 1.")
+    return stride
 
 
 def _rating(value: str) -> int:
@@ -305,12 +333,94 @@ def build_parser() -> argparse.ArgumentParser:
         "--no-pose", action="store_true", help="Name strokes from the ball alone (faster)."
     )
     parser.add_argument(
+        "--stroke-classifier",
+        choices=["rules", "learned", "hybrid"],
+        help="Who names strokes (default: hybrid - the rules keep Serve and Overhead, the "
+        "learned model names forehand/backhand - falling back to the rules when no pinned "
+        "model file is installed).",
+    )
+    parser.add_argument(
         "--skip-dead-time",
         action="store_true",
         help="Listen first and skip stretches with no ball-strike sounds (faster; off by "
         "default - a very quiet point could be skipped, and every skip is listed).",
     )
+    parser.add_argument(
+        "--ball-detector", choices=["classic", "learned", "hybrid"], default="classic",
+        help="'learned' uses the trained ball model (ball-heatmap-v1; its pinned weights must "
+        "be in the per-user models folder) instead of the classic detector; 'hybrid' uses both, "
+        "the learned one only where --ball-region says. Both are opt-in: neither beat the "
+        "classic detector on the held-out stretch, and both are far slower on a CPU "
+        "(docs/ball-model-training.md, section 9). Checkpoints made with another detector "
+        "or other settings are refused.",
+    )
+    parser.add_argument(
+        "--ball-region", choices=["frame", "far"],
+        help="Where the learned model runs: the whole picture, or only where a ball over the "
+        "far half can be (several times faster). Default: frame for learned, far for hybrid.",
+    )
+    parser.add_argument(
+        "--ball-stride", type=_stride, default=HeatmapConfig.stride,
+        help="Run the learned model on every Nth frame until it finds something, then on "
+        "every frame for a moment (faster; frames since the last probe are not lost).",
+    )
+    parser.add_argument(
+        "--extend-backward", action="store_true",
+        help="Offline: grow each ball path backward in time from its later motion. Off by "
+        "default: on the held-out stretch it lost a far shot (docs/ball-model-training.md, 9).",
+    )
     return parser
+
+
+def learned_ball_factory(config: TrackerConfig, hybrid: bool = False, lazy: bool = False):
+    """A per-chunk factory for the learned (or hybrid) ball detector, loading the model once.
+
+    Args:
+        config: The tracker's configuration (`models.ball_model` names the
+            entry; `heatmap` says how it is run).
+        hybrid: Pair it with the classic detector (`HybridBallDetector`).
+        lazy: Load the model only when the first detector is built, not
+            now. Used by `--restage`, which builds none: the ball was found
+            when the checkpoints were tracked.
+
+    Returns:
+        (calibration, frame rate) -> a fresh detector. It carries a
+        `detector_name` attribute - the name its detectors will have -
+        that is known without loading anything.
+
+    Raises:
+        models.ModelError: When not lazy and the weights are missing or
+            are not the pinned file.
+    """
+    settings = config.heatmap
+    loaded = []
+    if not lazy:
+        loaded.append(
+            models.load_ball_heatmap(config.models, settings.threads, settings.input_size)
+        )
+        source = loaded[0].source
+    else:
+        spec = models.model_spec(config.models.ball_model)
+        source = f"{spec.name}@{spec.release}"
+
+    def make(calibration, fps):
+        """Builds one chunk's detector."""
+        if not loaded:
+            loaded.append(
+                models.load_ball_heatmap(config.models, settings.threads, settings.input_size)
+            )
+        model = loaded[0]
+        learned = HeatmapBallDetector(
+            model.model, config.ball, model.source, 1, settings, calibration, fps
+        )
+        if not hybrid:
+            return learned
+        classic = MotionBallDetector(calibration, config.ball, fps)
+        return HybridBallDetector(classic, learned, config.ball, settings.merge_px)
+
+    learned_name = f"{source} [{settings.tag()}]"
+    make.detector_name = f"{MotionBallDetector.name}+{learned_name}" if hybrid else learned_name
+    return make
 
 
 def build_pipeline(args: argparse.Namespace) -> TrackerPipeline:
@@ -334,7 +444,43 @@ def build_pipeline(args: argparse.Namespace) -> TrackerPipeline:
         dead_time=DeadTimeConfig(enabled=args.skip_dead_time),
         scoring=scoring_from(args),
     )
+    stages.stroke_classifier = stroke_classifier_from(args, config)
+    if args.extend_backward:
+        config = replace(config, ball=replace(config.ball, extend_backward=True))
+    if args.ball_detector != "classic":
+        hybrid = args.ball_detector == "hybrid"
+        region = args.ball_region or ("far" if hybrid else "frame")
+        config = replace(
+            config,
+            models=replace(config.models, ball_model="ball-heatmap-v1"),
+            heatmap=replace(config.heatmap, region=region, stride=args.ball_stride),
+        )
+        stages.ball_detector = learned_ball_factory(config, hybrid, lazy=args.restage)
     return TrackerPipeline(config, imports, stages)
+
+
+def stroke_classifier_from(args: argparse.Namespace, config: TrackerConfig):
+    """The stroke classifier `--stroke-classifier` asks for (None means the rules).
+
+    Args:
+        args: Parsed arguments.
+        config: Supplies the stroke settings and the model registry entry.
+
+    Returns:
+        The classifier, or None for the rules. Without the flag, a missing
+        model falls back to the rules with a printed line; with it, the
+        error is raised.
+    """
+    from tracking import stroke_model
+
+    asked = getattr(args, "stroke_classifier", None)
+    choice = replace(config.stroke_model, classifier=asked or "hybrid")
+    classifier, why = stroke_model.classifier_for_run(
+        choice, config.strokes, config.models, explicit=asked is not None
+    )
+    if why:
+        print(why)
+    return classifier
 
 
 def setup_and_retraining_lines(tracking: dict) -> list[str]:
@@ -360,6 +506,12 @@ def setup_and_retraining_lines(tracking: dict) -> list[str]:
     retraining = tracking.get("retraining") or {}
     if retraining.get("recommended"):
         lines.append(f"Retraining suggested (informational): {retraining['note']}")
+    elif (retraining.get("measures") or {}).get("rally_frames") == 0:
+        # "Not weak" would claim a measurement that was never made.
+        lines.append(
+            "Retraining: not suggested by the conditions, but ball tracking could not be "
+            "judged - no rally was found in the tracked footage."
+        )
     elif retraining.get("compared", True):
         lines.append(
             "Retraining: not suggested - the footage is within the conditions the ball "
@@ -467,7 +619,15 @@ def main(argv: list[str] | None = None) -> int:
             progress=lambda progress: print(format_progress(progress), flush=True),
             **overrides,
         )
-    except (TrackingError, ValueError, OSError, video_stage.VideoError) as error:
+    except (
+        TrackingError,
+        ValueError,
+        OSError,
+        video_stage.VideoError,
+        models.ModelError,
+    ) as error:
+        # ModelError covers missing or mismatched weights (WeightsMissingError,
+        # WeightsChecksumError): something the user fixes, not a crash.
         parser.exit(2, f"error: {error}\n")
     print(f"Staged: {json_path}")
     record = load_pending(json_path)

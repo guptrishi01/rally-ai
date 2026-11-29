@@ -22,8 +22,10 @@ from typing import Callable
 from ai.client import AnthropicClientLike
 
 from . import (
+    corrections,
     db,
     footage,
+    games_review,
     load,
     quality_check,
     reconstruct,
@@ -41,6 +43,29 @@ from .review_resolve import ResolutionConfig
 from .transform import transform
 
 logger = logging.getLogger(__name__)
+
+
+def _parse_final_score(final_score: str | None) -> tuple:
+    """The uploader's final score as `rules.EnteredSet`s; () when none was given.
+
+    Args:
+        final_score: E.g. "7-6(2), 6-2", host's games first.
+
+    Returns:
+        One entered set per set.
+
+    Raises:
+        ValueError: If it cannot be read.
+    """
+    if not final_score or not final_score.strip():
+        return ()
+    # Imported here: the tracker package is needed only when a score is given.
+    from tracking.rules import parse_score
+
+    try:
+        return parse_score(final_score)
+    except ValueError as exc:
+        raise ValueError(f"Final score: {exc}") from exc
 
 
 class SwingVisionImportPipeline:
@@ -70,6 +95,8 @@ class SwingVisionImportPipeline:
         result: str,
         first_server_by_set: dict[int, str] | None = None,
         tracked_identity: str | None = None,
+        replace_reviewed: bool = False,
+        final_score: str | None = None,
         **match_overrides: object,
     ) -> Path:
         """Parses a SwingVision export and stages it for review.
@@ -85,6 +112,13 @@ class SwingVisionImportPipeline:
             tracked_identity: Optional self-reported name of "who I am in
                 this recording", cross-checked against the Settings sheet's
                 host name; see quality_check.check_tracked_identity.
+            replace_reviewed: Overwrite the staged file even when it
+                carries review decisions (never when it is already loaded).
+            final_score: The match's final score as the uploader wrote it
+                ("7-6(2), 6-2", host's games first; `rules.parse_score`),
+                or None. For a Shots reconstruction it is the score the
+                "Games & sets" review step checks the games against,
+                ahead of the Sets sheet.
             **match_overrides: Additional MatchRecord fields (e.g.
                 energy_rating, pros, cons, location).
 
@@ -94,8 +128,12 @@ class SwingVisionImportPipeline:
         Raises:
             ValueError: If the Points sheet is empty (no Pro rollup) and
                 there's also no Settings sheet to identify the tracked
-                player for Shots-based reconstruction.
+                player for Shots-based reconstruction, or final_score
+                cannot be read.
+            review.ReviewInProgressError: If staging would overwrite a
+                reviewed or already-loaded match (see guard_overwrite).
         """
+        entered = _parse_final_score(final_score)
         raw = self._parser.parse(xlsx_path)
 
         reconstruction = None
@@ -123,7 +161,11 @@ class SwingVisionImportPipeline:
             )
             # reconstruct_all logs its own skipped/excluded warnings; no need
             # to re-log here.
-            reconstruction = reconstruct.reconstruct_all(raw.shots, raw.settings.host_name)
+            # Game boundaries from changes of server, seen rather than
+            # replayed from guessed winners (2026-11-27 owner decision).
+            reconstruction = reconstruct.reconstruct_all(
+                raw.shots, raw.settings.host_name, boundaries="serve"
+            )
             shots_by_point = reconstruct.group_shots_by_point(raw.shots)
             shot_pattern_summary = reconstruct.build_shot_pattern_summary(
                 reconstruction.points, shots_by_point
@@ -135,13 +177,22 @@ class SwingVisionImportPipeline:
                 source_file=str(xlsx_path),
                 sets=reconstruction.sets,
                 shot_pattern_summary=shot_pattern_summary,
+                games_review=games_review.new_block(
+                    games_review.build_target(
+                        [(row.games_won, row.games_lost) for row in raw.sets], entered
+                    )
+                ),
                 **match_overrides,
             )
+            # Sets cut at the score's game counts, so the staged numbering
+            # is what the "Games & sets" step shows.
+            games_review.rebuild(record)
 
         record.import_notes = self._build_import_notes(
             record, raw.sets, raw.settings, reconstruction, first_server_by_set, tracked_identity
         )
 
+        self.guard_overwrite(record, replace_reviewed)
         json_path = review.save_pending(record, self.config.pending_dir)
         flags = review.unresolved_flags(record)
         logger.info(
@@ -159,6 +210,8 @@ class SwingVisionImportPipeline:
         result: str,
         first_server_by_set: dict[int, str] | None = None,
         tracked_identity: str | None = None,
+        replace_reviewed: bool = False,
+        final_score: str | None = None,
         **match_overrides: object,
     ) -> Path:
         """Merges multiple exports of one interrupted match and stages it.
@@ -183,6 +236,9 @@ class SwingVisionImportPipeline:
             result: Match result, "W" or "L".
             first_server_by_set: See ingest().
             tracked_identity: See ingest().
+            replace_reviewed: See ingest().
+            final_score: See ingest(). The only score a merged match can
+                be checked against: no single file's Sets sheet covers it.
             **match_overrides: Additional MatchRecord fields.
 
         Returns:
@@ -196,6 +252,7 @@ class SwingVisionImportPipeline:
         """
         if len(xlsx_paths) < 2:
             raise ValueError("ingest_multi_part needs at least 2 files - use ingest() for one.")
+        entered = _parse_final_score(final_score)
 
         raw_exports = [self._parser.parse(p) for p in xlsx_paths]
         for path, raw in zip(xlsx_paths, raw_exports, strict=True):
@@ -216,7 +273,7 @@ class SwingVisionImportPipeline:
             len(xlsx_paths), date, opponent,
         )
         merged_shots = reconstruct.merge_shots([raw.shots for raw in raw_exports])
-        reconstruction = reconstruct.reconstruct_all(merged_shots, host_name)
+        reconstruction = reconstruct.reconstruct_all(merged_shots, host_name, boundaries="serve")
         shots_by_point = reconstruct.group_shots_by_point(merged_shots)
         shot_pattern_summary = reconstruct.build_shot_pattern_summary(
             reconstruction.points, shots_by_point
@@ -228,8 +285,10 @@ class SwingVisionImportPipeline:
             source_files=[str(p) for p in xlsx_paths],
             sets=reconstruction.sets,
             shot_pattern_summary=shot_pattern_summary,
+            games_review=games_review.new_block(games_review.build_target(None, entered)),
             **match_overrides,
         )
+        games_review.rebuild(record)
         record.import_notes = self._build_import_notes(
             record,
             raw_sets=[],  # no single file's Sets-sheet summary is a valid reference here
@@ -243,6 +302,7 @@ class SwingVisionImportPipeline:
             "at a file boundary (no shot data exists there to check)."
         )
 
+        self.guard_overwrite(record, replace_reviewed)
         json_path = review.save_pending(record, self.config.pending_dir)
         flags = review.unresolved_flags(record)
         logger.info(
@@ -250,6 +310,48 @@ class SwingVisionImportPipeline:
             date, opponent, json_path, len(flags),
         )
         return json_path
+
+    def staged_name(self, record: MatchRecord) -> str:
+        """The pending filename a record will be saved under.
+
+        Args:
+            record: The record about to be staged.
+
+        Returns:
+            Its own pending_name if it has one, else the name
+            review.allocate_pending_name would give it now.
+        """
+        return record.pending_name or review.allocate_pending_name(
+            record, self.config.pending_dir
+        )
+
+    def guard_overwrite(self, record: MatchRecord, replace_reviewed: bool) -> None:
+        """Refuses to stage over a reviewed or already-loaded match.
+
+        Re-staging the same export lands on the same file by design; that
+        must not quietly reset a person's confirmations to the guesses.
+
+        Args:
+            record: The record about to be staged.
+            replace_reviewed: Allow overwriting review decisions (a loaded
+                match is still refused).
+
+        Raises:
+            review.ReviewInProgressError: If the target file would lose
+                review decisions or is already loaded.
+        """
+        path = self.config.pending_dir / self.staged_name(record)
+        if not path.exists():
+            return
+        try:
+            existing = review.load_pending(path)
+        except (OSError, ValueError):
+            return
+        lost = review.review_progress(existing)
+        if lost is None:
+            return
+        if existing.loaded_match_id is not None or not replace_reviewed:
+            raise review.ReviewInProgressError(lost)
 
     def _build_import_notes(
         self,
@@ -293,13 +395,31 @@ class SwingVisionImportPipeline:
                     "points of their own (same server, same side, first serve not in): "
                     f"point(s) {reconstruction.merged_fault_points}"
                 )
+            if reconstruction.folded_across_gaps:
+                notes.append(
+                    f"{len(reconstruction.folded_across_gaps)} empty point number(s) "
+                    f"{reconstruction.folded_across_gaps} sat between a fault and its second "
+                    "serve - same server, same side, close together in time - and were taken "
+                    "as numbers SwingVision skipped, not as lost points."
+                )
             if reconstruction.excluded_points:
                 notes.append(
                     f"{len(reconstruction.excluded_points)} point(s) were excluded as "
                     f"non-match activity (e.g. a fed ball between points): "
                     f"{reconstruction.excluded_points}"
                 )
-        notes.extend(quality_check.check_score_against_sets_sheet(record.sets, raw_sets))
+        if reconstruction is None and record.tracking is None:
+            # Said, not hidden: the stored False is a default, not a reading.
+            notes.append(
+                "SwingVision's point rollup has no net-approach column, so every point "
+                "is staged as no net approach - that is unknown, not observed."
+            )
+        if games_review.applies(record):
+            # The games-and-sets view already compares each set with the
+            # score (sheet or entered) and says what to do about it.
+            notes.extend(games_review.summary_notes(record))
+        else:
+            notes.extend(quality_check.check_score_against_sets_sheet(record.sets, raw_sets))
         notes.extend(quality_check.check_serve_order(record.sets, first_server_by_set))
         notes.extend(quality_check.check_tracked_identity(settings, tracked_identity))
         notes.extend(
@@ -357,6 +477,20 @@ class SwingVisionImportPipeline:
             on disk to pack (already archived, or a record with none), or
             was staged by the independent tracker from a video.
         """
+        # Under the file's lock: the record is loaded, changed and saved
+        # whole, which must not interleave with another writer.
+        with review.pending_lock(json_path):
+            return self._archive_sources(json_path)
+
+    def _archive_sources(self, json_path: Path) -> Path | None:
+        """archive_sources' body, run with the file's lock held.
+
+        Args:
+            json_path: Path to the pending JSON written by ingest().
+
+        Returns:
+            See archive_sources.
+        """
         record = review.load_pending(json_path)
         if record.source_archive:
             return Path(record.source_archive)
@@ -387,7 +521,7 @@ class SwingVisionImportPipeline:
         record.source_archive = str(archive_path)
         record.source_files = [source.name for source in sources]
         record.source_file = None
-        review.save_pending(record, self.config.pending_dir)
+        self._save_at(record, json_path)
         logger.info(
             "Archived %d export(s) into %s", len(sources), archive_path.name
         )
@@ -452,6 +586,7 @@ class SwingVisionImportPipeline:
         # future -> point map, never by completion order, and a point that
         # fails still fails alone.
         suggested_count = 0
+        updates: dict[tuple[int, int, int], Callable] = {}
         workers = max(1, min(self.config.suggestion_workers, len(targets) or 1))
         with ThreadPoolExecutor(max_workers=workers) as executor:
             futures = {
@@ -477,13 +612,27 @@ class SwingVisionImportPipeline:
                         point.point_number,
                     )
                     continue
-                point.ai_suggested_point_end_type = suggestion.point_end_type
-                point.ai_suggestion_reasoning = suggestion.reasoning
+                updates[review.point_key(set_record.set_number, point)] = (
+                    lambda p, s=suggestion: self._apply_suggestion(p, s)
+                )
                 suggested_count += 1
 
-        review.save_pending(record, self.config.pending_dir)
+        # Written onto the file as it is now, not over it: the reviewer may
+        # have confirmed points while the calls were running.
+        record = self._merge_points(json_path, updates)
         logger.info("Generated %d suggestion(s) for %s", suggested_count, json_path)
         return record
+
+    @staticmethod
+    def _apply_suggestion(point, suggestion) -> None:
+        """Attaches one Claude suggestion to a point, leaving its flag alone.
+
+        Args:
+            point: The flagged point.
+            suggestion: review_assist's suggestion for it.
+        """
+        point.ai_suggested_point_end_type = suggestion.point_end_type
+        point.ai_suggestion_reasoning = suggestion.reasoning
 
     def verify_footage(
         self,
@@ -762,6 +911,11 @@ class SwingVisionImportPipeline:
         # attach through an explicit future -> point map, never completion
         # order, and results are tallied here on the main thread rather
         # than in the workers.
+        # Results waiting to be written: point key -> how to record them on
+        # a fresh copy of that point. Never applied to `record` itself,
+        # which was loaded before the run and goes stale the moment the
+        # reviewer confirms anything meanwhile (see _merge_points).
+        pending: dict[tuple[int, int, int], Callable] = {}
         workers = max(1, min(config.workers, len(targets)))
         with ThreadPoolExecutor(max_workers=workers) as executor:
             if condensed:
@@ -802,10 +956,12 @@ class SwingVisionImportPipeline:
                                 if location is not None
                                 else "no shot sequence to search by"
                             )
-                            self._apply_not_in_footage(
-                                point,
-                                "rally not found in the condensed export's window - "
-                                + reason,
+                            pending[review.point_key(set_record.set_number, point)] = (
+                                lambda p, why=reason: self._apply_not_in_footage(
+                                    p,
+                                    "rally not found in the condensed export's window - "
+                                    + why,
+                                )
                             )
                             summary.not_in_footage += 1
                             summary.usd = footage.actual_cost(
@@ -814,7 +970,7 @@ class SwingVisionImportPipeline:
                                 config.model,
                             )
                             if done % 10 == 0:
-                                review.save_pending(record, self.config.pending_dir)
+                                self._merge_points(json_path, pending)
                             if progress is not None:
                                 progress(summary)
                             continue
@@ -832,7 +988,9 @@ class SwingVisionImportPipeline:
                         summary.output_tokens += second.output_tokens
                         if outcome == "agrees":
                             summary.corroborated += 1
-                    self._apply_verdict(point, verdict, outcome, second)
+                    pending[review.point_key(set_record.set_number, point)] = (
+                        lambda p, v=verdict, o=outcome, s=second: self._apply_verdict(p, v, o, s)
+                    )
                     summary.checked += 1
                     summary.input_tokens += verdict.input_tokens
                     summary.output_tokens += verdict.output_tokens
@@ -851,7 +1009,7 @@ class SwingVisionImportPipeline:
                 # Save as we go: a run costs real money, and losing it to a
                 # crash at point 170 of 180 would mean paying for it twice.
                 if done % 10 == 0:
-                    review.save_pending(record, self.config.pending_dir)
+                    self._merge_points(json_path, pending)
                 if progress is not None:
                     progress(summary)
 
@@ -865,7 +1023,7 @@ class SwingVisionImportPipeline:
                 "different server than the export recorded - this footage may not line up "
                 "with this export. Treat the results with suspicion."
             )
-        review.save_pending(record, self.config.pending_dir)
+        self._merge_points(json_path, pending)
         logger.info(
             "Footage check on %s: %d/%d points played; %d agreed, %d disagreed, "
             "%d inconclusive, %d not in footage, %d failed ($%.2f)",
@@ -880,6 +1038,59 @@ class SwingVisionImportPipeline:
             summary.usd,
         )
         return summary
+
+    def _merge_points(
+        self,
+        json_path: Path,
+        updates: dict[tuple[int, int, int], Callable],
+    ) -> MatchRecord:
+        """Writes a background run's per-point results onto the file as it is now.
+
+        A footage check or a suggestion run loads the record once and works
+        for minutes; meanwhile the reviewer keeps confirming points. Saving
+        the run's own stale copy would put the sheet's guess back over a
+        person's answer. Instead, under the file's lock, the record is
+        loaded fresh and only the run's own points are touched - and never
+        one that has been settled since: a human confirmation, or any flag
+        already cleared, always wins.
+
+        Args:
+            json_path: The pending JSON file.
+            updates: Point key (review.point_key) -> a function that records
+                the run's result on that point. Emptied once written.
+
+        Returns:
+            The fresh record as saved.
+        """
+        with review.pending_lock(json_path):
+            fresh = review.load_pending(json_path)
+            for set_record in fresh.sets:
+                for point in set_record.points:
+                    apply = updates.get(review.point_key(set_record.set_number, point))
+                    if apply is None:
+                        continue
+                    settled = point.confirmed_by == "human" or (
+                        not point.needs_review and point.point_won is not None
+                    )
+                    if not settled:
+                        apply(point)
+            self._save_at(fresh, json_path)
+        updates.clear()
+        return fresh
+
+    @staticmethod
+    def _save_at(record: MatchRecord, json_path: Path) -> Path:
+        """Saves a record back to exactly the file it was loaded from.
+
+        Args:
+            record: The record to save.
+            json_path: The file it came from - the one its lock guards.
+
+        Returns:
+            The path written.
+        """
+        record.pending_name = json_path.name
+        return review.save_pending(record, json_path.parent)
 
     @staticmethod
     def _apply_verdict(
@@ -996,7 +1207,7 @@ class SwingVisionImportPipeline:
         shots_by_point = self.shots_by_point(record) or {}
         resolution_config = resolution_config or ResolutionConfig()
 
-        resolved_count = 0
+        resolved: dict[tuple[int, int, int], review_resolve.PointResolution | None] = {}
         for set_record in record.sets:
             for point in set_record.points:
                 if not point.review_answer:
@@ -1017,23 +1228,50 @@ class SwingVisionImportPipeline:
                         point.game_number,
                         point.point_number,
                     )
+                    # The answer this parse was for has been edited or could
+                    # not be read: an older parse must not be applied in its
+                    # place, so it is cleared.
+                    resolved[review.point_key(set_record.set_number, point)] = None
                     continue
-                point.resolved_point_end_type = resolution.point_end_type
-                point.resolved_point_won = resolution.point_won
-                point.resolved_net_approach = resolution.net_approach
-                point.resolution_reasoning = resolution.reasoning
-                resolved_count += 1
+                resolved[review.point_key(set_record.set_number, point)] = resolution
 
-        review.save_pending(record, self.config.pending_dir)
-        logger.info("Parsed %d review answer(s) for %s", resolved_count, json_path)
+        # Written onto the file as it is now (the calls above take a while),
+        # touching only the resolved_* fields of the points just parsed.
+        with review.pending_lock(json_path):
+            record = review.load_pending(json_path)
+            for set_record in record.sets:
+                for point in set_record.points:
+                    key = review.point_key(set_record.set_number, point)
+                    if key not in resolved:
+                        continue
+                    resolution = resolved[key]
+                    if resolution is None:
+                        point.resolved_point_end_type = None
+                        point.resolved_point_won = None
+                        point.resolved_net_approach = None
+                        point.resolution_reasoning = None
+                        continue
+                    point.resolved_point_end_type = resolution.point_end_type
+                    point.resolved_point_won = resolution.point_won
+                    point.resolved_net_approach = resolution.net_approach
+                    point.resolution_reasoning = resolution.reasoning
+            self._save_at(record, json_path)
+        logger.info(
+            "Parsed %d review answer(s) for %s",
+            sum(r is not None for r in resolved.values()),
+            json_path,
+        )
         return record
 
     def apply_resolutions(self, json_path: Path) -> MatchRecord:
         """Applies every point's parsed resolution and clears needs_review for it.
 
         The explicit human checkpoint resolve() defers to: only points
-        with a resolved_point_end_type (i.e. resolve() successfully parsed
-        their review_answer) are touched. A point whose review_answer
+        still flagged, not confirmed by anyone since, with a
+        resolved_point_end_type (resolve() successfully parsed their
+        review_answer) are touched; each is validated like a direct
+        confirmation (review.apply_outcome) and marked confirmed_by
+        "human". A point whose review_answer
         failed to parse, or was never written, is untouched and stays
         needs_review=True — finalize() will keep refusing the match until
         it's addressed some other way (a corrected review_answer + another
@@ -1047,20 +1285,50 @@ class SwingVisionImportPipeline:
             cleared for every point that had one. Also re-saved to the
             same pending JSON path.
         """
-        record = review.load_pending(json_path)
-        applied_count = 0
-        for set_record in record.sets:
-            for point in set_record.points:
-                if point.resolved_point_end_type is None:
-                    continue
-                point.point_end_type = point.resolved_point_end_type
-                point.point_won = bool(point.resolved_point_won)
-                if point.resolved_net_approach is not None:
-                    point.net_approach = point.resolved_net_approach
-                point.needs_review = False
-                applied_count += 1
-
-        review.save_pending(record, self.config.pending_dir)
+        with review.pending_lock(json_path):
+            record = review.load_pending(json_path)
+            applied_count = 0
+            for set_record in record.sets:
+                for point in set_record.points:
+                    if point.resolved_point_end_type is None:
+                        continue
+                    # Only a point still waiting on a decision: one confirmed
+                    # since (in the browser, or by the footage) keeps that
+                    # later decision, and the stale parse is dropped.
+                    if not point.needs_review or point.confirmed_by is not None:
+                        logger.info(
+                            "Skipped a stale resolution for set %d game %d point %d: "
+                            "the point was settled after it was parsed",
+                            set_record.set_number,
+                            point.game_number,
+                            point.point_number,
+                        )
+                        continue
+                    won = point.resolved_point_won
+                    try:
+                        if not isinstance(won, bool):
+                            raise review.ConfirmationError("the parsed winner is missing")
+                        review.apply_outcome(
+                            point,
+                            point.resolved_point_end_type,
+                            won,
+                            point.resolved_net_approach
+                            if point.resolved_net_approach is not None
+                            else point.net_approach,
+                        )
+                    except review.ConfirmationError:
+                        logger.exception(
+                            "Resolution for set %d game %d point %d is inconsistent; "
+                            "the point stays flagged",
+                            set_record.set_number,
+                            point.game_number,
+                            point.point_number,
+                        )
+                        continue
+                    # The person's own answer, parsed: a human decision.
+                    point.confirmed_by = "human"
+                    applied_count += 1
+            self._save_at(record, json_path)
         logger.info("Applied %d resolution(s) for %s", applied_count, json_path)
         return record
 
@@ -1101,18 +1369,78 @@ class SwingVisionImportPipeline:
         Raises:
             review.ConfirmationError: See review.confirm_point.
         """
-        record = review.load_pending(json_path)
-        review.confirm_point(
-            record,
-            set_number=set_number,
-            game_number=game_number,
-            point_number=point_number,
-            point_end_type=point_end_type,
-            point_won=point_won,
-            net_approach=net_approach,
-        )
-        review.save_pending(record, self.config.pending_dir)
+        with review.pending_lock(json_path):
+            record = review.load_pending(json_path)
+            review.confirm_point(
+                record,
+                set_number=set_number,
+                game_number=game_number,
+                point_number=point_number,
+                point_end_type=point_end_type,
+                point_won=point_won,
+                net_approach=net_approach,
+            )
+            self._save_at(record, json_path)
         return record
+
+    def decide_games(self, json_path: Path, action: dict) -> MatchRecord:
+        """Records one "Games & sets" decision on a staged match and saves it.
+
+        Args:
+            json_path: Path to the pending JSON file.
+            action: See games_review.apply_action.
+
+        Returns:
+            The updated record, re-saved to the same file.
+
+        Raises:
+            games_review.GamesReviewError: If the decision is invalid.
+        """
+        with review.pending_lock(json_path):
+            record = review.load_pending(json_path)
+            games_review.apply_action(record, action)
+            self._save_at(record, json_path)
+        return record
+
+    def correct_shots(
+        self,
+        json_path: Path,
+        source_point_number: int,
+        operations: list[dict],
+        *,
+        by: str,
+        reason: str | None = None,
+    ) -> corrections.CorrectionResult:
+        """Applies event corrections to one tracked point and re-saves.
+
+        A thin wrapper over corrections.correct_shots(): the tracker's own
+        rows are kept, every change is audited, the point's derived fields
+        are regenerated, and needs_review is never cleared.
+
+        Args:
+            json_path: Path to a pending JSON file staged by the tracker.
+            source_point_number: The point's tracker attempt number.
+            operations: The corrections (see corrections.correct_shots).
+            by: Who made them.
+            reason: Why, optionally.
+
+        Returns:
+            What the corrections did. The record is re-saved only when
+            every correction applied.
+
+        Raises:
+            corrections.CorrectionError: See corrections.correct_shots.
+        """
+        # Same per-file lock and atomic save as every other read-modify-write
+        # of a pending file, so a correction cannot race a confirmation or a
+        # footage verdict and silently undo it (or be undone by it).
+        with review.pending_lock(json_path):
+            record = review.load_pending(json_path)
+            result = corrections.correct_shots(
+                record, source_point_number, operations, by=by, reason=reason
+            )
+            self._save_at(record, json_path)
+        return result
 
     def finalize(self, json_path: Path) -> int:
         """Loads a staged match and writes it to SQL if fully reviewed.
@@ -1129,11 +1457,21 @@ class SwingVisionImportPipeline:
             UnresolvedReviewError: If any point still needs review.
             ValueError: If this match is already loaded.
         """
-        record = review.load_pending(json_path)
-        connection = db.get_connection(self.config.db_path, self.config.schema_path)
-        try:
-            match_id = load.finalize_and_load(connection, record)
-        finally:
-            connection.close()
+        with review.pending_lock(json_path):
+            record = review.load_pending(json_path)
+            claimed = review.claimed_match_ids(json_path.parent, excluding=json_path.name)
+            connection = db.get_connection(self.config.db_path, self.config.schema_path)
+            try:
+                match_id = load.finalize_and_load(
+                    connection, record, claimed_elsewhere=frozenset(claimed)
+                )
+            finally:
+                connection.close()
+            # Remembered on the staged file itself: it is what says this
+            # file is loaded (not its date and opponent, which another
+            # match can share) and where its footage lives.
+            record = review.load_pending(json_path)
+            record.loaded_match_id = match_id
+            self._save_at(record, json_path)
         logger.info("Loaded match_id=%d (%s vs %s)", match_id, record.date, record.opponent)
         return match_id

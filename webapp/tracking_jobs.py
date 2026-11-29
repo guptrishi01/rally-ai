@@ -49,6 +49,8 @@ TRACK_SCRIPT = _REPO_ROOT / "scripts" / "track_match.py"
 MAX_RUNNING = 1
 
 _LOG_TAIL_BYTES = 4096
+# Two readings of one process's creation time agree to well within this.
+_SAME_PROCESS_SECONDS = 2.0
 # Written into the log before every launch, so an error from an earlier
 # attempt is never reported against the current one.
 _LAUNCH_MARKER = "=== rally-ai: tracking launch"
@@ -132,6 +134,50 @@ def pid_alive(pid: int) -> bool:
     return True  # pragma: no cover
 
 
+def process_started(pid: int) -> float | None:
+    """When the process now holding a pid was created, as a Unix time.
+
+    The tell for a pid reused by an unrelated process after the tracker
+    died: the creation time no longer matches the one recorded at launch.
+
+    Args:
+        pid: The process id.
+
+    Returns:
+        Seconds since the epoch, or None when it cannot be read.
+    """
+    if pid <= 0:
+        return None
+    if sys.platform == "win32":  # pragma: no cover - exercised on Windows only
+        import ctypes
+        from ctypes import wintypes
+
+        kernel32 = ctypes.windll.kernel32
+        handle = kernel32.OpenProcess(0x1000, False, pid)  # QUERY_LIMITED_INFORMATION
+        if not handle:
+            return None
+        try:
+            times = [wintypes.FILETIME() for _ in range(4)]
+            if not kernel32.GetProcessTimes(handle, *(ctypes.byref(t) for t in times)):
+                return None
+            created = (times[0].dwHighDateTime << 32) | times[0].dwLowDateTime
+            # FILETIME counts 100ns intervals since 1601-01-01.
+            return created / 1e7 - 11644473600.0
+        finally:
+            kernel32.CloseHandle(handle)
+    try:  # pragma: no cover - exercised on POSIX only
+        stat = Path(f"/proc/{pid}/stat").read_text()
+        ticks = int(stat.rsplit(")", 1)[1].split()[19])
+        boot = next(
+            float(line.split()[1])
+            for line in Path("/proc/stat").read_text().splitlines()
+            if line.startswith("btime")
+        )
+        return boot + ticks / os.sysconf("SC_CLK_TCK")
+    except (OSError, ValueError, IndexError, StopIteration):  # pragma: no cover
+        return None
+
+
 class SubprocessLauncher:
     """Starts `scripts/track_match.py` as a detached child process.
 
@@ -173,6 +219,10 @@ class SubprocessLauncher:
     def is_alive(self, pid: int) -> bool:
         """Whether the pid is running (see `pid_alive`)."""
         return pid_alive(pid)
+
+    def started_at(self, pid: int) -> float | None:
+        """When the process holding the pid was created (see `process_started`)."""
+        return process_started(pid)
 
 
 @dataclass
@@ -242,11 +292,25 @@ class TrackingJobs:
         os.replace(temporary, path)
 
     def _alive(self, record: dict) -> bool:
-        """Whether the job's process is running."""
+        """Whether the job's process is running.
+
+        For a process this server did not start (it restarted since), a
+        running pid is not enough: once the tracker has exited, the pid
+        can be handed to an unrelated process, which would hold the job -
+        and every other job - as "running" for ever. The process's
+        creation time, recorded at launch, must match too.
+        """
         process = self._processes.get(record["json_filename"])
         if process is not None and process.pid == record.get("pid"):
             return process.poll() is None
-        return bool(record.get("pid")) and self.launcher.is_alive(int(record["pid"]))
+        if not record.get("pid") or not self.launcher.is_alive(int(record["pid"])):
+            return False
+        started_at = getattr(self.launcher, "started_at", None)
+        recorded = record.get("process_started")
+        if started_at is None or recorded is None:
+            return True
+        now = started_at(int(record["pid"]))
+        return now is None or abs(now - float(recorded)) <= _SAME_PROCESS_SECONDS
 
     def _exit_code(self, record: dict) -> int | None:
         """The exit code of a process this server started, when it has one."""
@@ -362,6 +426,8 @@ class TrackingJobs:
         self._processes[json_filename] = process
         record["pid"] = process.pid
         record["started_at"] = self.clock()
+        started_at = getattr(self.launcher, "started_at", None)
+        record["process_started"] = None if started_at is None else started_at(process.pid)
         self._write_record(record)
         logger.info("Started tracking for %s (pid %s)", json_filename, process.pid)
 

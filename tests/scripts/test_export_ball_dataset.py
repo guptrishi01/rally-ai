@@ -133,3 +133,70 @@ def test_all_frames_can_be_written_or_none(tmp_path):
         yield VideoFrame(99.0, np.zeros((4, 4, 3), dtype=np.uint8))
 
     assert export.write_frames(tmp_path / "v.mp4", rows, tmp_path, "all", reader) == 10
+
+
+def _human_labels(tmp_path, split):
+    """A benchmark label file with one seen ball and one "not visible"."""
+    common = {"source": "labeller", "by": "me", "at": "2026-11-27T10:00:00+00:00"}
+    data = {
+        "format": "rally-ai-benchmark-labels",
+        "version": 1,
+        "split": split,
+        "match": {"key": "2026-08-21_Opp", "video": {}},
+        "created": common["at"],
+        "updated": common["at"],
+        "samples": [],
+        "ball": [
+            {**common, "sample": "b1", "frame": 50, "pts": 5.0, "visibility": "visible",
+             "x": 30.0, "y": 31.0},
+            {**common, "sample": "b2", "frame": 52, "pts": 5.2, "visibility": "not_visible",
+             "x": None, "y": None},
+        ],
+        "events": [],
+        "windows": [],
+        "points": [],
+    }
+    path = tmp_path / f"{split}.labels.json"
+    path.write_text(json.dumps(data), encoding="utf-8")
+    return path
+
+
+def test_human_benchmark_labels_outrank_the_trackers_and_test_labels_never_train(
+    tmp_path, capsys
+):
+    store = CheckpointStore(tmp_path / "work")
+    store.save_chunk(_chunk(0, _ball(5.0), last=True))
+    staged = _stage(tmp_path, tmp_path / "work")
+    out = tmp_path / "out"
+    refused = export.main(
+        [str(staged), str(out), "--frames", "none", "--human-labels",
+         str(_human_labels(tmp_path, "test"))]
+    )
+    assert refused == 2
+    assert "test set" in capsys.readouterr().err
+    args = [str(staged), str(out), "--frames", "none", "--tracknet-csv"]
+    assert export.main([*args, "--human-labels", str(_human_labels(tmp_path, "train"))]) == 0
+    rows = {r.frame: r for r in dataset.read_labels(out / "labels.csv")}
+    assert (rows[50].label_source, rows[50].x) == ("human", 30.0)
+    assert (rows[52].label_source, rows[52].visibility) == ("human", 0)  # a real negative
+    assert rows[51].label_source == "tracker-measured"
+    assert (out / "human_tracknet.csv").read_text(encoding="utf-8").splitlines() == [
+        "Frame,Visibility,X,Y",
+        "50,1,30.00,31.00",
+        "52,0,,",
+    ]
+
+
+def test_a_persons_not_visible_frames_get_images_too(tmp_path):
+    rows = [
+        dataset.LabelRow("p1", 1, 5.0, "frames/p1/0000001.jpg", 0, None, None, dataset.HUMAN,
+                         None, 1, False, "train"),
+        dataset.LabelRow("p1", 2, 5.1, "frames/p1/0000002.jpg", -1, None, None,
+                         dataset.UNLABELLED, None, 1, False, "train"),
+    ]
+
+    def reader(_video, start, end):
+        for pts in (5.0, 5.1):
+            yield VideoFrame(pts, np.zeros((4, 4, 3), dtype=np.uint8))
+
+    assert export.write_frames(tmp_path / "v.mp4", rows, tmp_path, "labelled", reader) == 1

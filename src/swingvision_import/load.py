@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import sqlite3
 
+from . import games_review
 from .records import MatchRecord
 from .review import retally_sets, unresolved_flags
 
@@ -33,24 +34,76 @@ class UnresolvedReviewError(ValueError):
         self.flags = flags
 
 
-def _already_loaded(cursor: sqlite3.Cursor, record: MatchRecord) -> bool:
-    """Checks whether a match with this date/opponent is already loaded.
+class UnresolvedGamesError(UnresolvedReviewError):
+    """Raised when a reconstruction's games and sets do not add up yet.
+
+    The "Games & sets" review step (games_review.py) lists each open
+    discrepancy - an unfinished game, a game served by both players, a
+    set whose games do not add up to its score - and finalize refuses
+    until each is resolved, exactly as it refuses an unconfirmed point.
+    """
+
+    def __init__(self, flags: list[str]) -> None:
+        """Initializes the error.
+
+        Args:
+            flags: One sentence per open discrepancy.
+        """
+        ValueError.__init__(
+            self,
+            "The match's games and sets do not add up yet (resolve them in the "
+            '"Games & sets" review step):\n' + "\n".join(flags),
+        )
+        self.flags = flags
+
+
+def _already_loaded(
+    cursor: sqlite3.Cursor, record: MatchRecord, claimed_elsewhere: frozenset[int]
+) -> bool:
+    """Checks whether this staged match is already in the database.
+
+    A record that remembers loading (loaded_match_id) is loaded. Otherwise
+    a match row with the same date and opponent counts - unless another
+    staged file has already claimed that row as its own: two different
+    matches can share a date and an opponent, and the second must not be
+    refused for the first one's row.
 
     Args:
         cursor: An open cursor on the target database.
         record: The match to check for.
+        claimed_elsewhere: match_ids other staged files say they became.
 
     Returns:
-        True if a match row with the same date and opponent already exists.
+        True if this match is already loaded.
     """
+    if record.loaded_match_id is not None:
+        return True
     cursor.execute(
-        "SELECT 1 FROM match WHERE date = ? AND opponent = ? LIMIT 1",
+        "SELECT match_id FROM match WHERE date = ? AND opponent = ?",
         (record.date, record.opponent),
     )
-    return cursor.fetchone() is not None
+    return any(row[0] not in claimed_elsewhere for row in cursor.fetchall())
 
 
-def finalize_and_load(connection: sqlite3.Connection, record: MatchRecord) -> int:
+def _ad_scoring(record: MatchRecord) -> bool:
+    """The match's game format, from the record or the tracker's stated one.
+
+    Args:
+        record: The match being loaded.
+
+    Returns:
+        False when either the record or its tracking block says no-ad.
+    """
+    stated = ((record.tracking or {}).get("scoring") or {}).get("ad_scoring", True)
+    return bool(record.ad_scoring) and bool(stated)
+
+
+def finalize_and_load(
+    connection: sqlite3.Connection,
+    record: MatchRecord,
+    *,
+    claimed_elsewhere: frozenset[int] = frozenset(),
+) -> int:
     """Writes a fully-reviewed match into match/set/point as one transaction.
 
     Refuses to write anything — not even a partial match — if any point
@@ -61,14 +114,18 @@ def finalize_and_load(connection: sqlite3.Connection, record: MatchRecord) -> in
         connection: An open SQLite connection with the schema applied.
         record: The match to load. Every point's needs_review must be
             False.
+        claimed_elsewhere: match_ids that other staged files became (see
+            review.claimed_match_ids), so a same-day, same-opponent match
+            is not mistaken for this one.
 
     Returns:
         The newly inserted match's match_id.
 
     Raises:
         UnresolvedReviewError: If any point still has needs_review=True.
-        ValueError: If a match with the same date and opponent is already
-            loaded.
+        UnresolvedGamesError: If a reconstruction's games and sets still
+            have an open discrepancy (games_review.unresolved).
+        ValueError: If this match is already loaded (see _already_loaded).
         sqlite3.IntegrityError: If a value violates the schema's
             constraints (e.g. an invalid point_end_type); the whole
             transaction is rolled back first.
@@ -76,20 +133,47 @@ def finalize_and_load(connection: sqlite3.Connection, record: MatchRecord) -> in
     flags = unresolved_flags(record)
     if flags:
         raise UnresolvedReviewError(flags)
-    # A tracked match staged its sets from the games whose winner it
-    # knew; now that every point has one, count them from the points.
+    open_games = games_review.unresolved(record)
+    if open_games:
+        raise UnresolvedGamesError(open_games)
+    # Games, sets and tallies were built from the guesses; rebuild them
+    # from the reviewed winners (see review.retally_sets).
     retally_sets(record)
+    numbers = [set_record.set_number for set_record in record.sets]
+    if len(numbers) > 3 or any(not 1 <= number <= 3 for number in numbers):
+        # A clear refusal instead of the schema's raw CHECK failure: a
+        # match has at most three sets here, so the replay has drifted.
+        raise ValueError(
+            f"This match comes out as {len(numbers)} set(s) ({numbers}) once its reviewed "
+            "points are counted; at most 3 can be stored. The game and set boundaries "
+            "need a person's look before it can be loaded."
+        )
+    for set_record in record.sets:
+        match_tiebreak = bool(set_record.points) and all(
+            point.is_tiebreak_game for point in set_record.points
+        )
+        games = len({point.game_number for point in set_record.points})
+        if not match_tiebreak and max(games, set_record.games_won + set_record.games_lost) > 13:
+            # No set has more than 13 games (7-6). More means sets were
+            # never split - a tracked match with no final score entered and
+            # no tiebreak to mark where one set ended.
+            raise ValueError(
+                f"Set {set_record.set_number} has {games} games; no set has more than 13. "
+                "Where its sets end is not known - enter the final score and stage it "
+                "again so they can be found."
+            )
 
     cursor = connection.cursor()
-    if _already_loaded(cursor, record):
+    if _already_loaded(cursor, record, frozenset(claimed_elsewhere)):
         raise ValueError(f"Match on {record.date} vs {record.opponent} is already loaded.")
 
     try:
         cursor.execute(
             """
             INSERT INTO match (date, opponent, result, match_type, location,
-                                energy_rating, mental_rating, pros, cons, notes)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                                energy_rating, mental_rating, pros, cons, notes,
+                                ad_scoring)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             (
                 record.date,
@@ -102,6 +186,7 @@ def finalize_and_load(connection: sqlite3.Connection, record: MatchRecord) -> in
                 record.pros,
                 record.cons,
                 record.notes,
+                _ad_scoring(record),
             ),
         )
         match_id = cursor.lastrowid

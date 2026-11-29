@@ -45,8 +45,10 @@ Honest limits
   choice can differ from what one long pass would have made. The overlap
   makes this rare; it is not impossible, and matched duplicates are
   counted (`StitchReport`) so how often edges disagreed is a number.
-* `discarded_kinks` is summed over chunks, overlap included, so it
-  slightly overcounts.
+* `discarded_kinks` counts each chunk's own stretch only when the
+  chunk recorded every discard; older checkpoints, and a chunk with more
+  discards than are kept, still sum over the overlap and slightly
+  overcount.
 """
 
 from __future__ import annotations
@@ -587,6 +589,11 @@ def _net_key(_net: NetEvent) -> str:
     return "net"
 
 
+# How far apart, in stitch tolerances, two chunks' copies of one event on
+# either side of an edge may be and still be paired (pass 3 below).
+_EDGE_SPREAD = 2.0
+
+
 def _stitch_kind(
     per_chunk: Sequence[Sequence],
     windows: Sequence[ChunkWindow],
@@ -618,14 +625,35 @@ def _stitch_kind(
             [e for e in per_chunk[side] if edge - margin <= e.pts < edge + margin]
             for side in (left, left + 1)
         ]
-        pairs = sorted(
-            (abs(one.pts - two.pts), i, j)
-            for i, one in enumerate(near[0])
-            for j, two in enumerate(near[1])
-            if key(one) == key(two) and abs(one.pts - two.pts) <= tolerance
-        )
+        # Three passes, strictest first; each only pairs what is left.
+        # 1. Same key, within the tolerance: the usual duplicate.
+        # 2. Any key, within half the tolerance: the same moment read with
+        #    a different side by each chunk - one event, not two.
+        # 3. Same key, one copy each side of the edge, further apart than
+        #    the tolerance but within `_EDGE_SPREAD` of it: each chunk timed
+        #    the event a little differently, so each copy sits in the
+        #    other chunk's stretch. Unpaired, both were dropped as
+        #    unowned (the event lost) or both kept (counted twice).
+        spread = min(margin, _EDGE_SPREAD * tolerance)
+        pairs = []
+        for rank, test in enumerate(
+            (
+                lambda one, two, d: key(one) == key(two) and d <= tolerance,
+                lambda one, two, d: d <= tolerance / 2,
+                lambda one, two, d: key(one) == key(two)
+                and d <= spread
+                and (one.pts - edge) * (two.pts - edge) < 0,
+            )
+        ):
+            pairs.extend(
+                (rank, abs(one.pts - two.pts), i, j)
+                for i, one in enumerate(near[0])
+                for j, two in enumerate(near[1])
+                if test(one, two, abs(one.pts - two.pts))
+            )
+        pairs.sort()
         used: tuple[set[int], set[int]] = (set(), set())
-        for _, i, j in pairs:
+        for _, _, i, j in pairs:
             if i in used[0] or j in used[1]:
                 continue
             used[0].add(i)

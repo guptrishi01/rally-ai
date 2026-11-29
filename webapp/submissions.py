@@ -416,14 +416,26 @@ class SubmissionStore:
         root: The directory holding one subdirectory per submission.
     """
 
-    def __init__(self, root: Path) -> None:
+    def __init__(
+        self,
+        root: Path,
+        *,
+        max_submission_bytes: int | None = None,
+        max_chunk_bytes: int | None = None,
+    ) -> None:
         """Builds a store over a directory, which need not exist yet.
 
         Args:
             root: Where submissions live (WebAppConfig.submissions_dir).
+            max_submission_bytes: The most every file of one submission
+                may declare together (WebAppConfig.max_content_length);
+                None for no cap.
+            max_chunk_bytes: The most one chunk may carry; None for no cap.
         """
         self.root = root
         self._lock = Lock()
+        self.max_submission_bytes = max_submission_bytes
+        self.max_chunk_bytes = max_chunk_bytes
 
     # --- paths ---------------------------------------------------------
 
@@ -578,7 +590,7 @@ class SubmissionStore:
     # --- chunks --------------------------------------------------------
 
     def write_chunk(
-        self, submission_id: str, slot: str, start: int, end: int, total: int, data: bytes
+        self, submission_id: str, slot: str, start: int, end: int, total: int, data
     ) -> ChunkResult:
         """Writes one chunk of one slot at its byte offset.
 
@@ -592,24 +604,32 @@ class SubmissionStore:
             start: First byte offset, inclusive.
             end: Last byte offset, inclusive.
             total: The whole file's size, from Content-Range.
-            data: The chunk's bytes.
+            data: The chunk's bytes, or a binary stream holding exactly
+                them (a request body), which is copied to disk in pieces
+                rather than read into memory whole.
 
         Returns:
             The slot's progress, and whether this chunk was a duplicate.
 
         Raises:
             SubmissionError: If the submission or slot name is unusable,
-                or the body's length disagrees with the declared range.
+                the body's length disagrees with the declared range, or a
+                cap (chunk size, the submission's total) would be passed.
             SubmissionConflict: If the slot's total size changed between
                 chunks, or the submission has already been staged.
         """
-        if len(data) != end - start + 1:
+        length = end - start + 1
+        if isinstance(data, (bytes, bytearray)) and len(data) != length:
             raise SubmissionError(
-                f"Chunk is {len(data)} bytes but Content-Range declares {end - start + 1}."
+                f"Chunk is {len(data)} bytes but Content-Range declares {length}."
             )
         if end >= total or end < start or total <= 0:
             raise SubmissionError(
                 f"Content-Range {start}-{end}/{total} reaches past the file's size."
+            )
+        if self.max_chunk_bytes is not None and length > self.max_chunk_bytes:
+            raise SubmissionError(
+                f"A chunk may carry at most {self.max_chunk_bytes} bytes; this one is {length}."
             )
         name = safe_slot(slot)
         with self._lock:
@@ -622,6 +642,14 @@ class SubmissionStore:
                 )
             state = submission.slots.get(name)
             if state is None:
+                declared = total + sum(s.total_bytes for s in submission.slots.values())
+                if self.max_submission_bytes is not None and declared > self.max_submission_bytes:
+                    # Declared sizes are what a sparse write would grow the
+                    # file to, so they are what has to stay within the cap.
+                    raise SubmissionError(
+                        f"This submission's files would total {declared} bytes; the limit "
+                        f"is {self.max_submission_bytes}."
+                    )
                 state = SlotState(slot=name, total_bytes=total)
                 submission.slots[name] = state
             elif state.total_bytes != total:
@@ -637,7 +665,11 @@ class SubmissionStore:
                 path.parent.mkdir(parents=True, exist_ok=True)
                 with open(path, "r+b" if path.exists() else "wb") as handle:
                     handle.seek(start)
-                    handle.write(data)
+                    written = _copy_chunk(data, handle, length)
+                if written != length:
+                    raise SubmissionError(
+                        f"Chunk is {written} bytes but Content-Range declares {length}."
+                    )
                 state.received = merge_range(state.received, (start, end))
             if submission.state == STATE_AWAITING_FILES:
                 submission.state = STATE_UPLOADING
@@ -705,6 +737,32 @@ class SubmissionStore:
                     path.unlink()
 
 
+def _copy_chunk(data, handle, length: int, block: int = 1024 * 1024) -> int:
+    """Writes a chunk to an open file, from bytes or a stream.
+
+    Args:
+        data: The bytes, or a binary stream with a read(size) method.
+        handle: The file, already positioned at the chunk's offset.
+        length: The bytes the chunk declares; a stream is never read past
+            one byte more than this (enough to tell it was too long).
+        block: How much of a stream to read at a time.
+
+    Returns:
+        How many bytes the chunk actually held (up to length + 1).
+    """
+    if isinstance(data, (bytes, bytearray)):
+        handle.write(data)
+        return len(data)
+    written = 0
+    while written <= length:
+        piece = data.read(min(block, length + 1 - written))
+        if not piece:
+            break
+        handle.write(piece[: max(0, length - written)])
+        written += len(piece)
+    return written
+
+
 def safe_slot(slot: str) -> str:
     """Validates a slot name, which is also the filename it will be saved as.
 
@@ -724,7 +782,11 @@ def safe_slot(slot: str) -> str:
         SubmissionError: If the name is empty, unsafe, or reserved.
     """
     name = (slot or "").strip()
-    if not name or name == _RECORD_NAME or secure_filename(name) != name:
+    # The record and its temporary copy (written then swapped in) are the
+    # store's own files: a slot by either name would be overwritten by, or
+    # overwrite, the submission's record.
+    reserved = name.lower().startswith(_RECORD_NAME) or name.lower().endswith(".tmp")
+    if not name or reserved or secure_filename(name) != name:
         raise SubmissionError(f"Unusable filename for an upload slot: {slot!r}.")
     return name
 

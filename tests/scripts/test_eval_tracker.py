@@ -125,3 +125,37 @@ def test_points_and_footage_labels_are_scored_too(tmp_path, monkeypatch, capsys)
     results = json.loads(out.read_text(encoding="utf-8"))
     assert results["points"]["groups"]["one_to_one"] == [2, 2, 2]
     assert results["footage"]["file"] == "labels.json"
+
+
+def test_a_benchmark_label_file_is_scored(tmp_path, capsys):
+    from tests.swingvision_import.tracked_match import tracked_record
+    from tracking import benchmark
+
+    staged = review.save_pending(tracked_record(), tmp_path)
+    record = review.load_pending(staged)
+    tracker = benchmark.tracker_view(record, read_checkpoints=False)
+    settings = benchmark.BenchmarkConfig(labels_dir=tmp_path / "labels", ball_frames=4)
+    data = benchmark.new_label_file(
+        record, tracker, benchmark.sample_match(tracker, settings), split="test", config=settings
+    )
+    rally = next(s for s in data["samples"] if s["kind"] == "rally")
+    filled = benchmark.prefill(tracker, rally)
+    benchmark.set_window_labels(
+        data, tracker, rally["id"], events=[dict(e, real=True) for e in filled["events"]],
+        point=filled["point"], complete=True, by="me",
+    )
+    data["match"]["key"] = "another"
+    labels = benchmark.save_labels(tmp_path / "m.labels.json", data)
+    out = tmp_path / "score.json"
+    code = eval_tracker.main(
+        [str(staged), "--benchmark", str(labels), "--no-checkpoints", "--event-tolerance",
+         "0.1", "--json", str(out)]
+    )
+    assert code == 0
+    printed = capsys.readouterr().out
+    assert "labels another, scored against m" in printed
+    assert "Against the human benchmark" in printed
+    assert "matched within 5 frame(s) (0.10 s)" in printed
+    results = json.loads(out.read_text(encoding="utf-8"))
+    assert results["benchmark"]["events"]["hit"]["true_positives"] == 4
+    assert results["benchmark"]["events"]["bounce"]["available"] is False

@@ -1351,6 +1351,36 @@ def _refine(
     return homography, found, rejected, keypoints
 
 
+def _darkness_hint(frame: np.ndarray, config: CourtConfig) -> str:
+    """Says so when a frame is too dark for any pixel to pass as painted line.
+
+    A line pixel must be at least `line_min_brightness`. In night or dusk
+    footage even the lines fall below it, and "no lines were found" alone
+    sends the user to re-aim a camera that was aimed perfectly well.
+    Measured by the robustness bench: a night-like copy of the reference
+    recording (a third of the light) abstained this way, with the lines'
+    brightest pixels near 80.
+
+    Args:
+        frame: (H, W, 3) uint8 RGB frame.
+        config: Supplies `line_min_brightness`.
+
+    Returns:
+        A sentence to append to the abstention, or "" when the frame has
+        pixels bright enough to be lines.
+    """
+    luma = np.asarray(frame, dtype=np.float32) @ np.array([0.299, 0.587, 0.114], np.float32)
+    brightest = float(np.percentile(luma, 99.5))
+    if brightest >= config.line_min_brightness:
+        return ""
+    return (
+        f" The picture is too dark to tell the lines apart: its brightest pixels reach "
+        f"{brightest:.0f}, and a painted line must be at least {config.line_min_brightness:.0f}. "
+        "If this is night, dusk or heavy shade, re-aiming will not help: more light, or the "
+        "court's keypoints marked by hand, would."
+    )
+
+
 def detect_court(frame: np.ndarray, config: CourtConfig | None = None) -> CourtDetection:
     """Finds the court's painted lines and named keypoints in one frame.
 
@@ -1373,7 +1403,10 @@ def detect_court(frame: np.ndarray, config: CourtConfig | None = None) -> CourtD
     segments = find_segments(mask, config)
     lines = merge_segments(segments, size, config)
     if not lines:
-        return CourtDetection("No straight painted lines were found in the frame.", size)
+        return CourtDetection(
+            "No straight painted lines were found in the frame." + _darkness_hint(frame, config),
+            size,
+        )
     families = classify_lines(lines, size, config)
     if len(families.longitudinal) < 2:
         return CourtDetection(

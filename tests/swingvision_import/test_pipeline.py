@@ -11,7 +11,7 @@ import pytest
 from openpyxl import Workbook
 
 from swingvision_import import footage
-from swingvision_import.load import UnresolvedReviewError
+from swingvision_import.load import UnresolvedGamesError, UnresolvedReviewError
 from swingvision_import.pipeline import SwingVisionImportPipeline
 from swingvision_import.records import MatchRecord
 from swingvision_import.review import ConfirmationError, load_pending, save_pending
@@ -161,7 +161,8 @@ def test_ingest_populates_import_notes_with_quality_check_and_gap_findings(
     assert "had no shot data" in notes  # point 2 is a gap
     assert "reversed" in notes  # serve-order mismatch
     assert "Someone Else" in notes  # identity mismatch
-    assert "does not match" in notes  # reconstructed score vs Sets-sheet summary
+    # Reconstructed games vs the Sets-sheet summary (the Games & sets step).
+    assert "the Sets sheet says 6-4" in notes
 
 
 def test_ingest_skips_serve_order_and_identity_checks_when_not_supplied(
@@ -287,6 +288,19 @@ def test_confirm_point_clears_a_flag_directly_without_an_api_call(
     assert reloaded.sets[0].points[0].needs_review is False
 
 
+def _settle_games(pipeline, json_path):
+    """Resolves the synthetic export's Games & sets step as a reviewer would.
+
+    Its two points are one game that never finishes, against a Sets sheet
+    of 6-4: the match is marked as stopped in that game, and the set kept
+    as counted.
+    """
+    record = load_pending(json_path)
+    first = record.sets[0].points[0].source_point_number
+    pipeline.decide_games(json_path, {"action": "game_won", "point": first, "winner": "none"})
+    pipeline.decide_games(json_path, {"action": "accept_set", "set_number": 1, "use": "counted"})
+
+
 def test_confirm_point_every_flagged_point_then_finalize_succeeds(
     synthetic_non_pro_xlsx, import_config
 ):
@@ -306,6 +320,10 @@ def test_confirm_point_every_flagged_point_then_finalize_succeeds(
             net_approach=False,
         )
 
+    # Every point confirmed, but the games do not add up to the Sets sheet.
+    with pytest.raises(UnresolvedGamesError, match="Games & sets"):
+        pipeline.finalize(json_path)
+    _settle_games(pipeline, json_path)
     match_id = pipeline.finalize(json_path)
     assert match_id == 1
 
@@ -740,6 +758,7 @@ def test_apply_resolutions_applies_fields_and_clears_needs_review(
     assert all(p.needs_review is False for p in all_points)
 
     # Fully resolved now - finalize() should succeed instead of raising.
+    _settle_games(pipeline, json_path)
     match_id = pipeline.finalize(json_path)
     assert match_id == 1
 
@@ -1063,6 +1082,109 @@ def test_footage_agreement_clears_the_flag_and_records_who_cleared_it(
             assert point.footage_check["verdict"] == "agrees"
 
 
+def test_a_human_confirmation_made_during_a_footage_run_survives_it(
+    timed_xlsx, import_config, tmp_path, monkeypatch
+):
+    """The run loads the record once; saving that stale copy at the end used
+    to put the sheet's guess back over the person's answer, with
+    confirmed_by="footage"."""
+    pipeline = SwingVisionImportPipeline(import_config)
+    json_path = _stage_timed(pipeline, timed_xlsx)
+    recorded = {
+        (p.game_number, p.point_number): (p.point_won, p.point_end_type)
+        for s in load_pending(json_path).sets
+        for p in s.points
+    }
+    verdicts = [
+        {"winner": "tracked" if won else "opponent", "point_end_type": end_type}
+        for won, end_type in recorded.values()
+    ]
+    monkeypatch.setattr(footage, "ffmpeg_exe", lambda: "ffmpeg")
+    monkeypatch.setattr(footage, "probe_duration", lambda *a, **k: 10_000.0)
+    (game, number), (won, _) = next(iter(recorded.items()))
+    human_type = "unforced_error" if won else "winner"
+
+    def human_confirms_mid_run(_summary):
+        point = next(
+            p
+            for s in load_pending(json_path).sets
+            for p in s.points
+            if (p.game_number, p.point_number) == (game, number)
+        )
+        if point.confirmed_by == "human":
+            return
+        pipeline.confirm_point(
+            json_path,
+            set_number=1,
+            game_number=game,
+            point_number=number,
+            point_end_type=human_type,
+            point_won=not won,
+            net_approach=True,
+        )
+
+    pipeline.verify_footage(
+        _StubFootageClient(verdicts),
+        json_path,
+        [tmp_path / "video.mp4"],
+        footage_config=footage.FootageConfig(workers=1),
+        frame_source=_no_frames,
+        progress=human_confirms_mid_run,
+    )
+
+    points = {
+        (p.game_number, p.point_number): p for s in load_pending(json_path).sets for p in s.points
+    }
+    human = points[(game, number)]
+    assert (human.point_end_type, human.point_won, human.net_approach) == (
+        human_type,
+        not won,
+        True,
+    )
+    assert human.confirmed_by == "human"
+    assert human.footage_check is None
+    # The run's other verdicts still landed.
+    others = [p for key, p in points.items() if key != (game, number)]
+    assert others and all(p.confirmed_by == "footage" for p in others)
+
+
+def test_a_suggestion_run_does_not_undo_a_confirmation_made_meanwhile(
+    synthetic_non_pro_xlsx, import_config
+):
+    pipeline = SwingVisionImportPipeline(import_config)
+    json_path = pipeline.ingest(
+        synthetic_non_pro_xlsx, date="2026-08-06", opponent="Alex", result="W"
+    )
+    first = next(p for s in load_pending(json_path).sets for p in s.points)
+
+    class _ConfirmsWhileAnswering(_FakeSuggestionMessages):
+        def create(self, **kwargs):
+            pipeline.confirm_point(
+                json_path,
+                set_number=1,
+                game_number=first.game_number,
+                point_number=first.point_number,
+                point_end_type="winner",
+                point_won=True,
+                net_approach=False,
+            )
+            return super().create(**kwargs)
+
+    client = _FakeSuggestionClient()
+    client.messages = _ConfirmsWhileAnswering()
+    pipeline.suggest(client, json_path)
+
+    point = next(
+        p
+        for s in load_pending(json_path).sets
+        for p in s.points
+        if (p.game_number, p.point_number) == (first.game_number, first.point_number)
+    )
+    assert point.confirmed_by == "human"
+    assert point.needs_review is False
+    assert point.point_end_type == "winner"
+
+
 def test_footage_disagreement_leaves_the_point_for_a_human(
     timed_xlsx, import_config, tmp_path, monkeypatch
 ):
@@ -1354,16 +1476,16 @@ def test_condensed_mode_skips_the_alignment_guard(timed_xlsx, import_config, tmp
 
     config = footage.FootageConfig(source="condensed_rallies")
 
-    # Nothing to assert on the retrieval path yet - just that reaching
-    # this point does not raise FootageAlignmentError, which is the gate
-    # the condensed mode is built to bypass honestly.
-    pipeline.verify_footage(
+    # Past the gate (no FootageAlignmentError), the run went on to try
+    # the points rather than refusing the video.
+    summary = pipeline.verify_footage(
         _RetrievalClient(found=False),
         json_path,
         [tmp_path / "video.mp4"],
         footage_config=config,
         frame_source=_no_frames,
     )
+    assert summary.not_in_footage == summary.points_played > 0
 
 
 def test_condensed_mode_not_found_marks_not_in_footage_and_leaves_the_flag(
@@ -1662,3 +1784,25 @@ def test_no_second_reading_is_paid_for_where_it_could_not_matter(
     assert client.calls == points
     assert summary.second_readings == 0
     assert summary.corroborated == 0
+
+
+def test_an_unreadable_final_score_is_refused_before_staging(
+    synthetic_non_pro_xlsx, import_config
+):
+    pipeline = SwingVisionImportPipeline(import_config)
+    with pytest.raises(ValueError, match="^Final score:"):
+        pipeline.ingest(
+            synthetic_non_pro_xlsx, date="2026-08-06", opponent="Alex", result="W",
+            final_score="seven-six",
+        )
+    with pytest.raises(ValueError, match="^Final score:"):
+        pipeline.ingest_multi_part(
+            [synthetic_non_pro_xlsx, synthetic_non_pro_xlsx],
+            date="2026-08-06", opponent="Alex", result="W", final_score="6-4 x",
+        )
+    assert not list(import_config.pending_dir.glob("*.json"))
+    json_path = pipeline.ingest_multi_part(
+        [synthetic_non_pro_xlsx, synthetic_non_pro_xlsx],
+        date="2026-08-06", opponent="Alex", result="W", final_score="6-4",
+    )
+    assert load_pending(json_path).games_review["target"]["source"] == "entered"

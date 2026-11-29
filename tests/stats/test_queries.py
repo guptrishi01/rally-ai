@@ -88,13 +88,13 @@ def test_point_outcome_stats_from_points_computes_winner_to_ue_ratio():
     assert stats.winner_to_ue_ratio == 2.0
 
 
-def test_point_outcome_stats_ratio_is_zero_not_a_crash_when_no_unforced_errors():
+def test_point_outcome_stats_ratio_is_undefined_not_zero_when_no_unforced_errors():
     points = [_point(True, True, "winner")]
 
     stats = point_outcome_stats_from_points(points)
 
     assert stats.unforced_errors == 0
-    assert stats.winner_to_ue_ratio == 0.0
+    assert stats.winner_to_ue_ratio is None
 
 
 def test_net_stats_from_points_only_counts_flagged_approaches():
@@ -281,7 +281,8 @@ def test_career_stats_from_matches_zeroed_for_an_empty_list():
     stats = career_stats_from_matches([])
 
     assert stats.total_matches == 0
-    assert stats.win_pct == 0.0
+    assert stats.win_pct is None
+    assert stats.avg_first_serve_pct is None
     assert stats.current_streak_result is None
     assert stats.best_match_by_points_won_pct is None
     assert stats.most_aces_in_a_match is None

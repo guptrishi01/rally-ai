@@ -14,6 +14,7 @@ from dataclasses import replace
 import numpy as np
 import pytest
 
+from swingvision_import import footage
 from tracking import court, events
 from tracking.config import EventConfig
 from tracking.events import (
@@ -100,7 +101,9 @@ def test_the_nearest_onset_is_found_only_inside_the_window():
 def test_audio_is_read_through_ffmpeg_for_just_the_stretch_asked(monkeypatch, tmp_path):
     asked = []
 
-    def fake_run(command, capture_output):
+    def fake_run(command, capture_output, **kwargs):
+        if "-f" not in command:  # the header query for the container's start
+            return subprocess.CompletedProcess(command, 1, "", "  Duration: 1, start: 0.000000")
         asked.append(command)
         return subprocess.CompletedProcess(command, 0, clicks([0.5, 1.5], seconds=3).tobytes(), b"")
 
@@ -116,9 +119,62 @@ def test_audio_is_read_through_ffmpeg_for_just_the_stretch_asked(monkeypatch, tm
     assert np.allclose(whole.times[whole.strengths >= 2.5], [0.5, 1.5], atol=0.011)
 
 
+@pytest.fixture(scope="module")
+def offset_clicks(tmp_path_factory):
+    """Three seconds of sound, a click each second, whose timestamps start at 5s."""
+    path = tmp_path_factory.mktemp("audio") / "offset_clicks.mp4"
+    subprocess.run(
+        [
+            footage.ffmpeg_exe(),
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-f",
+            "lavfi",
+            "-i",
+            "aevalsrc='if(lt(mod(t,1),0.02),0.9*sin(2*PI*2000*t),0)':s=16000:d=3",
+            "-c:a",
+            "aac",
+            "-output_ts_offset",
+            "5",
+            str(path),
+        ],
+        check=True,
+        capture_output=True,
+    )
+    return path
+
+
+def test_audio_of_a_clip_whose_clock_starts_late_is_read_from_the_right_place(offset_clicks):
+    # Asking for 5-8s used to seek to 10s - past the end - and find no sound.
+    found = events.read_audio_onsets(offset_clicks, 5.0, 8.0)
+
+    assert found is not None
+    for click in (6.0, 7.0):
+        assert np.abs(found.times - click).min() < 0.05
+    assert found.times.min() > 4.9
+    later = events.read_audio_onsets(offset_clicks, 6.5, 8.0)
+    assert later is not None and later.times.min() >= 6.5 - 1e-6
+
+
+def test_a_missing_ffmpeg_reports_no_audio_rather_than_raising(monkeypatch, tmp_path):
+    def missing(*args, **kwargs):
+        raise OSError("no ffmpeg")
+
+    monkeypatch.setattr(events.video_stage.subprocess, "run", missing)
+    assert events.read_audio_onsets(tmp_path / "match.mp4", 1.0, 2.0, ffmpeg="ffmpeg") is None
+    # The header read can succeed and the audio read still fail.
+    monkeypatch.setattr(events.video_stage, "_start_offset", lambda *_: 0.0)
+    assert events.read_audio_onsets(tmp_path / "match.mp4", 1.0, 2.0, ffmpeg="ffmpeg") is None
+
+
 def test_unreadable_audio_is_reported_as_none_not_raised(monkeypatch, tmp_path):
-    failed = subprocess.CompletedProcess([], 1, b"", b"no audio")
-    monkeypatch.setattr(events.subprocess, "run", lambda *a, **k: failed)
+    def failed(command, capture_output, **kwargs):
+        text = kwargs.get("text")
+        out, err = ("", "no audio") if text else (b"", b"")
+        return subprocess.CompletedProcess(command, 1, out, err)
+
+    monkeypatch.setattr(events.subprocess, "run", failed)
     assert events.read_audio_onsets(tmp_path / "silent.mp4", ffmpeg="ffmpeg") is None
 
     def missing(*args, **kwargs):

@@ -13,6 +13,8 @@ import Marquee from '../components/Marquee'
 import Dropzone from '../components/Dropzone'
 import PartPairing from '../components/PartPairing'
 import TrackingJobs from '../components/TrackingJobs'
+import SetupCheck from '../components/SetupCheck'
+import PhoneCompanion from '../components/PhoneCompanion'
 
 type Phase = 'idle' | 'uploading' | 'reviewing' | 'ready' | 'finalizing' | 'done'
 /** Where the shots come from: a SwingVision export, or the tracker reading the video. */
@@ -101,7 +103,12 @@ export default function Overview({ onMatchFinalized }: OverviewProps) {
         parts: [],
         upload_notes: [],
       })
-      setPhase('reviewing')
+      // Nothing left to confirm (every point settled and the games adding
+      // up before a reload): straight to Finalize, which only the 'ready'
+      // phase offers.
+      setPhase(
+        detail.points.length === 0 && !(detail.games_remaining ?? 0) ? 'ready' : 'reviewing',
+      )
     } catch (err) {
       setFormError(
         err instanceof ApiError ? err.message : 'Failed to reopen that staged match.',
@@ -133,7 +140,7 @@ export default function Overview({ onMatchFinalized }: OverviewProps) {
     try {
       const result = await api.importMatch(data)
       setImportResult(result)
-      if (result.flags.length > 0) {
+      if (result.flags.length > 0 || (result.games_remaining ?? 0) > 0) {
         const detail = await api.pendingDetail(result.json_filename)
         setPendingDetail(detail)
         setPhase('reviewing')
@@ -204,9 +211,13 @@ export default function Overview({ onMatchFinalized }: OverviewProps) {
       ? [
           `${overview.wins} won`,
           `${overview.losses} lost`,
-          `${overview.win_pct}% win rate`,
-          `${overview.avg_first_serve_pct}% first serves in`,
-          `${overview.avg_points_won_pct}% of points won`,
+          ...(overview.win_pct === null ? [] : [`${overview.win_pct}% win rate`]),
+          ...(overview.avg_first_serve_pct === null
+            ? []
+            : [`${overview.avg_first_serve_pct}% first serves in`]),
+          ...(overview.avg_points_won_pct === null
+            ? []
+            : [`${overview.avg_points_won_pct}% of points won`]),
           `${overview.total_matches} matches on record`,
         ]
       : []
@@ -232,7 +243,9 @@ export default function Overview({ onMatchFinalized }: OverviewProps) {
               value={overview.win_pct}
               suffix="%"
               decimals={1}
-              accent={overview.win_pct >= 50 ? 'good' : 'critical'}
+              accent={
+                overview.win_pct === null ? 'ink' : overview.win_pct >= 50 ? 'good' : 'critical'
+              }
               delay={0.05}
             />
             <StatTile
@@ -263,7 +276,7 @@ export default function Overview({ onMatchFinalized }: OverviewProps) {
               value={overview.avg_first_serve_pct}
               suffix="%"
               decimals={1}
-              sublabel="match average"
+              sublabel="all matches' serves together"
               delay={0.15}
             />
             <StatTile
@@ -271,7 +284,7 @@ export default function Overview({ onMatchFinalized }: OverviewProps) {
               value={overview.avg_points_won_pct}
               suffix="%"
               decimals={1}
-              sublabel="match average"
+              sublabel="all matches' points together"
               delay={0.2}
             />
           </div>
@@ -331,6 +344,8 @@ export default function Overview({ onMatchFinalized }: OverviewProps) {
         onStaged={loadStaged}
       />
 
+      <PhoneCompanion onReview={resumeReview} onStaged={loadStaged} />
+
       {staged.length > 0 && (
         <Reveal>
           <section>
@@ -351,23 +366,38 @@ export default function Overview({ onMatchFinalized }: OverviewProps) {
                       {match.date} &middot;{' '}
                       {match.source === 'tracker' && 'tracked from video \u00b7 '}
                       {match.flags_remaining} of {match.total_points} points still flagged
+                      {(match.games_remaining ?? 0) > 0 &&
+                        ` · ${match.games_remaining} games/sets not adding up`}
                       {match.confirmed_by_footage > 0 &&
                         ` · ${match.confirmed_by_footage} confirmed by footage`}
                     </p>
                   </div>
-                  <button
-                    className="btn btn-ghost btn-sm"
-                    data-testid={`resume-${match.json_filename}`}
-                    onClick={() => resumeReview(match.json_filename)}
-                  >
-                    Resume review
-                  </button>
+                  <div className="flex flex-wrap items-center gap-3">
+                    {match.source === 'tracker' && (
+                      <a
+                        className="link text-[13px]"
+                        href={`#/label/${encodeURIComponent(match.json_filename)}`}
+                        data-testid={`label-${match.json_filename}`}
+                      >
+                        Label for the benchmark
+                      </a>
+                    )}
+                    <button
+                      className="btn btn-ghost btn-sm"
+                      data-testid={`resume-${match.json_filename}`}
+                      onClick={() => resumeReview(match.json_filename)}
+                    >
+                      Resume review
+                    </button>
+                  </div>
                 </div>
               ))}
             </div>
           </section>
         </Reveal>
       )}
+
+      <SetupCheck />
 
       <section id="load" className="scroll-mt-24">
         <Reveal>
@@ -604,6 +634,26 @@ export default function Overview({ onMatchFinalized }: OverviewProps) {
                   <span className="field-label">Location</span>
                   <input type="text" name="location" className="field" />
                 </label>
+                {mode === 'export' && (
+                  // Which points are break points depends on the format.
+                  <label className="flex items-center gap-2">
+                    <input type="checkbox" name="no_ad" />
+                    <span className="field-label">No-ad scoring</span>
+                  </label>
+                )}
+                {mode === 'export' && (
+                  // What the "Games & sets" review step checks the games
+                  // against, ahead of the export's own Sets sheet.
+                  <label className="sm:col-span-3">
+                    <span className="field-label">Final score, if you know it</span>
+                    <input
+                      name="final_score"
+                      className="field"
+                      placeholder="7-6(2), 6-2 - your games first"
+                      data-testid="export-final-score"
+                    />
+                  </label>
+                )}
               </div>
 
               <div className="grid gap-6 sm:grid-cols-3">

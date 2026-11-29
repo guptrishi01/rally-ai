@@ -504,6 +504,8 @@ def compare(
     scene: SceneStats | None,
     reference: ConditionsReference | None,
     config: RetrainingConfig | None = None,
+    image_size: tuple[int, int] | None = None,
+    fps: float | None = None,
 ) -> ConditionsCheck:
     """Says how a run's court looks against the reference footage.
 
@@ -511,6 +513,17 @@ def compare(
         scene: The run's scene summary.
         reference: The reference; None when there is none.
         config: Margins.
+        image_size: The run's frame (width, height). When given, and the
+            reference names its own, footage recorded at a much lower
+            resolution is flagged too: the ball covers fewer pixels, and
+            the far-court ball (2.5 px wide at 1080p on the reference)
+            falls below what the detector can see. Measured by the
+            robustness bench: at 960x540 the far end's shot recall fell
+            to a third and the clip's only serve was missed.
+        fps: The run's nominal frame rate. When given, and the reference
+            names its own (`video["nominal_fps"]`), a much lower rate is
+            flagged: the bench's 30 fps copy lost both serves and split
+            a rally into two points.
 
     Returns:
         The check. Without a scene or a reference nothing is compared and
@@ -549,6 +562,27 @@ def compare(
             f"{reference.brightness.maximum:.0f} on the reference recording - glare, "
             "overexposure or a pale surface"
         )
+    tall = (reference.video or {}).get("height")
+    if image_size is not None and tall:
+        measures["image_size"] = list(image_size)
+        measures["reference_image_size"] = [reference.video.get("width"), tall]
+        if image_size[1] < config.min_height_ratio * float(tall):
+            found.append(
+                f"footage recorded at {image_size[0]}x{image_size[1]}, lower than the "
+                f"{reference.video.get('width')}x{tall} the ball detector was tuned on - the "
+                "ball covers fewer pixels, and at the far end it can drop below what the "
+                "detector sees"
+            )
+    rate = (reference.video or {}).get("nominal_fps")
+    if fps and rate:
+        measures["fps"] = round(float(fps), 2)
+        measures["reference_fps"] = float(rate)
+        if fps < config.min_fps_ratio * float(rate):
+            found.append(
+                f"footage recorded at {fps:.0f} frames per second, fewer than the {rate:.0f} the "
+                "ball detector was tuned on - a fast ball moves further between frames, and "
+                "short flights such as a serve can be missed"
+            )
     if distance > bounds["chroma_above"]:
         rgb = ", ".join(f"{v:.0f}" for v in scene.court_rgb)
         ref = ", ".join(f"{v:.0f}" for v in reference.court_rgb)

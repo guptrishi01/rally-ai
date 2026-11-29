@@ -1,0 +1,1155 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://rally-ai.local/schemas/raw-export-1.1.0.json",
+  "title": "Rally AI raw match export",
+  "description": "One match's shots, points, games, sets and events with units, coordinate frame, clock, per-value provenance and per-point review status. CSV form: one file per table, tagged columns expanded to <name>, <name>_provenance, <name>_confidence, <name>_source, plus metadata.json.",
+  "type": "object",
+  "required": [
+    "schema",
+    "schema_version",
+    "generated_at",
+    "source",
+    "units",
+    "coordinate_frame",
+    "clock",
+    "speed_definition",
+    "provenance_vocabulary",
+    "review_status_vocabulary",
+    "review_summary",
+    "match",
+    "notes",
+    "import_notes",
+    "shots",
+    "points",
+    "games",
+    "sets",
+    "events"
+  ],
+  "properties": {
+    "schema": {
+      "const": "rally-ai/raw-export"
+    },
+    "schema_version": {
+      "const": "1.1.0"
+    },
+    "generated_at": {
+      "type": "string"
+    },
+    "source": {
+      "type": "object",
+      "required": [
+        "kind",
+        "producer"
+      ],
+      "properties": {
+        "kind": {
+          "enum": [
+            "staged",
+            "finalized"
+          ]
+        }
+      }
+    },
+    "units": {
+      "type": "object",
+      "required": [
+        "distance",
+        "speed",
+        "time"
+      ],
+      "properties": {
+        "distance": {
+          "const": "m"
+        },
+        "speed": {
+          "const": "mph"
+        },
+        "time": {
+          "const": "s"
+        }
+      }
+    },
+    "coordinate_frame": {
+      "type": "object",
+      "required": [
+        "name",
+        "origin",
+        "x_axis",
+        "y_axis"
+      ],
+      "properties": {
+        "name": {
+          "const": "court-plane"
+        }
+      }
+    },
+    "clock": {
+      "type": "object",
+      "required": [
+        "kind",
+        "offset_seconds"
+      ],
+      "properties": {
+        "kind": {
+          "enum": [
+            "video_pts",
+            "swingvision_video_time",
+            "none"
+          ]
+        },
+        "offset_seconds": {
+          "type": [
+            "number",
+            "null"
+          ]
+        }
+      }
+    },
+    "speed_definition": {
+      "type": "object",
+      "required": [
+        "method",
+        "is_radar_speed",
+        "interval"
+      ],
+      "properties": {
+        "is_radar_speed": {
+          "const": false
+        }
+      }
+    },
+    "provenance_vocabulary": {
+      "type": "object"
+    },
+    "review_status_vocabulary": {
+      "type": "object"
+    },
+    "review_summary": {
+      "type": "object"
+    },
+    "match": {
+      "type": "object",
+      "required": [
+        "date",
+        "opponent",
+        "result"
+      ]
+    },
+    "notes": {
+      "type": "array",
+      "items": {
+        "type": "string"
+      }
+    },
+    "import_notes": {
+      "type": "array",
+      "items": {
+        "type": "string"
+      }
+    },
+    "shots": {
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/shots_row"
+      }
+    },
+    "points": {
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/points_row"
+      }
+    },
+    "games": {
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/games_row"
+      }
+    },
+    "sets": {
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/sets_row"
+      }
+    },
+    "events": {
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/events_row"
+      }
+    }
+  },
+  "$defs": {
+    "tagged": {
+      "type": "object",
+      "required": [
+        "value",
+        "provenance",
+        "confidence",
+        "source"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "value": {},
+        "provenance": {
+          "enum": [
+            "measured",
+            "interpolated",
+            "inferred",
+            "user_entered",
+            null
+          ]
+        },
+        "confidence": {
+          "type": [
+            "number",
+            "null"
+          ]
+        },
+        "source": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      }
+    },
+    "shots_row": {
+      "type": "object",
+      "required": [
+        "shot_id",
+        "point_id",
+        "role",
+        "attempt",
+        "attempt_kind",
+        "shot_number",
+        "correction",
+        "original",
+        "player",
+        "shot_type",
+        "stroke",
+        "result",
+        "video_time",
+        "hit_side",
+        "hit_zone",
+        "hit_x",
+        "hit_y",
+        "bounce_x",
+        "bounce_y",
+        "speed_mph",
+        "speed_kmh",
+        "direction",
+        "spin",
+        "time_uncertainty_s",
+        "confidence",
+        "tracked",
+        "guesses",
+        "notes"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "shot_id": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "description": "a<attempt>s<shot>: the serve attempt and the tracker's own shot number; a<attempt>u<n> for a shot a reviewer added"
+        },
+        "point_id": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "description": "The staged point this shot belongs to; null between points"
+        },
+        "role": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "description": "rally / fault (a folded first-serve fault) / between_points"
+        },
+        "attempt": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "description": "Serve-attempt number (SwingVision's Point counter)"
+        },
+        "attempt_kind": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "description": "served / serve_unseen / excluded, for tracked matches"
+        },
+        "shot_number": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "description": "1-based shot number within the attempt, after corrections"
+        },
+        "correction": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "description": "tracker / edited / added (a reviewer's change); null if none"
+        },
+        "original": {
+          "type": [
+            "array",
+            "object",
+            "null"
+          ],
+          "description": "For an edited shot, the tracker's own values of the fields a person changed"
+        },
+        "player": {
+          "allOf": [
+            {
+              "$ref": "#/$defs/tagged"
+            },
+            {
+              "properties": {
+                "value": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                }
+              }
+            }
+          ],
+          "description": "Hitter's display name"
+        },
+        "shot_type": {
+          "allOf": [
+            {
+              "$ref": "#/$defs/tagged"
+            },
+            {
+              "properties": {
+                "value": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                }
+              }
+            }
+          ],
+          "description": "first_serve / second_serve / first_return / ..."
+        },
+        "stroke": {
+          "allOf": [
+            {
+              "$ref": "#/$defs/tagged"
+            },
+            {
+              "properties": {
+                "value": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                }
+              }
+            }
+          ],
+          "description": "Serve / Forehand / Backhand / Volley / Overhead / Unclear"
+        },
+        "result": {
+          "allOf": [
+            {
+              "$ref": "#/$defs/tagged"
+            },
+            {
+              "properties": {
+                "value": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                }
+              }
+            }
+          ],
+          "description": "In / Out / Net; null when the landing was not seen"
+        },
+        "video_time": {
+          "allOf": [
+            {
+              "$ref": "#/$defs/tagged"
+            },
+            {
+              "properties": {
+                "value": {
+                  "type": [
+                    "number",
+                    "null"
+                  ]
+                }
+              }
+            }
+          ],
+          "description": "Hit time, seconds on the export's clock"
+        },
+        "hit_side": {
+          "allOf": [
+            {
+              "$ref": "#/$defs/tagged"
+            },
+            {
+              "properties": {
+                "value": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                }
+              }
+            }
+          ],
+          "description": "Hitter's end: near / far"
+        },
+        "hit_zone": {
+          "allOf": [
+            {
+              "$ref": "#/$defs/tagged"
+            },
+            {
+              "properties": {
+                "value": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                }
+              }
+            }
+          ],
+          "description": "deuce / ad / deuce_alley / ad_alley / center_line"
+        },
+        "hit_x": {
+          "allOf": [
+            {
+              "$ref": "#/$defs/tagged"
+            },
+            {
+              "properties": {
+                "value": {
+                  "type": [
+                    "number",
+                    "null"
+                  ]
+                }
+              }
+            }
+          ],
+          "description": "Hitter's feet, metres (court frame)"
+        },
+        "hit_y": {
+          "allOf": [
+            {
+              "$ref": "#/$defs/tagged"
+            },
+            {
+              "properties": {
+                "value": {
+                  "type": [
+                    "number",
+                    "null"
+                  ]
+                }
+              }
+            }
+          ],
+          "description": "Hitter's feet, metres (court frame)"
+        },
+        "bounce_x": {
+          "allOf": [
+            {
+              "$ref": "#/$defs/tagged"
+            },
+            {
+              "properties": {
+                "value": {
+                  "type": [
+                    "number",
+                    "null"
+                  ]
+                }
+              }
+            }
+          ],
+          "description": "First bounce, metres (court frame)"
+        },
+        "bounce_y": {
+          "allOf": [
+            {
+              "$ref": "#/$defs/tagged"
+            },
+            {
+              "properties": {
+                "value": {
+                  "type": [
+                    "number",
+                    "null"
+                  ]
+                }
+              }
+            }
+          ],
+          "description": "First bounce, metres (court frame)"
+        },
+        "speed_mph": {
+          "allOf": [
+            {
+              "$ref": "#/$defs/tagged"
+            },
+            {
+              "properties": {
+                "value": {
+                  "type": [
+                    "number",
+                    "null"
+                  ]
+                }
+              }
+            }
+          ],
+          "description": "Average trajectory speed (see speed_definition)"
+        },
+        "speed_kmh": {
+          "allOf": [
+            {
+              "$ref": "#/$defs/tagged"
+            },
+            {
+              "properties": {
+                "value": {
+                  "type": [
+                    "number",
+                    "null"
+                  ]
+                }
+              }
+            }
+          ],
+          "description": "speed_mph * 1.609344, same provenance"
+        },
+        "direction": {
+          "allOf": [
+            {
+              "$ref": "#/$defs/tagged"
+            },
+            {
+              "properties": {
+                "value": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                }
+              }
+            }
+          ],
+          "description": "cross court / down the line / ..."
+        },
+        "spin": {
+          "allOf": [
+            {
+              "$ref": "#/$defs/tagged"
+            },
+            {
+              "properties": {
+                "value": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                }
+              }
+            }
+          ],
+          "description": "Not attempted by the tracker: always null"
+        },
+        "time_uncertainty_s": {
+          "type": [
+            "number",
+            "null"
+          ],
+          "description": "How far off the hit time may be, seconds"
+        },
+        "confidence": {
+          "type": [
+            "number",
+            "null"
+          ],
+          "description": "The hit's own confidence, 0 to 1"
+        },
+        "tracked": {
+          "type": [
+            "boolean",
+            "null"
+          ],
+          "description": "Hit seen or bridged with confidence (not inferred)"
+        },
+        "guesses": {
+          "type": [
+            "array",
+            "object",
+            "null"
+          ],
+          "description": "Fields whose value is a guess from context"
+        },
+        "notes": {
+          "type": [
+            "array",
+            "object",
+            "null"
+          ],
+          "description": "Why each guess was made"
+        }
+      }
+    },
+    "points_row": {
+      "type": "object",
+      "required": [
+        "point_id",
+        "set_number",
+        "game_number",
+        "point_number",
+        "source_point_number",
+        "is_tiebreak_game",
+        "start_s",
+        "rally_start_s",
+        "end_s",
+        "rally_length",
+        "server",
+        "is_serving",
+        "tracked_player_won",
+        "winner_review_status",
+        "winner_basis",
+        "suggested_tracked_player_won",
+        "suggestion_reason",
+        "point_end_type",
+        "ai_suggested_point_end_type",
+        "first_serve_in",
+        "second_serve_in",
+        "net_approach",
+        "needs_review",
+        "confirmed_by",
+        "footage_verdict",
+        "games_tracked_player_before",
+        "games_opponent_before",
+        "games_unknown_before",
+        "points_tracked_player_before",
+        "points_opponent_before",
+        "points_unknown_before",
+        "game_score_before",
+        "break_point",
+        "notes"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "point_id": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "description": "s<set>g<game>p<point>"
+        },
+        "set_number": {
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "game_number": {
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "point_number": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "description": "1-based within the game"
+        },
+        "source_point_number": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "description": "The deciding serve attempt's number"
+        },
+        "is_tiebreak_game": {
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "start_s": {
+          "type": [
+            "number",
+            "null"
+          ],
+          "description": "First hit (the folded fault's, if any), export clock"
+        },
+        "rally_start_s": {
+          "type": [
+            "number",
+            "null"
+          ],
+          "description": "The deciding attempt's first hit"
+        },
+        "end_s": {
+          "type": [
+            "number",
+            "null"
+          ],
+          "description": "Last hit"
+        },
+        "rally_length": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "description": "Shots in the deciding attempt"
+        },
+        "server": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "description": "tracked_player / opponent"
+        },
+        "is_serving": {
+          "type": [
+            "boolean",
+            "null"
+          ],
+          "description": "Whether the tracked player served"
+        },
+        "tracked_player_won": {
+          "type": [
+            "boolean",
+            "null"
+          ],
+          "description": "Null when no winner is staged - never a guess"
+        },
+        "winner_review_status": {
+          "enum": [
+            "confirmed_human",
+            "confirmed_footage",
+            "finalized",
+            "auto_accepted",
+            "unconfirmed",
+            "suggestion",
+            "unknown"
+          ]
+        },
+        "winner_basis": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "description": "How the tracker came by it: seen / rules / ..."
+        },
+        "suggested_tracked_player_won": {
+          "type": [
+            "boolean",
+            "null"
+          ],
+          "description": "A suggestion only, never the value"
+        },
+        "suggestion_reason": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "point_end_type": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "description": "Null exactly when tracked_player_won is null"
+        },
+        "ai_suggested_point_end_type": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "description": "Claude's opt-in suggestion; not the value"
+        },
+        "first_serve_in": {
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "second_serve_in": {
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "net_approach": {
+          "type": [
+            "boolean",
+            "null"
+          ],
+          "description": "Unreviewed unless winner_review_status is confirmed_*"
+        },
+        "needs_review": {
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "confirmed_by": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "description": "human / footage / null"
+        },
+        "footage_verdict": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "description": "agrees / disagrees / inconclusive / null"
+        },
+        "games_tracked_player_before": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "description": "Games won earlier in the set"
+        },
+        "games_opponent_before": {
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "games_unknown_before": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "description": "Earlier games in the set with no known winner"
+        },
+        "points_tracked_player_before": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "description": "Points won earlier in the game"
+        },
+        "points_opponent_before": {
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "points_unknown_before": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "description": "Earlier points in the game with no winner"
+        },
+        "game_score_before": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "description": "e.g. 30-15, tracked player first; null if unknown"
+        },
+        "break_point": {
+          "type": [
+            "boolean",
+            "null"
+          ],
+          "description": "Receiver one point from the game; null if unknown"
+        },
+        "notes": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      }
+    },
+    "games_row": {
+      "type": "object",
+      "required": [
+        "set_number",
+        "game_number",
+        "is_tiebreak",
+        "server",
+        "points",
+        "points_without_winner",
+        "winner",
+        "winner_basis",
+        "winner_review_status"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "set_number": {
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "game_number": {
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "is_tiebreak": {
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "server": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "description": "tracked_player / opponent"
+        },
+        "points": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "description": "Points staged in the game"
+        },
+        "points_without_winner": {
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "winner": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "description": "tracked_player / opponent / null"
+        },
+        "winner_basis": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "description": "last_point / rules / unknown"
+        },
+        "winner_review_status": {
+          "enum": [
+            "confirmed_human",
+            "confirmed_footage",
+            "finalized",
+            "auto_accepted",
+            "unconfirmed",
+            "suggestion",
+            "unknown"
+          ]
+        }
+      }
+    },
+    "sets_row": {
+      "type": "object",
+      "required": [
+        "set_number",
+        "games_won",
+        "games_lost",
+        "is_tiebreak_set",
+        "score_source",
+        "complete",
+        "unknown_games"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "set_number": {
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "games_won": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "description": "By the tracked player"
+        },
+        "games_lost": {
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "is_tiebreak_set": {
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "score_source": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "description": "entered / tally / database / export"
+        },
+        "complete": {
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "unknown_games": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "description": "Games whose winner is not known"
+        }
+      }
+    },
+    "events_row": {
+      "type": "object",
+      "required": [
+        "event_id",
+        "kind",
+        "t",
+        "x_m",
+        "y_m",
+        "image_x",
+        "image_y",
+        "shot_id",
+        "point_id",
+        "confidence",
+        "note"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "event_id": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "kind": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "description": "hit / bounce / net / point_start / point_end"
+        },
+        "t": {
+          "allOf": [
+            {
+              "$ref": "#/$defs/tagged"
+            },
+            {
+              "properties": {
+                "value": {
+                  "type": [
+                    "number",
+                    "null"
+                  ]
+                }
+              }
+            }
+          ],
+          "description": "When, export clock; null when not kept"
+        },
+        "x_m": {
+          "allOf": [
+            {
+              "$ref": "#/$defs/tagged"
+            },
+            {
+              "properties": {
+                "value": {
+                  "type": [
+                    "number",
+                    "null"
+                  ]
+                }
+              }
+            }
+          ],
+          "description": "Court frame, metres"
+        },
+        "y_m": {
+          "allOf": [
+            {
+              "$ref": "#/$defs/tagged"
+            },
+            {
+              "properties": {
+                "value": {
+                  "type": [
+                    "number",
+                    "null"
+                  ]
+                }
+              }
+            }
+          ],
+          "description": "Court frame, metres"
+        },
+        "image_x": {
+          "type": [
+            "number",
+            "null"
+          ],
+          "description": "Pixels, from the tracker's checkpoints"
+        },
+        "image_y": {
+          "type": [
+            "number",
+            "null"
+          ],
+          "description": "Pixels"
+        },
+        "shot_id": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "point_id": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "confidence": {
+          "type": [
+            "number",
+            "null"
+          ]
+        },
+        "note": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      }
+    }
+  }
+}

@@ -58,7 +58,8 @@ class ReconstructedPoint:
             sheet — not the final per-game point_number,
             assign_game_set_boundaries renumbers that.
         is_serving: Whether the tracked (host) player served this point.
-        point_won: Whether the tracked player won this point.
+        point_won: Whether the tracked player won this point; None when
+            the shot that ended it has no recorded result.
         first_serve_in: Whether the first serve landed in, if a
             first_serve shot exists in this point.
         second_serve_in: Whether the second serve landed in, if a
@@ -71,10 +72,10 @@ class ReconstructedPoint:
 
     point_number: int
     is_serving: bool
-    point_won: bool
+    point_won: bool | None
     first_serve_in: bool | None
     second_serve_in: bool | None
-    point_end_type: str
+    point_end_type: str | None
     net_approach: bool
 
 
@@ -229,6 +230,7 @@ def reconstruct_point(
     host_name: str,
     *,
     faulted_serve: RawShotRow | None = None,
+    unknown_result_loses: bool = False,
 ) -> ReconstructedPoint | None:
     """Derives one point's facts from its shot sequence.
 
@@ -246,6 +248,11 @@ def reconstruct_point(
             under its own point number (see is_second_serve_attempt), if
             any. When given, the serve in `shots` is this point's second
             serve whatever its own label says.
+        unknown_result_loses: Off (SwingVision exports): a last shot with
+            no In/Out/Net result leaves the winner unknown. On (the
+            independent tracker): such a shot lost the point - the tracker
+            writes no result for a loss whose net-or-long it did not see,
+            and stages winners only from its own calls.
 
     Returns:
         The reconstructed point, or None if `shots` is empty (a gap).
@@ -279,27 +286,45 @@ def reconstruct_point(
             return None
         return serve.result == "In" or (serve is live_serve and played_on)
 
-    first_serve_in = False if faulted_serve is not None else _landed_in(first_serve_shot)
+    if faulted_serve is not None or (
+        first_serve_shot is not None and second_serve_shot is not None
+    ):
+        # A first serve followed by a second serve was a fault, whatever its
+        # own Result cell says - inside one point group as across two.
+        first_serve_in = False
+    else:
+        first_serve_in = _landed_in(first_serve_shot)
     second_serve_in = _landed_in(second_serve_shot)
     double_fault = second_serve_shot is not None and second_serve_in is False
 
     last_shot = shots[-1]
     last_shot_by_host = last_shot.player == host_name
+    point_won: bool | None
     if double_fault:
         # The point was over at the serve; a return swatted back off a
         # fault is not a shot that decided anything.
         point_won = not is_serving
-    else:
+    elif last_shot.result == "In":
         # A shot that lands 'In' with no reply ends the point for its
-        # hitter (a winner); anything else (Out/Net) ends it against them.
-        point_won = last_shot_by_host if last_shot.result == "In" else not last_shot_by_host
+        # hitter (a winner).
+        point_won = last_shot_by_host
+    elif last_shot.result in ("Out", "Net") or unknown_result_loses:
+        point_won = not last_shot_by_host
+    else:
+        # No result recorded for the shot that ended it: who won is not
+        # known, and is left for a person rather than charged to the hitter.
+        point_won = None
 
-    point_end_type = _coarse_end_type(
-        is_serving=is_serving,
-        point_won=point_won,
-        shot_count=len(shots),
-        live_serve=live_serve,
-        double_fault=double_fault,
+    point_end_type = (
+        None
+        if point_won is None
+        else _coarse_end_type(
+            is_serving=is_serving,
+            point_won=point_won,
+            shot_count=len(shots),
+            live_serve=live_serve,
+            double_fault=double_fault,
+        )
     )
 
     net_approach = any(s.player == host_name and s.stroke in _NET_STROKES for s in shots)
@@ -406,6 +431,11 @@ def assign_game_set_boundaries(
         current_set_points.append(
             _to_point_record(point, game_number, point_in_game, current_game_is_tiebreak)
         )
+        if point.point_won is None:
+            # Not known: counted for nobody rather than guessed (the
+            # structure is replayed again from the reviewed winner at
+            # finalize - see review.retally_sets).
+            continue
         if point.point_won:
             host_points += 1
         else:
@@ -482,9 +512,9 @@ def _host_won_game(points: list[ReconstructedPoint]) -> bool:
     not. On a tie (only possible when points were misread) the last
     point decides, as it does in a real game.
     """
-    host = sum(point.point_won for point in points)
+    host = sum(bool(point.point_won) for point in points)
     guest = len(points) - host
-    return host > guest or (host == guest and points[-1].point_won)
+    return host > guest or (host == guest and bool(points[-1].point_won))
 
 
 def _tiebreak_end(points: list[ReconstructedPoint], start: int) -> int | None:
@@ -515,7 +545,7 @@ def _tiebreak_end(points: list[ReconstructedPoint], start: int) -> int | None:
     if end < len(points) and (end - start) % 2 == 1:
         for extra in range(_TIEBREAK_TURN_POINTS + 1):
             played = points[start : end + extra]
-            host = sum(point.point_won for point in played)
+            host = sum(bool(point.point_won) for point in played)
             guest = len(played) - host
             if max(host, guest) >= 7 and abs(host - guest) >= 2:
                 return end + extra
@@ -620,7 +650,7 @@ def assign_boundaries_by_server(points: list[ReconstructedPoint]) -> list[SetRec
 
 def _game_complete(points: list[ReconstructedPoint]) -> bool:
     """Whether the match's last game was played out, by its own score."""
-    host = sum(point.point_won for point in points)
+    host = sum(bool(point.point_won) for point in points)
     guest = len(points) - host
     return max(host, guest) >= _MIN_GAME_POINTS and abs(host - guest) >= 2
 
@@ -648,6 +678,11 @@ class ReconstructionResult:
             followed (its second serve) rather than scored as points of
             their own. Reported, like the two lists above, so the count
             of points never changes silently.
+        folded_across_gaps: Empty point numbers (also in skipped_points)
+            that a fault was folded across into its second serve, because
+            both serves were from the same side and close together (see
+            `_folds_across_gap`): taken as numbers SwingVision skipped,
+            not as lost points.
     """
 
     sets: list[SetRecord]
@@ -655,6 +690,48 @@ class ReconstructionResult:
     excluded_points: list[int]
     points: list[ReconstructedPoint]
     merged_fault_points: list[int] = field(default_factory=list)
+    folded_across_gaps: list[int] = field(default_factory=list)
+
+
+# The longest a fault and its second serve may be apart, start to start,
+# for the fold to reach across an empty point number. On the 2026-08-21
+# export a fault and its second serve are 5.6-20.8 s apart; the two folds
+# across an empty number (#91 -> #93, #128 -> #130) are 16.6 s each, and
+# the footage shows no point was played in between (2066 s and 3104 s).
+GAP_FOLD_SECONDS = 25.0
+
+
+def _folds_across_gap(
+    previous: list[RawShotRow], current: list[RawShotRow], max_seconds: float
+) -> bool:
+    """Whether a fault may fold into the next serve across an empty number.
+
+    An empty point number between them is either a point the recording
+    lost or a number SwingVision skipped. A lost point would put the next
+    serve on the other side (or, after two lost points, much later), so
+    the fold is kept only when both serves were struck from the same
+    recorded side and close together in time. Without a side or a time on
+    either serve, nothing shows that no point was lost, and the fault
+    stays a point of its own.
+
+    Args:
+        previous: The fault's attempt.
+        current: The attempt after the empty number(s).
+        max_seconds: The longest gap, serve to serve, that still folds.
+
+    Returns:
+        True when the two serves share a recorded side and are at most
+        `max_seconds` apart.
+    """
+    first = next((s for s in previous if s.shot_type in _SERVE_TYPES), None)
+    second = next((s for s in current if s.shot_type in _SERVE_TYPES), None)
+    if first is None or second is None:
+        return False
+    if not (first.hit_zone and second.hit_zone) or first.hit_zone != second.hit_zone:
+        return False
+    if first.video_time is None or second.video_time is None:
+        return False
+    return 0 <= second.video_time - first.video_time <= max_seconds
 
 
 def _has_rally_shot(shots: list[RawShotRow]) -> bool:
@@ -677,6 +754,8 @@ def reconstruct_all(
     fold_chains: bool = False,
     boundaries: str = "score",
     trust_serve_labels: bool = False,
+    unknown_result_loses: bool = False,
+    gap_fold_seconds: float = GAP_FOLD_SECONDS,
 ) -> ReconstructionResult:
     """Full pipeline: Shots rows -> SetRecords, for use when Points is empty.
 
@@ -705,6 +784,11 @@ def reconstruct_all(
             labelled `second_serve` (`is_second_serve_attempt`'s
             `trust_labels`) - what the independent tracker passes, since
             it labels second serves itself.
+        unknown_result_loses: See reconstruct_point; the tracker passes
+            True.
+        gap_fold_seconds: How far apart a fault and the next serve may
+            be for the fold to reach across an empty point number (see
+            `_folds_across_gap`).
 
     Raises:
         ValueError: If `boundaries` is neither.
@@ -725,6 +809,10 @@ def reconstruct_all(
     # With fold_chains, the first serve of the point `pending` belongs to,
     # when `pending` is itself a later attempt of that point.
     pending_fault: RawShotRow | None = None
+    # Empty point numbers met since `pending` arrived, and those a fault
+    # was folded across (see `_folds_across_gap`).
+    bridged: list[int] = []
+    folded_gaps: list[int] = []
     if grouped:
         # A gap point number has zero shots, so it never becomes a key in
         # `grouped` at all - iterating its keys would silently skip past
@@ -733,31 +821,64 @@ def reconstruct_all(
             point_shots = grouped.get(point_number, [])
             if not point_shots:
                 skipped.append(point_number)
+                # An empty number may be a lost point, or only a number
+                # SwingVision skipped. Which one is decided when the next
+                # attempt arrives (`_folds_across_gap`), so the pending
+                # attempt is held, and the empty number remembered.
+                if pending is not None:
+                    bridged.append(point_number)
+                continue
             elif not _has_rally_shot(point_shots):
                 excluded.append(point_number)
-            elif pending is not None and is_second_serve_attempt(
-                pending[1], point_shots, trust_labels=trust_serve_labels
+            elif (
+                pending is not None
+                and is_second_serve_attempt(
+                    pending[1], point_shots, trust_labels=trust_serve_labels
+                )
+                and (
+                    not bridged
+                    or _folds_across_gap(pending[1], point_shots, gap_fold_seconds)
+                )
             ):
                 fault = pending_fault or next(s for s in pending[1] if s.shot_type in _SERVE_TYPES)
                 merged_faults.append(pending[0])
+                folded_gaps.extend(bridged)
+                bridged = []
                 if fold_chains:
                     pending, pending_fault = (point_number, point_shots), fault
                     continue
                 points.append(
-                    reconstruct_point(point_number, point_shots, host_name, faulted_serve=fault)
+                    reconstruct_point(
+                        point_number,
+                        point_shots,
+                        host_name,
+                        faulted_serve=fault,
+                        unknown_result_loses=unknown_result_loses,
+                    )
                 )
                 pending = None
             else:
                 if pending is not None:
                     points.append(
                         reconstruct_point(
-                            pending[0], pending[1], host_name, faulted_serve=pending_fault
+                            pending[0],
+                            pending[1],
+                            host_name,
+                            faulted_serve=pending_fault,
+                            unknown_result_loses=unknown_result_loses,
                         )
                     )
                 pending, pending_fault = (point_number, point_shots), None
+                bridged = []
         if pending is not None:
             points.append(
-                reconstruct_point(pending[0], pending[1], host_name, faulted_serve=pending_fault)
+                reconstruct_point(
+                    pending[0],
+                    pending[1],
+                    host_name,
+                    faulted_serve=pending_fault,
+                    unknown_result_loses=unknown_result_loses,
+                )
             )
 
     if skipped:
@@ -793,6 +914,7 @@ def reconstruct_all(
         excluded_points=excluded,
         points=points,
         merged_fault_points=merged_faults,
+        folded_across_gaps=folded_gaps,
     )
 
 
@@ -828,6 +950,8 @@ def build_shot_pattern_summary(
     for point in points:
         shot_count = len(shots_by_point.get(point.point_number, []))
         rally_lengths.append(shot_count)
+        if point.point_won is None:
+            continue
         if shot_count <= _SHORT_RALLY_MAX_SHOTS:
             short_total += 1
             short_won += int(point.point_won)

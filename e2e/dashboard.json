@@ -157,6 +157,222 @@
       }
     },
     {
+      "name": "review-corrections",
+      "goto": "/",
+      "settle": 1200,
+      "actions": [
+        {
+          "click": "[data-testid='resume-2026-09-02_Sam.json']"
+        },
+        {
+          "wait": 900
+        },
+        {
+          "click": "[data-testid='toggle-shot-corrections']"
+        },
+        {
+          "wait": 900
+        },
+        {
+          "click": "[data-testid='shot-corrections'] button:has-text('Add a shot the tracker missed')"
+        },
+        {
+          "wait": 300
+        },
+        {
+          "click": "[data-testid='shot-corrections'] button:has-text('correction')"
+        },
+        {
+          "wait": 1200
+        },
+        {
+          "click": "[data-testid='shot-corrections'] tbody button:has-text('frame')"
+        },
+        {
+          "wait": 1500
+        }
+      ],
+      "assert": {
+        "selector_present": [
+          "[data-testid='shot-corrections']",
+          "[data-testid='correction-history']",
+          "[data-testid='frame-preview'] img",
+          "select[aria-label^='stroke of shot']"
+        ],
+        "text_present": [
+          "every change is logged",
+          "ADD A SHOT THE TRACKER MISSED",
+          "ADDED",
+          "USE THIS FRAME"
+        ],
+        "text_absent": [
+          "undefined",
+          "NaN",
+          "[object Object]"
+        ],
+        "no_horizontal_scroll": true
+      }
+    },
+    {
+      "name": "review-games",
+      "goto": "/",
+      "settle": 1200,
+      "actions": [
+        {
+          "click": "[data-testid='resume-2026-09-07_Riley.json']"
+        },
+        {
+          "wait": 1500
+        }
+      ],
+      "assert": {
+        "selector_present": [
+          "[data-testid='review-steps']",
+          "[data-testid='games-review']",
+          "[data-testid='games-sets']",
+          "[data-testid='games-discrepancy']",
+          "[data-testid='games-game']",
+          "[data-testid='games-won-by-you']"
+        ],
+        "text_present": [
+          "Do the games add up?",
+          "Games & sets (",
+          "SERVED BY BOTH PLAYERS",
+          "the Sets sheet",
+          "WON BY YOU",
+          "MERGE WITH THE GAME BEFORE",
+          "Footage of these games can"
+        ],
+        "text_absent": [
+          "undefined",
+          "NaN",
+          "[object Object]"
+        ],
+        "no_horizontal_scroll": true
+      }
+    },
+    {
+      "name": "label-list",
+      "goto": "/#/label",
+      "settle": 1200,
+      "assert": {
+        "selector_present": [
+          "[data-testid='label-matches']"
+        ],
+        "text_present": [
+          "Label a tracked match",
+          "2026-09-02",
+          "test split, started"
+        ],
+        "text_absent": [
+          "undefined",
+          "NaN",
+          "[object Object]"
+        ],
+        "no_horizontal_scroll": true
+      }
+    },
+    {
+      "name": "label-ball",
+      "goto": "/#/label/2026-09-02_Sam.json",
+      "settle": 1800,
+      "actions": [
+        {
+          "click": "[data-testid='label-frame']"
+        },
+        {
+          "wait": 300
+        },
+        {
+          "press": [
+            "body",
+            "Enter"
+          ]
+        },
+        {
+          "wait": 1500
+        }
+      ],
+      "assert": {
+        "selector_present": [
+          "[data-testid='label-frame'] img",
+          "[data-testid='ball-sidebar']",
+          "kbd"
+        ],
+        "text_present": [
+          "BALL FRAME",
+          "place the ball",
+          "not visible",
+          "TEST SPLIT"
+        ],
+        "text_absent": [
+          "undefined",
+          "NaN",
+          "[object Object]"
+        ],
+        "no_horizontal_scroll": true
+      }
+    },
+    {
+      "name": "label-window",
+      "goto": "/#/label/2026-09-02_Sam.json",
+      "settle": 1800,
+      "actions": [
+        {
+          "click": "[role='tab']:nth-child(2)"
+        },
+        {
+          "wait": 1800
+        }
+      ],
+      "assert": {
+        "selector_present": [
+          "[data-testid='window-sidebar']",
+          "[data-testid='event-list'] li",
+          "[data-testid='label-frame'] img"
+        ],
+        "text_present": [
+          "RALLY WINDOW",
+          "THE POINT",
+          "Every event in this window is labelled"
+        ],
+        "text_absent": [
+          "undefined",
+          "NaN",
+          "[object Object]"
+        ],
+        "no_horizontal_scroll": true
+      }
+    },
+    {
+      "name": "label-report",
+      "goto": "/#/label/2026-09-02_Sam.json",
+      "settle": 1800,
+      "actions": [
+        {
+          "click": "[role='tab']:nth-child(3)"
+        },
+        {
+          "wait": 2000
+        }
+      ],
+      "assert": {
+        "selector_present": [
+          "[data-testid='label-report']"
+        ],
+        "text_present": [
+          "Against the human benchmark",
+          "seen by person, tracker had a ball"
+        ],
+        "text_absent": [
+          "undefined",
+          "NaN",
+          "[object Object]"
+        ],
+        "no_horizontal_scroll": true
+      }
+    },
+    {
       "name": "journal",
       "goto": "/",
       "settle": 800,
@@ -292,6 +508,105 @@
       }
     },
     {
+      "name": "landscape",
+      "goto": "/",
+      "settle": 800,
+      "actions": [
+        {
+          "click": "header nav button:nth-child(3)"
+        },
+        {
+          "wait": 1800
+        },
+        {
+          "click": "[data-testid='landscape-section'] h2"
+        },
+        {
+          "wait": 2500
+        }
+      ],
+      "assert": {
+        "selector_present": [
+          "[data-testid='landscape-section']",
+          "[data-testid='landscape'] canvas",
+          "[data-testid='landscape-readout']",
+          "[data-testid='landscape-disclaimer']"
+        ],
+        "text_present": [
+          "Point landscape",
+          "points from 4 matches are drawn",
+          "the ones whose winner you confirmed",
+          "not coaching",
+          "TENDS TO GO WITH WINNING",
+          "TENDS TO GO WITH LOSING"
+        ],
+        "text_absent": [
+          "undefined",
+          "NaN",
+          "[object Object]"
+        ],
+        "no_horizontal_scroll": true
+      }
+    },
+    {
+      "name": "landscape-flat-provisional",
+      "goto": "/",
+      "settle": 800,
+      "actions": [
+        {
+          "click": "header nav button:nth-child(3)"
+        },
+        {
+          "wait": 1800
+        },
+        {
+          "click": "[data-testid='landscape-section'] h2"
+        },
+        {
+          "wait": 2500
+        },
+        {
+          "click": "[data-testid='landscape-basis-provisional']"
+        },
+        {
+          "wait": 2500
+        },
+        {
+          "click": "[data-testid='landscape-view-flat']"
+        },
+        {
+          "wait": 600
+        },
+        {
+          "click": "[data-testid='landscape-side-serve']"
+        },
+        {
+          "wait": 6000
+        }
+      ],
+      "assert": {
+        "selector_present": [
+          "[data-testid='landscape'] svg rect",
+          "[data-testid='landscape'] svg circle",
+          "[data-testid='landscape-provisional']"
+        ],
+        "selector_absent": [
+          "[data-testid='landscape'] canvas",
+          "[data-testid='landscape-updating']"
+        ],
+        "text_present": [
+          "Provisional:",
+          "not yet confirmed"
+        ],
+        "text_absent": [
+          "undefined",
+          "NaN",
+          "[object Object]"
+        ],
+        "no_horizontal_scroll": true
+      }
+    },
+    {
       "name": "film",
       "goto": "/",
       "settle": 800,
@@ -314,6 +629,278 @@
           "undefined",
           "NaN",
           "[object Object]"
+        ],
+        "no_horizontal_scroll": true
+      }
+    },
+    {
+      "name": "setup-check",
+      "goto": "/",
+      "settle": 1200,
+      "actions": [
+        {
+          "click": "[data-testid='setup-check-run']"
+        },
+        {
+          "wait": 300
+        },
+        {
+          "upload": [
+            "input[name='setup_file']",
+            "e2e/output/seed/setup_court.png"
+          ]
+        },
+        {
+          "select": [
+            "select[name='record']",
+            "1080p60"
+          ]
+        },
+        {
+          "click": "[data-testid='setup-check-run']"
+        },
+        {
+          "wait_for": "[data-testid='setup-check-result']"
+        },
+        {
+          "wait": 600
+        }
+      ],
+      "assert": {
+        "selector_present": [
+          "[data-testid='setup-check']",
+          "[data-testid='setup-check-preview']",
+          "[data-testid='setup-check-advice'] li",
+          "[data-testid='setup-check-score']"
+        ],
+        "text_present": [
+          "Check the camera before you record",
+          "SETUP SCORE, MEASURED",
+          "Raise the phone",
+          "FIX FIRST",
+          "PREDICTED, NOT MEASURED",
+          "hidden",
+          "What this check cannot know"
+        ],
+        "text_absent": [
+          "undefined",
+          "NaN",
+          "[object Object]",
+          "Add a photo or a short clip of the court first."
+        ],
+        "no_horizontal_scroll": true
+      }
+    },
+    {
+      "name": "companion-panel",
+      "goto": "/",
+      "settle": 1200,
+      "actions": [
+        {
+          "click": "[data-testid='show-pairing-code']"
+        },
+        {
+          "expect_text": "Single use",
+          "timeout": 20000
+        }
+      ],
+      "assert": {
+        "selector_present": [
+          "[data-testid='phone-companion']",
+          "[data-testid='pairing-code']",
+          "[data-testid='pairing-qr']",
+          "[data-testid='companion-lan-off']",
+          "[data-testid='companion-inbox']"
+        ],
+        "text_present": [
+          "Add a match from your phone",
+          "Single use · expires in",
+          "Who else is on this Wi-Fi?",
+          "python webapp/app.py --lan",
+          "Nothing waiting yet"
+        ],
+        "text_absent": [
+          "undefined",
+          "NaN",
+          "[object Object]",
+          "Invalid Date"
+        ],
+        "no_horizontal_scroll": true
+      }
+    },
+    {
+      "name": "phone-unpaired",
+      "viewports": [
+        "phone"
+      ],
+      "goto": "/mobile",
+      "settle": 800,
+      "assert": {
+        "selector_present": [
+          "[data-testid='pair-screen']",
+          "[data-testid='code-input']"
+        ],
+        "text_present": [
+          "Pair this phone",
+          "type the 8-digit code"
+        ],
+        "text_absent": [
+          "undefined",
+          "NaN",
+          "[object Object]",
+          "Invalid Date"
+        ],
+        "no_horizontal_scroll": true
+      }
+    },
+    {
+      "name": "phone-pair-upload",
+      "viewports": [
+        "phone"
+      ],
+      "goto": "/mobile",
+      "settle": 600,
+      "actions": [
+        {
+          "goto_eval": "async () => { const r = await fetch('/api/companion/pairing', { method: 'POST' }); const j = await r.json(); return '/mobile?chunk=32768&pace=250#code=' + j.code }"
+        },
+        {
+          "expect_text": "from Rally AI on your laptop"
+        },
+        {
+          "click": "[data-testid='pair-button']"
+        },
+        {
+          "expect_text": "How did it go?"
+        },
+        {
+          "fill": [
+            "input[name='date']",
+            "2026-09-12"
+          ]
+        },
+        {
+          "fill": [
+            "input[name='opponent']",
+            "Riley"
+          ]
+        },
+        {
+          "click": ".m-segmented label:has(input[name='result'][value='W'])"
+        },
+        {
+          "click": ".m-segmented label:has(input[name='energy_rating'][value='4'])"
+        },
+        {
+          "files": [
+            "[data-testid='export-input']",
+            [
+              "e2e/output/seed/phone/match_export.xlsx"
+            ]
+          ]
+        },
+        {
+          "files": [
+            "[data-testid='video-input']",
+            [
+              "e2e/output/seed/phone/match_clip.mp4"
+            ]
+          ]
+        },
+        {
+          "click": ".m-details summary"
+        },
+        {
+          "fill": [
+            "textarea[name='reviewer_note']",
+            "Sent from the phone check"
+          ]
+        },
+        {
+          "click": "[data-testid='consent'] input"
+        },
+        {
+          "click": "[data-testid='upload-button']"
+        },
+        {
+          "wait": 1800
+        },
+        {
+          "reload": true
+        },
+        {
+          "expect_text": "pick the same ones again"
+        },
+        {
+          "offline": true
+        },
+        {
+          "files": [
+            "[data-testid='resume-input']",
+            [
+              "e2e/output/seed/phone/match_export.xlsx",
+              "e2e/output/seed/phone/match_clip.mp4"
+            ]
+          ]
+        },
+        {
+          "expect_text": "Waiting for the network"
+        },
+        {
+          "offline": false
+        },
+        {
+          "expect_text": "Open Overview there",
+          "timeout": 45000
+        }
+      ],
+      "assert": {
+        "selector_present": [
+          "[data-testid='upload-done']"
+        ],
+        "text_present": [
+          "Riley",
+          "was already on the laptop, so the upload carried on"
+        ],
+        "text_absent": [
+          "undefined",
+          "NaN",
+          "[object Object]",
+          "Invalid Date"
+        ],
+        "no_horizontal_scroll": true
+      }
+    },
+    {
+      "name": "companion-inbox",
+      "viewports": [
+        "phone"
+      ],
+      "goto": "/",
+      "settle": 1500,
+      "actions": [
+        {
+          "click": "[data-testid^='inbox-review-']"
+        },
+        {
+          "wait": 1200
+        }
+      ],
+      "assert": {
+        "selector_present": [
+          "[data-testid='paired-devices']"
+        ],
+        "text_present": [
+          "Riley",
+          "STAGED",
+          "Sent from the phone check",
+          "ASK CLAUDE FOR A READ"
+        ],
+        "text_absent": [
+          "undefined",
+          "NaN",
+          "[object Object]",
+          "Invalid Date"
         ],
         "no_horizontal_scroll": true
       }

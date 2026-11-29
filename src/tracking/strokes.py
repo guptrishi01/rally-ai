@@ -1,10 +1,12 @@
 """Strokes: naming each hit a serve, forehand, backhand, volley or overhead.
 
-There is **no labelled training data** for this camera, so nothing here is
-learned from examples. `RuleStrokeClassifier` names a stroke from geometry
-the earlier stages already measured, and says `unknown` when that geometry
-does not decide it. The `StrokeClassifier` protocol is the seam a trained
-classifier would later plug into.
+Nothing in this module is learned from examples. `RuleStrokeClassifier`
+names a stroke from geometry the earlier stages already measured, and says
+`unknown` when that geometry does not decide it. The `StrokeClassifier`
+protocol is the seam other classifiers plug into: `tracking.stroke_model`
+has a learned one (trained on weak labels from the owner's own export) and
+a hybrid of the two. `HitContext.shot` and `HitContext.ball_path` exist for
+the learned one; the rules ignore them.
 
 The rules
 ---------
@@ -83,6 +85,7 @@ from .events import (
     DOWN_THE_LINE,
     EventTrack,
     HitEvent,
+    Shot,
 )
 from .players import AD, DEUCE, FAR, NEAR, Box, PlayerTracks, _as_array
 from .provenance import Provenance, Tagged
@@ -315,6 +318,54 @@ def estimate_poses(
 
 
 @dataclass(frozen=True)
+class BallPath:
+    """The ball's image positions around one hit.
+
+    Attributes:
+        times: (N,) seconds relative to the hit (negative before it).
+        image_xy: (N, 2) the ball's image position at each, pixels.
+    """
+
+    times: np.ndarray
+    image_xy: np.ndarray
+
+
+def ball_path(ball: Any, pts: float, before: float, after: float) -> BallPath | None:
+    """Collects the ball's known image positions around a moment.
+
+    Works on both shapes of ball state the tracker has: a chunk's
+    `ball.BallTrack` (observations) and a merged run's
+    `stitch.CompactBallTrack` (arrays, NaN where unknown).
+
+    Args:
+        ball: The ball state.
+        pts: The moment, seconds.
+        before: How long before it to look.
+        after: How long after it.
+
+    Returns:
+        The positions inside the window, in time order, or None when there
+        are none.
+    """
+    if hasattr(ball, "image_xy") and hasattr(ball, "frame_pts"):
+        times = np.asarray(ball.frame_pts, dtype=float)
+        low = int(np.searchsorted(times, pts - before, side="left"))
+        high = int(np.searchsorted(times, pts + after, side="right"))
+        xy = np.asarray(ball.image_xy, dtype=float)[low:high]
+        moments = times[low:high]
+        known = ~np.isnan(xy).any(axis=1)
+        moments, xy = moments[known], xy[known]
+    else:
+        observations = getattr(ball, "observations", ())
+        inside = [o for o in observations if pts - before <= o.pts <= pts + after]
+        moments = np.array([o.pts for o in inside], dtype=float)
+        xy = np.array([o.image_xy for o in inside], dtype=float).reshape(-1, 2)
+    if not len(moments):
+        return None
+    return BallPath(times=moments - pts, image_xy=xy)
+
+
+@dataclass(frozen=True)
 class HitContext:
     """Everything a stroke classifier is given about one hit.
 
@@ -331,6 +382,10 @@ class HitContext:
         box: The hitter's box at contact, or None when not tracked.
         poses: Poses of the hitter around contact, if any were estimated.
         handedness: "right" or "left": the hand this person plays with.
+        shot: The shot this hit starts (its bounce, speed and direction),
+            or None when not known. Read by the learned classifier only.
+        ball_path: The ball's image positions around contact, or None.
+            Read by the learned classifier only.
     """
 
     index: int
@@ -341,6 +396,8 @@ class HitContext:
     box: Box | None
     poses: tuple[PoseSample, ...]
     handedness: str
+    shot: Shot | None = None
+    ball_path: BallPath | None = None
 
 
 @dataclass(frozen=True)
@@ -662,6 +719,8 @@ def hit_contexts(
                 box=None if person is None else person.box,
                 poses=tuple(poses.get(shot.index, ())),
                 handedness=hands.get(hit.player, "right"),
+                shot=shot,
+                ball_path=ball_path(events.ball, hit.pts, config.path_before, config.path_after),
             )
         )
         last[hit.side] = previous = hit.pts

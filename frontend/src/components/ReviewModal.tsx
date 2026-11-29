@@ -1,7 +1,9 @@
-import { useEffect, useState } from 'react'
+import { useCallback, useEffect, useState } from 'react'
 import { AnimatePresence, motion } from 'motion/react'
 import { api } from '../api'
 import FootagePanel from './FootagePanel'
+import GamesReviewStep from './GamesReview'
+import ShotCorrections from './ShotCorrections'
 import {
   MatchTrackingNote,
   PointTrackingPanel,
@@ -9,7 +11,13 @@ import {
   StrokeCell,
   traceFor,
 } from './TrackerProvenance'
-import { POINT_END_TYPES, WINNING_END_TYPES, type FlaggedPoint, type PendingDetail } from '../types'
+import {
+  POINT_END_TYPES,
+  WINNING_END_TYPES,
+  type FlaggedPoint,
+  type PendingDetail,
+  type PointCorrections,
+} from '../types'
 
 interface ReviewModalProps {
   detail: PendingDetail
@@ -40,17 +48,100 @@ export default function ReviewModal({ detail, onAllConfirmed, onClose }: ReviewM
         detail.points.map((p) => [
           pointKey(p),
           {
-            // A tracked point with no winner starts with nothing chosen:
-            // the tracker's suggestion is shown, never pre-selected.
-            endType: p.ai_suggested_point_end_type ?? p.point_end_type ?? '',
+            // Nothing anyone guessed is pre-selected for a point with no
+            // winner, and Claude's read never is: it is offered as a chip
+            // the reviewer has to pick (see "Use this").
+            endType: p.point_won === null ? '' : (p.point_end_type ?? ''),
             netApproach: p.net_approach,
           },
         ]),
       ),
   )
   const [confirming, setConfirming] = useState<string | null>(null)
+  const [fixing, setFixing] = useState<string | null>(null)
+  // The "Games & sets" step (SwingVision imports): what the points add up
+  // to. Finalize waits for it as it waits for the points.
+  const gamesApply = Boolean(detail.games_review_applies)
+  const [gamesOpen, setGamesOpen] = useState(detail.games_remaining ?? 0)
+  const [step, setStep] = useState<'points' | 'games'>(
+    gamesApply && detail.points.length === 0 && (detail.games_remaining ?? 0) > 0
+      ? 'games'
+      : 'points',
+  )
+  const pointsLeft = points.length
+  const onGamesChanged = useCallback(
+    (open: number) => {
+      setGamesOpen(open)
+      if (open === 0 && pointsLeft === 0) onAllConfirmed()
+    },
+    [pointsLeft, onAllConfirmed],
+  )
+
+  /** Brings one point to the front of the queue and shows the Points step. */
+  function reviewPoint(target: { set_number: number; game_number: number; point_number: number }) {
+    const key = pointKey(target)
+    setPoints((prev) => {
+      const found = prev.find((p) => pointKey(p) === key)
+      return found ? [found, ...prev.filter((p) => pointKey(p) !== key)] : prev
+    })
+    setStep('points')
+  }
+
+  /** Called when the last flagged point is settled: on to the games, or done. */
+  function pointsFinished(gamesRemaining: number | undefined) {
+    if (gamesApply && (gamesRemaining ?? 0) > 0) {
+      setGamesOpen(gamesRemaining ?? 0)
+      setStep('games')
+    } else {
+      onAllConfirmed()
+    }
+  }
+
+  /** Folds a point's regenerated fields and corrected shots back into the queue. */
+  function applyCorrections(point: FlaggedPoint, next: PointCorrections) {
+    const key = pointKey(point)
+    setPoints((prev) =>
+      prev.map((p) =>
+        pointKey(p) !== key
+          ? p
+          : {
+              ...p,
+              point_won: next.point_won,
+              point_end_type: next.point_end_type,
+              net_approach: next.net_approach,
+              corrections: next.history.length,
+              shots: next.shots
+                .filter((s) => s.status !== 'deleted')
+                .map((s) => ({
+                  shot_number: s.row.shot_number,
+                  player: s.row.player,
+                  type: s.row.shot_type,
+                  stroke: s.row.stroke,
+                  result: s.row.result,
+                  video_time: s.row.video_time,
+                  id: s.id,
+                  status: s.status as 'tracker' | 'edited' | 'added',
+                  changed: s.changed,
+                  trace_shot_number: s.original?.shot_number ?? null,
+                })),
+            },
+      ),
+    )
+    // The derived ending becomes the starting choice only when nothing was
+    // chosen yet; it is still confirmed by a person below.
+    setChoices((prev) => ({
+      ...prev,
+      [key]: {
+        endType: prev[key]?.endType || next.point_end_type || '',
+        netApproach: next.net_approach,
+      },
+    }))
+  }
   const [suggesting, setSuggesting] = useState(false)
   const [error, setError] = useState<string | null>(null)
+  // A footage run writes verdicts as it goes; confirming meanwhile is held
+  // back so the two never race over the same point.
+  const [footageRunning, setFootageRunning] = useState(false)
 
   const total = detail.points.length
   const done = total - points.length
@@ -69,19 +160,8 @@ export default function ReviewModal({ detail, onAllConfirmed, onClose }: ReviewM
     setError(null)
     try {
       const updated = await api.suggest(detail.json_filename)
+      // Suggestions are shown beside each point, never chosen for it.
       setPoints(updated.points)
-      setChoices((prev) => {
-        const next = { ...prev }
-        for (const p of updated.points) {
-          if (p.ai_suggested_point_end_type) {
-            next[pointKey(p)] = {
-              ...next[pointKey(p)],
-              endType: p.ai_suggested_point_end_type,
-            }
-          }
-        }
-        return next
-      })
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Failed to get suggestions.')
     } finally {
@@ -104,8 +184,9 @@ export default function ReviewModal({ detail, onAllConfirmed, onClose }: ReviewM
         net_approach: choice.netApproach,
       })
       setPoints((prev) => prev.filter((p) => pointKey(p) !== key))
+      if (result.games_remaining !== undefined) setGamesOpen(result.games_remaining)
       if (result.flags_remaining === 0) {
-        onAllConfirmed()
+        pointsFinished(result.games_remaining)
       }
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Failed to confirm point.')
@@ -140,7 +221,11 @@ export default function ReviewModal({ detail, onAllConfirmed, onClose }: ReviewM
             <div>
               <p className="eyebrow">Confirm before it counts</p>
               <h2 className="h2 mt-3">
-                {points.length === 0 ? 'All points confirmed' : 'Was this point yours?'}
+                {step === 'games'
+                  ? 'Do the games add up?'
+                  : points.length === 0
+                    ? 'All points confirmed'
+                    : 'Was this point yours?'}
               </h2>
               <p className="num mt-2 text-[13px] text-[var(--color-dim)]">
                 {detail.date} · {detail.opponent}
@@ -172,6 +257,40 @@ export default function ReviewModal({ detail, onAllConfirmed, onClose }: ReviewM
         </div>
 
         <div className="flex-1 overflow-y-auto px-8 py-7">
+          {gamesApply && (
+            <div className="mb-6 flex flex-wrap gap-2" role="tablist" data-testid="review-steps">
+              {(
+                [
+                  ['points', `Points (${points.length} left)`],
+                  ['games', `Games & sets (${gamesOpen} open)`],
+                ] as const
+              ).map(([key, label]) => (
+                <button
+                  key={key}
+                  role="tab"
+                  aria-selected={step === key}
+                  data-testid={`review-step-${key}`}
+                  onClick={() => setStep(key)}
+                  className="rounded-full border px-4 py-2 text-[13px] transition-colors"
+                  style={{
+                    borderColor: step === key ? 'var(--color-accent)' : 'var(--color-line-strong)',
+                    color: step === key ? 'var(--color-accent)' : 'var(--color-dim)',
+                  }}
+                >
+                  {label}
+                </button>
+              ))}
+            </div>
+          )}
+
+          {step === 'games' ? (
+            <GamesReviewStep
+              jsonFilename={detail.json_filename}
+              onReviewPoint={reviewPoint}
+              onChanged={onGamesChanged}
+            />
+          ) : (
+          <>
           <button
             onClick={handleSuggest}
             disabled={suggesting || points.length === 0}
@@ -188,12 +307,13 @@ export default function ReviewModal({ detail, onAllConfirmed, onClose }: ReviewM
 
           <FootagePanel
             jsonFilename={detail.json_filename}
+            onRunningChange={setFootageRunning}
             onFinished={async () => {
               // Points the footage confirmed are no longer flagged, so pull
               // the queue again rather than walking ones already settled.
               const fresh = await api.pendingDetail(detail.json_filename)
               setPoints(fresh.points)
-              if (fresh.points.length === 0) onAllConfirmed()
+              if (fresh.points.length === 0) pointsFinished(fresh.games_remaining)
             }}
           />
 
@@ -264,6 +384,19 @@ export default function ReviewModal({ detail, onAllConfirmed, onClose }: ReviewM
                   </motion.span>
                 </div>
 
+                <p className="num mt-2 text-[12px] text-[var(--color-dim)]" data-testid="serve-facts">
+                  {current.is_serving ? 'You served' : 'Your opponent served'} · first serve{' '}
+                  {current.first_serve_in == null ? 'unknown' : current.first_serve_in ? 'in' : 'out'}
+                  {current.first_serve_in === false &&
+                    ` · second serve ${
+                      current.second_serve_in == null
+                        ? 'unknown'
+                        : current.second_serve_in
+                          ? 'in'
+                          : 'out'
+                    }`}
+                </p>
+
                 {uncalled && (
                   <div className="panel-sunk mt-5 p-4" data-testid="winner-unknown">
                     <p className="eyebrow">The tracker did not call this point</p>
@@ -327,6 +460,23 @@ export default function ReviewModal({ detail, onAllConfirmed, onClose }: ReviewM
                       <strong>{current.ai_suggested_point_end_type.replace(/_/g, ' ')}</strong> —{' '}
                       {current.ai_suggestion_reasoning}
                     </p>
+                    {choice.endType !== current.ai_suggested_point_end_type && (
+                      <button
+                        className="btn btn-ghost btn-sm mt-3"
+                        data-testid="use-suggestion"
+                        onClick={() =>
+                          setChoices((prev) => ({
+                            ...prev,
+                            [pointKey(current)]: {
+                              ...prev[pointKey(current)],
+                              endType: current.ai_suggested_point_end_type ?? '',
+                            },
+                          }))
+                        }
+                      >
+                        Use this
+                      </button>
+                    )}
                   </div>
                 )}
 
@@ -366,15 +516,49 @@ export default function ReviewModal({ detail, onAllConfirmed, onClose }: ReviewM
                             <td className="py-2 pr-4">{s.result}</td>
                             {current.tracking && (
                               <td className="min-w-[12rem] py-2">
-                                <ShotProvenanceLine
-                                  shot={traceFor(current.tracking, s.shot_number)}
-                                />
+                                {s.status === 'added' ? (
+                                  <span className="eyebrow">added by you</span>
+                                ) : (
+                                  <ShotProvenanceLine
+                                    shot={traceFor(
+                                      current.tracking,
+                                      s.trace_shot_number ?? s.shot_number,
+                                    )}
+                                  />
+                                )}
+                                {s.status === 'edited' && s.changed?.length ? (
+                                  <span className="eyebrow ml-2" style={{ color: 'var(--color-accent)' }}>
+                                    corrected: {s.changed.join(', ')}
+                                  </span>
+                                ) : null}
                               </td>
                             )}
                           </tr>
                         ))}
                       </tbody>
                     </table>
+                  </div>
+                )}
+
+                {detail.source === 'tracker' && current.source_point_number != null && (
+                  <div className="mt-4">
+                    <button
+                      className="btn btn-ghost btn-sm"
+                      data-testid="toggle-shot-corrections"
+                      onClick={() =>
+                        setFixing((open) => (open === pointKey(current) ? null : pointKey(current)))
+                      }
+                    >
+                      {fixing === pointKey(current) ? 'Done fixing shots' : 'Fix the shots'}
+                      {current.corrections ? ` (${current.corrections} change${current.corrections === 1 ? '' : 's'})` : ''}
+                    </button>
+                    {fixing === pointKey(current) && (
+                      <ShotCorrections
+                        jsonFilename={detail.json_filename}
+                        sourcePointNumber={current.source_point_number}
+                        onChanged={(next) => applyCorrections(current, next)}
+                      />
+                    )}
                   </div>
                 )}
 
@@ -432,8 +616,14 @@ export default function ReviewModal({ detail, onAllConfirmed, onClose }: ReviewM
 
                   <button
                     onClick={() => handleConfirm(current)}
-                    disabled={confirming === pointKey(current) || !chosen}
-                    title={chosen ? undefined : 'Choose how the point ended first'}
+                    disabled={confirming === pointKey(current) || !chosen || footageRunning}
+                    title={
+                      footageRunning
+                        ? 'Wait for the footage check to finish'
+                        : chosen
+                          ? undefined
+                          : 'Choose how the point ended first'
+                    }
                     className="btn"
                   >
                     {confirming === pointKey(current) ? 'Confirming…' : 'Confirm point'}
@@ -451,15 +641,30 @@ export default function ReviewModal({ detail, onAllConfirmed, onClose }: ReviewM
                 <p className="h3" style={{ color: 'var(--color-win)' }}>
                   Every flagged point has a decision on it.
                 </p>
-                <p className="lede mt-3 text-[15px]">
-                  Close this and finalize the match to write it into your stats.
-                </p>
-                <button onClick={onClose} className="btn mt-6">
-                  Back to the form
-                </button>
+                {gamesApply && gamesOpen > 0 ? (
+                  <>
+                    <p className="lede mt-3 text-[15px]">
+                      {gamesOpen} thing(s) about the games and sets still don&rsquo;t add up.
+                    </p>
+                    <button onClick={() => setStep('games')} className="btn mt-6">
+                      Check the games
+                    </button>
+                  </>
+                ) : (
+                  <>
+                    <p className="lede mt-3 text-[15px]">
+                      Close this and finalize the match to write it into your stats.
+                    </p>
+                    <button onClick={onClose} className="btn mt-6">
+                      Back to the form
+                    </button>
+                  </>
+                )}
               </motion.div>
             )}
           </AnimatePresence>
+          </>
+          )}
         </div>
       </motion.div>
     </motion.div>

@@ -122,7 +122,8 @@ def point_provenance(block: Mapping | None) -> dict | None:
         None when there is no block. Otherwise the attempt's kind, its
         segmentation confidence and the reasons behind it, the server's
         end, whether a first-serve fault was folded into it, how the
-        point's ending is known (`ending`: "seen", "rules" or "unseen",
+        point's ending is known (`ending`: "seen", "not_arrived", "estimated", "rules"
+        or "unseen",
         with a sentence, and the winner call - `call` "confident",
         "suggestion" or "unknown", with `host_won` (the called or
         suggested winner), its `reason` and the game's `readings`; only

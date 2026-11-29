@@ -8,6 +8,9 @@ interface FootagePanelProps {
   /** Called when a run finishes, so the caller can reload the points it
    *  auto-confirmed out of the queue. */
   onFinished: () => void
+  /** Told whenever a run starts or stops, so the caller can hold back
+   *  confirmations while the run is writing verdicts. */
+  onRunningChange?: (running: boolean) => void
 }
 
 /**
@@ -19,7 +22,11 @@ interface FootagePanelProps {
  * at the full recording — this says so plainly instead of offering a button
  * that would check the wrong rallies.
  */
-export default function FootagePanel({ jsonFilename, onFinished }: FootagePanelProps) {
+export default function FootagePanel({
+  jsonFilename,
+  onFinished,
+  onRunningChange,
+}: FootagePanelProps) {
   const [status, setStatus] = useState<FootageStatus | null>(null)
   const [error, setError] = useState<string | null>(null)
   const [starting, setStarting] = useState(false)
@@ -41,6 +48,10 @@ export default function FootagePanel({ jsonFilename, onFinished }: FootagePanelP
   // Poll only while a run is actually going, and tell the caller once, so a
   // finished run doesn't keep refetching the whole review queue.
   const running = status?.job?.state === 'running'
+  useEffect(() => {
+    onRunningChange?.(running)
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [running])
   useEffect(() => {
     if (!running) {
       if (status?.job?.state === 'done' && !finishedRef.current) {
@@ -74,6 +85,15 @@ export default function FootagePanel({ jsonFilename, onFinished }: FootagePanelP
   const progress = job?.progress
   const summary = job?.summary
   const total = status.eligible_points - status.already_checked
+  // What the run costs on the backend it will actually use: nothing billed
+  // on the subscription (the API price only as a labelled reference).
+  const subscription = status.backend === 'claude-code'
+  const minutes = status.estimate_minutes ?? null
+  const time =
+    minutes === null ? '' : minutes >= 90 ? `~${Math.round(minutes / 60)} h` : `~${minutes} min`
+  const price = subscription
+    ? `no API charge${status.list_price_usd != null ? ` (API list price ~$${status.list_price_usd.toFixed(2)}, reference only)` : ''}`
+    : `~$${status.estimate_usd?.toFixed(2)}`
   // The uploader's rally count caps what any check can reach, so it sits
   // with the denominator wherever the denominator is shown.
   const coverage = (played: number, rallies: number | null) => (
@@ -88,8 +108,9 @@ export default function FootagePanel({ jsonFilename, onFinished }: FootagePanelP
       <div className="flex flex-wrap items-baseline justify-between gap-3">
         <span className="eyebrow">Check against footage</span>
         {status.available && !job && (
-          <span className="eyebrow num">
-            {total} points &middot; ~${status.estimate_usd?.toFixed(2)}
+          <span className="eyebrow num" data-testid="footage-estimate">
+            {total} points &middot; {subscription ? 'subscription' : `~$${status.estimate_usd?.toFixed(2)}`}
+            {time && <> &middot; {time}</>}
           </span>
         )}
       </div>
@@ -112,8 +133,13 @@ export default function FootagePanel({ jsonFilename, onFinished }: FootagePanelP
             told what the tracker recorded. Points where both agree are confirmed for you;
             anything it can&rsquo;t settle still comes to you, with its reading attached.
           </p>
+          <p className="num mt-2 text-[12px] text-[var(--color-dim)]">
+            {subscription ? 'Through your Claude Code subscription' : 'Through the Anthropic API'}
+            : {price}
+            {time && `, ${time}`}.
+          </p>
           <button className="btn btn-sm mt-4" onClick={start} disabled={starting}>
-            {starting ? 'Starting…' : `Check ${total} points (~$${status.estimate_usd?.toFixed(2)})`}
+            {starting ? 'Starting…' : `Check ${total} points`}
           </button>
         </>
       )}
@@ -136,7 +162,7 @@ export default function FootagePanel({ jsonFilename, onFinished }: FootagePanelP
                   &middot; {progress.not_in_footage} not in this footage
                 </>
               )}{' '}
-              &middot; ${progress.usd.toFixed(2)} so far
+              {!subscription && <>&middot; ${progress.usd.toFixed(2)} so far</>}
             </p>
           </motion.div>
         )}
@@ -176,7 +202,7 @@ export default function FootagePanel({ jsonFilename, onFinished }: FootagePanelP
             )}
           </p>
           <p className="num mt-2 text-[12px] text-[var(--color-dim)]">
-            Cost ${summary.usd.toFixed(2)}
+            {subscription ? 'Billed $0.00 (subscription)' : `Cost $${summary.usd.toFixed(2)}`}
           </p>
           {summary.not_in_footage > 0 && (
             <p className="mt-2 text-[12px] leading-relaxed text-[var(--color-dim)]">

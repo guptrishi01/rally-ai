@@ -29,6 +29,7 @@ from tracking import pipeline as tp
 from tracking.assemble import MatchSetup, TrackingBlock
 from tracking.calibrate import CalibrationResult
 from tracking.config import (
+    BallConfig,
     DeadTimeConfig,
     PipelineConfig,
     PlayerConfig,
@@ -501,6 +502,42 @@ def test_checkpoints_from_other_settings_are_refused_until_forced(
     assert review.load_pending(ingest(changed, tmp_path, force=True)).sets
 
 
+@pytest.mark.parametrize(
+    "other_name",
+    [
+        "ball-heatmap-v1@test [512x288 frame]",
+        "ball-heatmap-v1@test [512x288 far(6m) stride 4 dense 0.5s]",
+        "motion-ball-v1+ball-heatmap-v1@test [512x288 far(6m)]",
+    ],
+)
+def test_checkpoints_from_another_ball_detector_or_its_settings_are_refused(
+    calibration, scripted, import_config, tmp_path, other_name
+):
+    pipeline, _ = make_pipeline(calibration, scripted, import_config)
+
+    def kill(progress):
+        if progress.stage == "tracking" and progress.chunks_done == 1:
+            raise RuntimeError("killed")
+
+    with pytest.raises(RuntimeError):
+        ingest(pipeline, tmp_path, progress=kill)
+
+    class Other(NoBall):
+        name = other_name
+
+    changed, _ = make_pipeline(
+        calibration, scripted, import_config, ball_detector=lambda _cal, _fps: Other()
+    )
+    with pytest.raises(tp.CheckpointMismatchError, match="fingerprint"):
+        ingest(changed, tmp_path)
+    extended = TrackerConfig(
+        ball=BallConfig(extend_backward=True), pipeline=PipelineConfig(chunk_seconds=300.0)
+    )
+    linked_differently, _ = make_pipeline(calibration, scripted, import_config, config=extended)
+    with pytest.raises(tp.CheckpointMismatchError, match="fingerprint"):
+        ingest(linked_differently, tmp_path)
+
+
 def test_a_stale_manifest_with_no_chunks_is_simply_replaced(
     calibration, scripted, import_config, tmp_path
 ):
@@ -893,6 +930,18 @@ def test_unfamiliar_conditions_alone_recommend_retraining():
     assert "much brighter than the conditions" in advice.note
     assert "court colour unlike the reference's" in advice.note
     assert "has not been tried in these conditions before" in advice.note
+
+
+def test_unfamiliar_conditions_with_no_rally_found_never_claim_tracking_held_up():
+    # The robustness bench's clay-coloured clip: no hit at all, and the note
+    # used to say "Ball tracking held up on this match".
+    advice = tp.retraining_advice(
+        _ball("." * 100), [], _quality(shots=0), _scene(136.0, (171, 130, 73)), None,
+        _reference(),
+    )
+    assert advice.recommended and advice.measures["rally_frames"] == 0
+    assert "held up on this match" not in advice.note
+    assert "could not be checked: no rally was found" in advice.note
 
 
 def test_without_a_reference_conditions_are_not_compared_and_thresholds_are_fallbacks():
@@ -1565,6 +1614,28 @@ def test_staging_again_needs_every_checkpoint(calibration, scripted, import_conf
         ingest(make_pipeline(calibration, scripted, import_config)[0], tmp_path, restage=True)
 
 
+def test_staging_again_records_the_checkpoints_ball_detector_and_builds_none(
+    calibration, scripted, import_config, tmp_path
+):
+    pipeline, _ = make_pipeline(calibration, scripted, import_config)
+    ingest(pipeline, tmp_path)
+
+    def never(_cal, _fps):
+        raise AssertionError("a re-stage must not build a ball detector (or load its model)")
+
+    never.detector_name = "ball-heatmap-v1@test [512x288 frame]"
+    other, _ = make_pipeline(calibration, scripted, import_config, ball_detector=never)
+    record = review.load_pending(ingest(other, tmp_path, restage=True))
+    assert record.tracking["models"]["ball"] == "no-ball-v1"
+    (note,) = [n for n in record.import_notes if "whose ball was found by" in n]
+    assert "no-ball-v1" in note and never.detector_name in note and "--force" in note
+
+    never.detector_name = "no-ball-v1"
+    same, _ = make_pipeline(calibration, scripted, import_config, ball_detector=never)
+    record = review.load_pending(ingest(same, tmp_path, restage=True))
+    assert not any("whose ball was found by" in n for n in record.import_notes)
+
+
 def test_the_runs_sounds_reach_segmentation_each_once(
     calibration, scripted, import_config, tmp_path, monkeypatch
 ):
@@ -1593,6 +1664,26 @@ def test_the_runs_sounds_reach_segmentation_each_once(
     heard.clear()
     ingest(silent, tmp_path, date="2026-08-23")
     assert heard[-1] is None
+
+
+def test_a_recording_with_no_readable_sound_says_so(
+    calibration, scripted, import_config, tmp_path
+):
+    silent, _ = make_pipeline(calibration, scripted, import_config)
+    notes = review.load_pending(ingest(silent, tmp_path)).import_notes
+    assert any("has no sound the tracker could read" in note for note in notes)
+    heard = events.AudioOnsets(np.array([1.0]), np.array([2.0]))
+    loud, _ = make_pipeline(
+        calibration, scripted, import_config, audio_reader=lambda *_: heard
+    )
+    notes = review.load_pending(ingest(loud, tmp_path, date="2026-08-24")).import_notes
+    assert not any("no sound" in note for note in notes)
+
+
+def test_hits_with_no_point_among_them_are_reported_not_passed_over():
+    assert tp.no_point_notes(3, 20) == [] and tp.no_point_notes(0, 0) == []
+    (note,) = tp.no_point_notes(0, 6)
+    assert note.startswith("No point was found although 6 hit(s) were")
 
 
 def test_a_change_of_ends_the_review_adds_renames_everyone_after_it(

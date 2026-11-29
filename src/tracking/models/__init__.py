@@ -40,9 +40,11 @@ logger = logging.getLogger(__name__)
 
 __all__ = [
     "BALL_HEATMAP",
+    "BALL_HEATMAP_V1",
     "PERSON_YOLO",
     "POSE_YOLO",
     "REGISTRY",
+    "STROKE_LOGREG",
     "BackendMissingError",
     "LoadedModel",
     "TorchScriptHeatmap",
@@ -56,6 +58,7 @@ __all__ = [
     "load_person_model",
     "load_pose_model",
     "model_spec",
+    "stroke_model_path",
     "weights_checksum",
 ]
 
@@ -118,6 +121,16 @@ BALL_HEATMAP = ModelSpec(
     licence="first-party",
 )
 
+BALL_HEATMAP_V1 = ModelSpec(
+    name="ball-heatmap-v1",
+    task="ball_heatmap",
+    backend="torch",
+    weights="ball-heatmap-v1.pt",
+    release="first-party 2026-11-26 (Colab, one daylight match, tracker-made labels)",
+    licence="first-party",
+    sha256="c655cf6badfb03a388848c3c9cf073c8ac04985bed4ced2f19f5a6b3f71228a9",
+)
+
 POSE_YOLO = ModelSpec(
     name="yolo11n-pose",
     task="pose",
@@ -128,8 +141,19 @@ POSE_YOLO = ModelSpec(
     sha256="869e83fcdffdc7371fa4e34cd8e51c838cc729571d1635e5141e3075e9319dc0",
 )
 
+STROKE_LOGREG = ModelSpec(
+    name="stroke-logreg-v1",
+    task="stroke",
+    backend="numpy",
+    weights="stroke-logreg-v1.json",
+    release="trained on the owner's 2026-08-21 match (scripts/train_stroke_model.py)",
+    licence="first-party",
+    sha256="3ae95859de244c6d5743fe838049c5d2d8c39c23283361cd1f95f2020b0b0347",
+)
+
 REGISTRY: dict[str, ModelSpec] = {
-    spec.name: spec for spec in (PERSON_YOLO, BALL_HEATMAP, POSE_YOLO)
+    spec.name: spec
+    for spec in (PERSON_YOLO, BALL_HEATMAP, BALL_HEATMAP_V1, POSE_YOLO, STROKE_LOGREG)
 }
 
 
@@ -348,8 +372,59 @@ class TorchScriptHeatmap:
             heat = self.module(self._torch.from_numpy(np.ascontiguousarray(frames)))
         return np.asarray(heat.detach().cpu().numpy(), dtype=float)
 
+    @property
+    def can_crop(self) -> bool:
+        """True when the module exposes its network, so a region can be run alone."""
+        return hasattr(self.module, "net")
 
-def load_ball_heatmap(config: ModelConfig | None = None) -> LoadedModel:
+    def predict_region(self, frames: Any) -> Any:
+        """Scores a region of frames that are already at the model's own scale.
+
+        The exported wrapper always resizes to its fixed input size, so a
+        crop cannot go through it. This feeds the wrapper's own network
+        with the wrapper's own normalisation (uint8 RGB / 255, the three
+        frames' channels stacked in order) - `check_region_path` confirms
+        on load that the two agree on the full-size input.
+
+        Args:
+            frames: (3, h, w, 3) uint8 RGB, h and w multiples of 8.
+
+        Returns:
+            (h, w) float heatmap in 0..1.
+        """
+        import numpy as np
+
+        torch = self._torch
+        tensor = torch.from_numpy(np.ascontiguousarray(frames))
+        count, height, width = tensor.shape[0], tensor.shape[1], tensor.shape[2]
+        with torch.no_grad():
+            planes = tensor.permute(0, 3, 1, 2).float() / 255.0
+            heat = torch.sigmoid(self.module.net(planes.reshape(1, 3 * count, height, width)))
+        return np.asarray(heat[0, 0].detach().cpu().numpy(), dtype=float)
+
+    def check_region_path(self, input_size: tuple[int, int]) -> float:
+        """Measures how far `predict_region` is from the pinned wrapper.
+
+        Args:
+            input_size: (width, height) the wrapper resizes to.
+
+        Returns:
+            The largest absolute heatmap difference on a fixed random input
+            already at that size (where the wrapper's resize is the
+            identity).
+        """
+        import numpy as np
+
+        width, height = input_size
+        frames = np.random.default_rng(0).integers(0, 256, (3, height, width, 3), np.uint8)
+        return float(np.abs(self.predict(frames) - self.predict_region(frames)).max())
+
+
+def load_ball_heatmap(
+    config: ModelConfig | None = None,
+    threads: int | None = None,
+    input_size: tuple[int, int] = (512, 288),
+) -> LoadedModel:
     """Loads the learned ball detector (Track B) from pinned, local weights.
 
     Weights are never downloaded and never committed: a trained file is
@@ -360,6 +435,10 @@ def load_ball_heatmap(config: ModelConfig | None = None) -> LoadedModel:
     Args:
         config: Which ball model (`ModelConfig.ball_model`), where weights
             are kept, and whether the checksum is enforced.
+        threads: CPU threads for torch, or None to leave its default.
+        input_size: (width, height) the model was trained at; used to
+            check, on load, that a region run through the module's network
+            matches the pinned wrapper (`TorchScriptHeatmap.check_region_path`).
 
     Returns:
         The loaded model, wrapped as a `ball.HeatmapModel`, with its
@@ -372,6 +451,8 @@ def load_ball_heatmap(config: ModelConfig | None = None) -> LoadedModel:
         WeightsChecksumError: If the file is not the pinned one, or the
             entry pins no checksum while checksums are enforced.
         BackendMissingError: If torch is not installed.
+        ModelError: Also when the module's network, run on a region, does
+            not reproduce the wrapper.
     """
     config = config or ModelConfig()
     spec = model_spec(config.ball_model)
@@ -397,10 +478,61 @@ def load_ball_heatmap(config: ModelConfig | None = None) -> LoadedModel:
             )
         _verify(path, spec)
     torch = import_backend(spec.backend)
+    if threads:
+        torch.set_num_threads(int(threads))
     module = torch.jit.load(str(path), map_location="cpu")
     module.eval()
+    wrapped = TorchScriptHeatmap(module, torch)
+    if wrapped.can_crop:
+        drift = wrapped.check_region_path(input_size)
+        if drift > 1e-4:
+            raise ModelError(
+                f"{spec.name!r}: running a region through its network differs from the pinned "
+                f"wrapper by {drift:.2g}; region crops cannot be trusted with this export."
+            )
     source = f"{spec.name}@{spec.release}"
     logger.info("Loaded ball model %s from %s", source, path)
-    return LoadedModel(
-        spec=spec, model=TorchScriptHeatmap(module, torch), source=source, weights_path=path
-    )
+    return LoadedModel(spec=spec, model=wrapped, source=source, weights_path=path)
+
+
+def stroke_model_path(name: str, config: ModelConfig | None = None) -> Path:
+    """Finds and verifies the learned stroke model's file (`tracking.stroke_model`).
+
+    The file is a small JSON of logistic-regression weights, read with
+    numpy alone - no backend is imported. Like the ball model it is never
+    downloaded and never committed: `scripts/train_stroke_model.py` writes
+    it to the weights folder and prints the SHA-256 its registry entry
+    must pin.
+
+    Args:
+        name: The registry entry, e.g. "stroke-logreg-v1".
+        config: Where weights are kept and whether checksums are enforced.
+
+    Returns:
+        The verified file's absolute path.
+
+    Raises:
+        ModelError: If the entry is not a stroke model.
+        WeightsMissingError: If the file is not in the weights folder.
+        WeightsChecksumError: If it is not the pinned file, or the entry
+            pins no checksum while checksums are enforced.
+    """
+    config = config or ModelConfig()
+    spec = model_spec(name)
+    if spec.task != "stroke" or spec.weights is None:
+        raise ModelError(f"{spec.name!r} is not a stroke model.")
+    folder = Path(config.weights_dir) if config.weights_dir else default_weights_dir()
+    path = (folder / spec.weights).resolve()
+    if not path.is_file():
+        raise WeightsMissingError(
+            f"{spec.name!r} expects its trained file at {path}; train it with "
+            "scripts/train_stroke_model.py, or use --stroke-classifier rules."
+        )
+    if config.verify_checksum:
+        if spec.sha256 is None:
+            raise WeightsChecksumError(
+                f"{spec.name!r} pins no SHA-256, so {path.name} cannot be verified. Add the "
+                "checksum scripts/train_stroke_model.py printed to its registry entry."
+            )
+        _verify(path, spec)
+    return path

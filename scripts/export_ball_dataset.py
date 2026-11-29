@@ -13,6 +13,13 @@ and the video named in it supplies the frames. Writes:
     <out_dir>/manifest.json   source video SHA-256, detector, split, counts
     <out_dir>/frames/<clip>/<frame>.jpg
 
+`--human-labels labels.json` merges the ball labels a person made in the
+benchmark labelling tool: each replaces the tracker's row for that frame
+(label_source "human", including "not visible" as a real negative), and a
+test-split match's labels are refused for train/val so the benchmark never
+leaks into training. `--tracknet-csv` also writes them as TrackNet-style
+`Frame,Visibility,X,Y`.
+
 Labels from the tracker are pseudo-labels, marked as such. To correct them,
 edit labels.csv in a labelling tool (or by hand): set label_source to
 "human" on every row you checked or fixed, then re-export with
@@ -36,7 +43,7 @@ import cv2  # noqa: E402
 
 from logging_config import configure_logging  # noqa: E402
 from swingvision_import.review import load_pending  # noqa: E402
-from tracking import dataset  # noqa: E402
+from tracking import benchmark, dataset  # noqa: E402
 from tracking import video as video_stage  # noqa: E402
 from tracking.pipeline import CheckpointStore  # noqa: E402
 from tracking.stitch import CompactBallTrack  # noqa: E402
@@ -86,7 +93,10 @@ def write_frames(
     """
     if which == "none":
         return 0
-    wanted = [r for r in rows if which == "all" or r.visibility == 1]
+    # A person's "no ball here" is a real negative, so its image is needed too.
+    wanted = [
+        r for r in rows if which == "all" or r.visibility == 1 or r.label_source == dataset.HUMAN
+    ]
     read = reader or (lambda path, start, end: video_stage.iter_frames(path, start, end))
     written = 0
     by_clip: dict[str, list[dataset.LabelRow]] = {}
@@ -118,6 +128,17 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--min-confidence", type=float, default=0.4)
     parser.add_argument("--frames", choices=("labelled", "all", "none"), default="labelled")
     parser.add_argument("--corrections", type=Path, help="a labels.csv with human rows")
+    parser.add_argument(
+        "--human-labels",
+        type=Path,
+        help="a benchmark label file from the labelling tool; its ball labels outrank the "
+        "tracker's (refused for a test-split match unless --split test)",
+    )
+    parser.add_argument(
+        "--tracknet-csv",
+        action="store_true",
+        help="also write the human ball labels as TrackNet-style human_tracknet.csv",
+    )
     parser.add_argument("--confirmed-only", action="store_true", help="only reviewed points")
     parser.add_argument("--work-folder", type=Path, help="the run's checkpoints, if moved")
     parser.add_argument("--video", type=Path, help="the recording, if moved")
@@ -150,6 +171,12 @@ def main(argv: list[str] | None = None, reader=None) -> int:
         )
         if args.corrections is not None:
             rows = dataset.apply_corrections(rows, dataset.read_labels(args.corrections))
+        human = None
+        if args.human_labels is not None:
+            human = benchmark.load_labels(args.human_labels)
+            rows = dataset.apply_corrections(
+                rows, benchmark.ball_training_rows(human, record, split=args.split)
+            )
         video_info = tracking.get("video") or {}
         video = args.video or Path(video_info.get("path", ""))
         written = write_frames(video, rows, args.out_dir, args.frames, reader)
@@ -157,6 +184,10 @@ def main(argv: list[str] | None = None, reader=None) -> int:
         print(f"error: {error}", file=sys.stderr)
         return 2
     dataset.write_labels(args.out_dir / "labels.csv", rows)
+    if human is not None and args.tracknet_csv:
+        (args.out_dir / "human_tracknet.csv").write_text(
+            benchmark.tracknet_csv(human), encoding="utf-8"
+        )
     data = dataset.manifest(
         rows,
         video={

@@ -1,19 +1,9 @@
 import { AnimatePresence, motion } from 'motion/react'
+import { partKey } from '../partKey'
 
 interface PartPairingProps {
   exports: string[]
   videos: string[]
-}
-
-/** Approximates werkzeug's `secure_filename` + stem + lowercase, which is
- *  what the server actually pairs on. Close enough for a preview; the
- *  server's own answer comes back in the import response and is the truth. */
-function partKey(filename: string): string {
-  const stem = filename.replace(/\.[^./\\]+$/, '')
-  return stem
-    .toLowerCase()
-    .replace(/[^a-z0-9]+/g, '_')
-    .replace(/^_+|_+$/g, '')
 }
 
 /** Orders "part2" before "part10", the way the server's natural sort does. */

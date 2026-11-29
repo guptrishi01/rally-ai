@@ -36,17 +36,17 @@ Field by field
   to give the point to someone and gives it against the last hitter, so
   the point's `tracking` block says `ending: unseen` and the notes count
   them: that winner is a placeholder for review, not a reading. The rules
-  of the game then settle what they can (`rules`): a game's length, its
+  of the game then narrow what they can (`rules`): a game's length, its
   seen winners and the set it belongs to often leave one possible winner
-  for an unseen point, and that point's last result is set to match,
-  tagged `rules-v1` - `In` when the last hitter must have won, `Out`
-  when they lost and the ball was seen past the net, and left `None`
-  when they lost and it was not. **No point is given a winner the
-  tracker is not confident of**: every point gets a *call* (see
-  `_settle_endings`) - `confident` (the ending was seen, or the rules
-  settle it from endings that were), `suggestion` (a likely winner, with
-  its reason, shown to the reviewer and never staged as the value) or
-  `unknown`. For the last two the row's result stays as the events stage
+  for an unseen point. That is a conclusion from other points, not a
+  sighting, so it is offered as a suggestion and nothing is written into
+  the row. **No point is given a winner the tracker is not confident
+  of**: every point gets a *call* (see `_settle_endings`) - `confident`
+  (the ending was seen, or concluded from a far-end shot not seen to
+  arrive), `suggestion` (a likely winner, with its reason - the rules'
+  only possible winner among them - shown to the reviewer and never
+  staged as the value) or `unknown`. For the last two the row's result
+  stays as the events stage
   left it and the staged point has no winner at all. A fault
   overrides an *inferred* `In` (the events stage infers `In` whenever the
   other player hits next, and receivers swat faults back); an `In` read
@@ -83,9 +83,10 @@ from swingvision_import.footage import ClockOffset
 from swingvision_import.raw import RawMatchExport, RawSettings, RawShotRow
 from swingvision_import.reconstruct import ReconstructionResult, reconstruct_all
 
+from . import landing as landing_stage
 from . import rules
 from .calibrate import Calibration
-from .config import AssembleConfig, StrokeConfig, TrackerConfig
+from .config import AssembleConfig, LandingConfig, StrokeConfig, TrackerConfig
 from .court import SINGLES_WIDTH_M
 from .events import (
     CROSS_COURT,
@@ -366,6 +367,9 @@ class ShotTrace:
             no evidence of its own - "result", "stroke".
         notes: Why each guess was made, and anything else a reviewer
             should know about this row.
+        landing: For a shot whose landing was not seen, the landing
+            estimated from its flight and the call made on it
+            (`landing.judge_shot`'s record); None otherwise.
     """
 
     point_number: int
@@ -378,14 +382,16 @@ class ShotTrace:
     fields: dict[str, Tagged]
     guesses: tuple[str, ...] = ()
     notes: tuple[str, ...] = ()
+    landing: dict | None = None
 
     def to_dict(self) -> dict:
         """Serialises to plain JSON-ready types.
 
         Returns:
-            Every attribute, each field as its tagged dict.
+            Every attribute, each field as its tagged dict; `landing` only
+            when there is one.
         """
-        return {
+        out = {
             "point_number": self.point_number,
             "shot_number": self.shot_number,
             "event_index": self.event_index,
@@ -397,6 +403,9 @@ class ShotTrace:
             "guesses": list(self.guesses),
             "notes": list(self.notes),
         }
+        if self.landing is not None:
+            out["landing"] = self.landing
+        return out
 
     @classmethod
     def from_dict(cls, data: dict) -> ShotTrace:
@@ -419,6 +428,7 @@ class ShotTrace:
             fields={name: Tagged.from_dict(value) for name, value in data["fields"].items()},
             guesses=tuple(data.get("guesses", ())),
             notes=tuple(data.get("notes", ())),
+            landing=data.get("landing"),
         )
 
 
@@ -606,11 +616,6 @@ def _guess(value: str, reason: str, confidence: float = 0.3) -> tuple[Tagged, st
     return Tagged(value, Provenance.INFERRED, confidence, SOURCE), reason
 
 
-def _error(shot: Shot) -> str:
-    """How a shot that lost the point most likely failed: long if it crossed."""
-    return RESULT_OUT if _crossed(shot) else RESULT_NET
-
-
 def _result(attempt: Attempt, place: int) -> tuple[Tagged, str | None]:
     """Decides the result emitted for one shot of an attempt.
 
@@ -669,8 +674,16 @@ def _zone(attempt: Attempt, segmented: SegmentedShot, config: AssembleConfig) ->
     if attempt.kind == SERVED and segmented.position == 0:
         if attempt.serve_zone is None:
             return None
-        if attempt.zone_source == "bounce":
-            return Tagged(attempt.serve_zone, Provenance.INFERRED, None, "segment-v1")
+        if attempt.zone_source != "feet":
+            # Named from the receiver's half, the bounce or the return - a
+            # deduction about the serve, whatever the server's own feet
+            # were tagged; the source says which.
+            return Tagged(
+                attempt.serve_zone,
+                Provenance.INFERRED,
+                None,
+                f"segment-v1:{attempt.zone_source or 'unknown'}",
+            )
         return Tagged(attempt.serve_zone, hit.position_provenance or Provenance.INFERRED)
     if hit.position is None or hit.zone is None:
         return None
@@ -697,12 +710,14 @@ def _emit(
     setup: MatchSetup,
     players: PlayerTracks | None,
     config: AssembleConfig,
+    landings: _Landings | None = None,
 ) -> tuple[RawShotRow, ShotTrace]:
     """Emits one row and its trace."""
     segmented = attempt.shots[place]
     shot, hit = segmented.shot, segmented.shot.hit
     guesses, notes = [], []
     tagged: dict[str, Tagged] = {}
+    landed = None
 
     name = setup.name(hit.player)
     tagged["player"] = Tagged(name, _who(hit.pts, hit.provenance, players), hit.confidence)
@@ -723,6 +738,21 @@ def _emit(
         tagged["stroke"] = segmented.label.stroke
 
     result, reason = _result(attempt, place)
+    if result.value is None and landings is not None:
+        # The landing was not seen: the ball's flight may still say where
+        # it came down. Never reached where a bounce was seen.
+        estimated, landed = landings.judge(attempt, segmented)
+        if landed is not None:
+            where = landed["estimate"]["court_xy"]
+            if where is not None:
+                tagged["landing_xy"] = Tagged(
+                    tuple(where), Provenance.INFERRED, None, landing_stage.SOURCE
+                )
+            if estimated is not None:
+                result, reason = estimated, None
+                notes.append(f"result estimated from the ball's flight: {landed['call']['reason']}")
+            else:
+                notes.append(f"landing estimated, no call: {landed['call']['reason']}")
     tagged["result"] = result
     if reason is not None:
         guesses.append("result")
@@ -775,8 +805,38 @@ def _emit(
         fields=tagged,
         guesses=tuple(guesses),
         notes=tuple(notes),
+        landing=landed,
     )
     return row, trace
+
+
+@dataclass(frozen=True)
+class _Landings:
+    """Landings estimated from the ball's flight (`landing`), and how to judge them."""
+
+    estimates: dict
+    court: str
+    config: LandingConfig
+
+    def judge(
+        self, attempt: Attempt, segmented: SegmentedShot
+    ) -> tuple[Tagged | None, dict | None]:
+        """The result an unseen landing gives one shot, and its record.
+
+        Returns:
+            (the result, or None when unclear; the record for the trace,
+            or None when the shot has no estimate).
+        """
+        shot = segmented.shot
+        estimate = self.estimates.get(landing_stage.key(shot.hit.pts))
+        if estimate is None or shot.bounce is not None:
+            return None, None
+        serve = attempt.kind == SERVED and segmented.position == 0
+        zone = attempt.serve_zone if serve else None
+        tagged, _, record = landing_stage.judge_shot(
+            estimate, shot.hit.side, self.court, zone, serve, self.config
+        )
+        return tagged, record
 
 
 def _inferred_serve(
@@ -906,7 +966,15 @@ def _apply_structure(
 # folded into the next exactly when segmentation labelled that next serve
 # a second serve - so reconstruction and the tracker never disagree about
 # which attempts are points.
-RECONSTRUCTION = {"fold_chains": True, "boundaries": "serve", "trust_serve_labels": True}
+# A last shot with no result lost the point here: the tracker leaves out a
+# loss's net-or-long when it did not see which (and the staged winner comes
+# from its own calls, never from this).
+RECONSTRUCTION = {
+    "fold_chains": True,
+    "boundaries": "serve",
+    "trust_serve_labels": True,
+    "unknown_result_loses": True,
+}
 
 CONFIDENT = "confident"
 SUGGESTION = "suggestion"
@@ -925,7 +993,12 @@ class WinnerCall:
             "unknown" - nothing to suggest.
         winner: The person ("A"/"B") called or suggested; None when
             unknown.
-        basis: What it rests on: "seen" (the ending was seen), "rules"
+        basis: What it rests on: "seen" (the ending was seen),
+            "not_arrived" (a far-end last shot not seen to arrive, taken as
+            into the net - concluded, not seen), "estimated" (the landing
+            was not seen; it was estimated from the ball's flight and its
+            95% region clears the deciding line by
+            `LandingConfig.wide_margin_m`; `landing`), "rules"
             (the only winner the rules allow, given the endings that
             were seen, in a game with one legal reading left),
             "weak_reading" (an ending read without the evidence to rely
@@ -990,10 +1063,18 @@ def _evidence(trace: ShotTrace, config: AssembleConfig) -> str:
     itself seen. Weak: any other result (a bounce too close to call, a
     lone first serve taken as unreturned, "not seen to arrive" from the
     near end). None: no result at all.
+
+    A result estimated from the ball's flight (`landing`) is "estimated"
+    when its 95% region clears the deciding line by
+    `LandingConfig.wide_margin_m` - it then counts as an ending that can
+    be relied on - and "weak" otherwise; an estimated "Net" is always weak.
     """
     result = trace.fields["result"]
     if result.value is None:
         return "none"
+    if result.source == landing_stage.SOURCE:
+        wide = bool(((trace.landing or {}).get("call") or {}).get("wide"))
+        return ESTIMATED if wide and result.value != RESULT_NET else "weak"
     if "result" in trace.guesses:
         return "weak"
     if result.provenance in _SEEN_RESULT:
@@ -1002,8 +1083,38 @@ def _evidence(trace: ShotTrace, config: AssembleConfig) -> str:
     return "strong" if result.value == RESULT_NET and side in config.unseen_net_sides else "weak"
 
 
+def _not_arrived(trace: ShotTrace, config: AssembleConfig) -> bool:
+    """Whether a strong ending rests only on the ball not arriving.
+
+    "Into the net" for a last shot struck at an end in `unseen_net_sides`,
+    concluded because the ball was not seen to arrive - not seen to hit
+    the net. Strong by `_evidence`, but it is a conclusion, so it gets its
+    own basis rather than "seen".
+
+    Args:
+        trace: The point's last shot.
+        config: Assembly settings.
+
+    Returns:
+        True for that case.
+    """
+    result = trace.fields["result"]
+    return (
+        result.value == RESULT_NET
+        and "result" not in trace.guesses
+        and result.provenance not in _SEEN_RESULT
+        and trace.fields["hit_side"].value in config.unseen_net_sides
+    )
+
+
 def _weak_reason(trace: ShotTrace) -> str:
     """Why a weak reading is only a suggestion, in words."""
+    if trace.fields["result"].source == landing_stage.SOURCE:
+        call = (trace.landing or {}).get("call") or {}
+        return (
+            "the landing was not seen; it was estimated from the ball's flight, but not with "
+            f"room to spare: {call.get('reason', 'no reason recorded')}"
+        )
     guessed = [note for note in trace.notes if note.startswith("result guessed: ")]
     if guessed:
         return f"the ending was read, but not surely: {guessed[-1][16:]}"
@@ -1029,19 +1140,22 @@ def _settle_endings(
     relied on, once with the weaker readings added. Each point gets a
     `WinnerCall`:
 
-    * **confident** - its ending was seen (strong evidence), or the
-      rules settle it from strong endings alone *and pin its whole game
-      down*: exactly one legal reading of the game is left. (Measured
-      against the reference export on the real recording: such points
-      agreed 16 times in 20, points settled while their game still had
-      several readings 2 in 5 - so those are suggestions.) For a
-      confident rule-settled point the last row's
-      result is set, in place, to what makes that player win (In for the
-      hitter's winner, else the error the ball most likely made), tagged
-      inferred by `rules-v1` with the reason in its trace.
-    * **suggestion** - a weak reading of its own; or the rules settle it
-      in a game that is not pinned down, or only when weak readings are
-      taken as right; or at least
+    * **confident** - its ending was seen (strong evidence), including a
+      far-end last shot concluded into the net because it was not seen
+      to arrive (basis `not_arrived`; the owner kept these as calls),
+      or its landing was not seen but estimated from the ball's flight
+      with the 95% region clearing the line by `wide_margin_m` (basis
+      `estimated`; option A, 2026-11-27). Such an estimate is also given
+      to the rules as an ending to rely on - but what the rules derive
+      from it stays a suggestion, like any rule-derived winner.
+    * **suggestion** - the rules settle it from strong endings alone and
+      pin its whole game down (basis `rules`: one legal reading left;
+      measured 16 in 20 agreeing with the reference export - a
+      conclusion from other points, so, by the owner's decision of
+      2026-11-27, not staged); a weak reading of its own (an estimated landing without room to
+      spare, or any estimated "Net", included); the rules
+      settle it in a game that is not pinned down, or only when weak
+      readings are taken as right; or at least
       `ScoringConfig.suggest_share` of its game's legal readings give it
       to one player. Nothing is written into its row.
     * **unknown** - none of those.
@@ -1061,7 +1175,6 @@ def _settle_endings(
     read = reconstruct_all(list(rows), setup.host_name, **RECONSTRUCTION)
     host_won = {point.point_number: point.point_won for point in read.points}
     guest = _other_person(setup.host_player)
-    by_number = {attempt.number: attempt for attempt in segmentation.attempts}
     last = {number: spans[number][1] - 1 for game in structure.games for number in game.keys}
     strength = {n: _evidence(traces[index], config.assemble) for n, index in last.items()}
     shown = {
@@ -1069,7 +1182,8 @@ def _settle_endings(
         for n in last
         if strength[n] != "none" and n in host_won
     }
-    strong = {n: shown.get(n) if strength[n] == "strong" else None for n in last}
+    relied = ("strong", ESTIMATED)
+    strong = {n: shown.get(n) if strength[n] in relied else None for n in last}
     verdicts, findings = rules.settle(structure, strong, config.scoring, setup.host_player)
     with_weak, _ = rules.settle(
         structure, {n: shown.get(n) for n in last}, config.scoring, setup.host_player
@@ -1079,35 +1193,43 @@ def _settle_endings(
         what = "tiebreak" if verdict.tiebreak else "game"
         for number in verdict.keys:
             count = verdict.readings
-            if strong[number] is not None:
-                calls[number] = WinnerCall(
-                    CONFIDENT, strong[number], "seen", "the ending was seen", count
+            if strong[number] is not None and strength[number] == ESTIMATED:
+                # Option A (owner's decision, 2026-11-27): a landing estimated
+                # with room to spare is a call, said for what it is.
+                landed = traces[last[number]].landing or {}
+                reason = (
+                    "the landing was not seen; it was estimated from the ball's flight and its "
+                    f"95% region clears the line by at least {landed.get('wide_margin_m', 0):.1f}m"
+                    f" ({(landed.get('call') or {}).get('reason', '')})"
                 )
+                calls[number] = WinnerCall(CONFIDENT, strong[number], ESTIMATED, reason, count)
+            elif strong[number] is not None:
+                if _not_arrived(traces[last[number]], config.assemble):
+                    # A call (owner's decision, 2026-11-27), but said for
+                    # what it is: the ball was not seen to arrive.
+                    calls[number] = WinnerCall(
+                        CONFIDENT,
+                        strong[number],
+                        NOT_ARRIVED,
+                        "the last shot was not seen to arrive at the far end and was taken "
+                        "as into the net - concluded, not seen",
+                        count,
+                    )
+                else:
+                    calls[number] = WinnerCall(
+                        CONFIDENT, strong[number], "seen", "the ending was seen", count
+                    )
             elif number in verdict.settled and count == 1:
+                # The only winner the rules allow - a conclusion from other
+                # points' endings, not a sighting, so a suggestion (owner's
+                # decision, 2026-11-27): nothing is written into its row.
                 winner = verdict.settled[number]
                 reason = (
                     f"the ending was not seen; {setup.name(winner)} is the only winner the "
                     f"rules allow for its {len(verdict.keys)}-point {what} and set, given the "
                     "endings that were seen"
                 )
-                calls[number] = WinnerCall(CONFIDENT, winner, "rules", reason, count)
-                index = last[number]
-                hitter = _person(rows[index].player, setup)
-                value = RESULT_IN if winner == hitter else _error(by_number[number].shots[-1].shot)
-                if value == RESULT_NET:
-                    # They lost the point on this shot, but whether into
-                    # the net or long was not seen.
-                    value = None
-                rows[index] = replace(rows[index], result=value)
-                trace = traces[index]
-                fields = dict(trace.fields)
-                fields["result"] = Tagged(value, Provenance.INFERRED, 0.6, rules.SOURCE)
-                note = (
-                    f"result settled by the rules: {setup.name(winner)} must have won this "
-                    f"point for its {len(verdict.keys)}-point {what}, and the set it is in, to "
-                    "add up"
-                )
-                traces[index] = replace(trace, fields=fields, notes=trace.notes + (note,))
+                calls[number] = WinnerCall(SUGGESTION, winner, "rules", reason, count)
             elif number in shown:
                 calls[number] = WinnerCall(
                     SUGGESTION, shown[number], "weak_reading", _weak_reason(traces[last[number]]),
@@ -1153,11 +1275,6 @@ def _by_readings(
     why = verdict.reason or "nothing was seen of how it ended"
     reason = f"the ending was not seen and the rules do not settle it ({why})"
     return WinnerCall(UNKNOWN_CALL, None, "none", reason, total)
-
-
-def _person(name: str, setup: MatchSetup) -> str:
-    """The tracked person ("A"/"B") behind a display name."""
-    return setup.host_player if name == setup.host_name else _other_person(setup.host_player)
 
 
 def _other_person(person: str) -> str:
@@ -1262,8 +1379,10 @@ class TrackedMatch:
 
 
 SEEN = "seen"
+NOT_ARRIVED = "not_arrived"
 RULES = "rules"
 UNSEEN = "unseen"
+ESTIMATED = "estimated"
 
 
 def point_endings(
@@ -1286,7 +1405,12 @@ def point_endings(
         Attempt number -> a dict with:
 
         * `known`: "seen" (the last shot has a result of its own),
-          "rules" (the rules left one possible winner) or "unseen";
+          "not_arrived" (its result is "into the net" only because the
+          ball was not seen to arrive at the far end), "estimated" (the
+          landing was not seen; the result was estimated from the ball's
+          flight, `landing` - confident only when it clears the line by
+          the wide margin), "rules" (the rules left one possible winner;
+          a suggestion) or "unseen";
         * `call`: "confident", "suggestion" or "unknown" - only a
           confident call is staged as the point's winner;
         * `host_won`: the called or suggested winner as "did the host
@@ -1313,11 +1437,22 @@ def point_endings(
                 CONFIDENT if seen else UNKNOWN_CALL, None, "seen" if seen else "none", ""
             )
         known = RULES if result.source == rules.SOURCE else (SEEN if seen else UNSEEN)
+        if known == SEEN and call.basis == NOT_ARRIVED:
+            known = NOT_ARRIVED
+        if result.source == landing_stage.SOURCE:
+            known = ESTIMATED
         if call.call == CONFIDENT:
-            note = "" if call.basis == "seen" else (
-                "The ending was not seen; the winner is the only one the rules allow for its "
-                "game and set."
-            )
+            if call.basis == "seen":
+                note = ""
+            elif call.basis == ESTIMATED:
+                note = f"The landing was not seen: {call.reason}."
+            else:
+                # The only other confident basis (rule-settled winners are
+                # suggestions since T4, 2026-11-27).
+                note = (
+                    "The ending was concluded, not seen: the last shot was not seen to arrive "
+                    "at the far end and was taken as into the net."
+                )
         elif call.call == SUGGESTION:
             note = (
                 "UNDETERMINED - who won: staged with no winner. Suggestion only: "
@@ -1429,13 +1564,15 @@ def tracking_notes(
     if unseen:
         shown = ", ".join(str(n) for n in unseen[:20]) + (" and more" if len(unseen) > 20 else "")
         suggested = sum(known[n]["call"] == SUGGESTION for n in unseen)
+        by_rules = sum(known[n]["basis"] == RULES for n in unseen)
         notes.insert(
             1,
             f"UNDETERMINED - who won {len(unseen)} of {len(known)} points: their ending was not "
-            "seen surely enough to call, and the rules of the game do not settle it. They are "
-            "staged with NO winner and no ending type - nothing is filled in for them - and "
-            f"need a person to choose in review. {suggested} of them carry a suggestion with "
-            f"its reason; {len(unseen) - suggested} have none (point numbers {shown}). Why: "
+            "seen surely enough to call. They are staged with NO winner and no ending type - "
+            "nothing is filled in for them, not even where the rules of the game leave only "
+            f"one possible winner - and need a person to choose in review. {suggested} of them "
+            f"carry a suggestion with its reason ({by_rules} the rules' only possible winner); "
+            f"{len(unseen) - suggested} have none (point numbers {shown}). Why: "
             "the ball is lost over "
             "the far court "
             "and whenever it stops moving, so a ball into the net and a winner past the other "
@@ -1514,10 +1651,12 @@ def _rule_notes(review: RuleReview, most: int = 12) -> list[str]:
     settled = sum(call.basis == "rules" for call in review.calls.values())
     if settled:
         notes.append(
-            f"{settled} unseen point ending(s) were settled by the rules of the game and are "
-            "staged with that winner: the only one their game, pinned down to a single legal "
-            "reading, and their set allow"
-            + (", given the score that was entered." if structure.entered_used else ".")
+            f"{settled} unseen point ending(s) have only one winner the rules of the game allow "
+            "- their game is pinned down to a single legal reading by the endings that were "
+            "seen"
+            + (" and the score that was entered" if structure.entered_used else "")
+            + ". That is a conclusion from other points, not a sighting, so each is offered "
+            "as a suggestion in review and staged with no winner."
         )
     loose = [v for v in verdicts if v.shares]
     if loose:
@@ -1558,6 +1697,24 @@ def _rule_notes(review: RuleReview, most: int = 12) -> list[str]:
             f"{len(texts) - most} more thing(s) the rules found are in the tracking block."
         )
     return notes
+
+
+def _landing_summary(traces: Sequence[ShotTrace], known: dict[int, dict]) -> dict:
+    """Counts what the landing estimates (`landing`) did on this match."""
+    records = [t.landing for t in traces if t.landing is not None]
+    calls = [(r.get("call") or {}) for r in records]
+    return {
+        "source": landing_stage.SOURCE,
+        "shots": len(records),
+        "abstained": sum(not (r.get("estimate") or {}).get("ok") for r in records),
+        "called": {
+            name: sum(c.get("value") == name for c in calls)
+            for name in (RESULT_IN, RESULT_OUT, RESULT_NET)
+        },
+        "unclear": sum(c.get("value") is None for c in calls),
+        "wide": sum(bool(c.get("wide")) for c in calls),
+        "confident_points": sum(e["basis"] == ESTIMATED for e in known.values()),
+    }
 
 
 def _summary(
@@ -1624,6 +1781,7 @@ def assemble(
     config: TrackerConfig | None = None,
     tracking_start: float | None = None,
     audio: AudioOnsets | None = None,
+    landings: dict | None = None,
 ) -> TrackedMatch:
     """Turns the tracker's events and strokes into a `RawMatchExport`.
 
@@ -1640,11 +1798,18 @@ def assemble(
         audio: Sharp sounds over the stretch, passed to `segment.segment`
             (as `players` is): what was heard and where the players stood
             decide whether a hit was a serve.
+        landings: Landings estimated from the ball's flight
+            (`landing.estimate_shots`), by `landing.key` of the hit time;
+            used only for a shot whose landing was not seen and whose
+            result is otherwise unknown. None for none.
 
     Returns:
         The export, the segmentation, a trace per row, notes and summary.
     """
     config = config or TrackerConfig()
+    judged = None
+    if landings:
+        judged = _Landings(landings, config.events.court, config.landing)
     segmentation = segment(
         events,
         labels,
@@ -1667,7 +1832,7 @@ def assemble(
             rows.append(row)
             traces.append(trace)
         for place in range(len(attempt.shots)):
-            row, trace = _emit(attempt, place, setup, players, config.assemble)
+            row, trace = _emit(attempt, place, setup, players, config.assemble, judged)
             rows.append(row)
             traces.append(trace)
         spans[attempt.number] = (begin, len(rows))
@@ -1680,8 +1845,9 @@ def assemble(
     summary = _summary(traces, segmentation, players, calibration, review)
     summary["endings"] = {
         name: sum(ending["known"] == name for ending in known.values())
-        for name in (SEEN, RULES, UNSEEN)
+        for name in (SEEN, NOT_ARRIVED, ESTIMATED, RULES, UNSEEN)
     }
+    summary["landings"] = _landing_summary(traces, known)
     summary["calls"] = {
         name: sum(ending["call"] == name for ending in known.values()) for name in CALLS
     }

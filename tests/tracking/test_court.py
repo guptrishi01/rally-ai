@@ -423,6 +423,16 @@ def test_a_blank_frame_has_no_court():
     assert found.keypoints == () and found.homography is None
 
 
+def test_a_court_too_dark_for_its_lines_says_so_rather_than_blame_the_aim(court_image):
+    night = (court_image.astype(np.float32) * 0.35).astype(np.uint8)
+    found = court.detect_court(night)
+
+    assert not found.ok
+    assert "too dark" in found.reason and "at least 110" in found.reason
+    bright = court.detect_court(_canvas((200, 200, 200)))
+    assert not bright.ok and "too dark" not in bright.reason
+
+
 def test_pure_noise_has_no_court():
     noise = np.random.default_rng(1).integers(0, 255, (SIZE[1], SIZE[0], 3), dtype=np.uint8)
 

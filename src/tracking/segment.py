@@ -1071,6 +1071,14 @@ def _judge_faults(
     tracker missed whose fault was knocked back, and a ball bounced
     before serving - each staged as a point that was never played.
 
+    That holds even for an attempt with a confident return and hits after
+    it: players knock a fault back and forth before the second serve.
+    Measured on the real recording (2026-11-27 audit, T3): leaving such
+    attempts unfolded split five real points in two - three of them
+    confirmed on the footage labels - and fixed none of the merged ones.
+    Such a fold is never typed a fault "by the rule", though: a rally was
+    seen, so what it was is unclear (`_fault_kind`).
+
     Every fold is given its `fault_kind` (see the module docstring).
     """
     playing = [g for g in groups if g.kind != EXCLUDED]
@@ -1104,6 +1112,28 @@ def _judge_faults(
             one.fault_kind = _fault_kind(shots, one, config)
 
 
+def _rally_seen(
+    shots: Sequence[Shot], group: _Group, server_side: str, config: SegmentConfig
+) -> bool:
+    """Whether an attempt holds a seen rally: a confident return, then more.
+
+    Args:
+        shots: Every shot.
+        group: The attempt.
+        server_side: The server's end.
+        config: Segmentation settings (what counts as confident).
+
+    Returns:
+        True when a confident hit from the receiver's end is followed by
+        at least one more confident hit - play nobody plays off a fault.
+    """
+    hits = [shots[i] for i in group.members[1:] if _confident(shots[i], config)]
+    for index, shot in enumerate(hits):
+        if shot.hit.side != server_side:
+            return index + 1 < len(hits)
+    return False
+
+
 def _fault_kind(shots: Sequence[Shot], group: _Group, config: SegmentConfig) -> str:
     """Says what the tracker could tell about a serve that was served again."""
     result = shots[group.members[0]].result
@@ -1111,7 +1141,12 @@ def _fault_kind(shots: Sequence[Shot], group: _Group, config: SegmentConfig) -> 
     if seen and result.value is not None and result.value != RESULT_IN:
         return FAULT_SEEN
     after = sum(_confident(shots[i], config) for i in group.members[1:])
-    if (seen and result.value == RESULT_IN) or after >= config.played_on_hits:
+    side = shots[group.members[0]].hit.side
+    if (
+        (seen and result.value == RESULT_IN)
+        or after >= config.played_on_hits
+        or _rally_seen(shots, group, side, config)
+    ):
         return FAULT_UNCLEAR
     return FAULT_RULE
 

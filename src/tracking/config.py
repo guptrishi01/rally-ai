@@ -195,6 +195,14 @@ class CalibrationConfig:
         frames_for_median: Frames blended (by per-pixel median, which
             removes the players) when calibrating from a video.
         median_span_seconds: Stretch of video those frames are spread over.
+        max_line_bow_px: A found line straying further than this from the
+            fitted court (`calibrate.line_bow_px`, pixels) is reported as
+            lens distortion (or a camera that moved while the court was
+            measured; the warning names both). Measured by the robustness
+            bench on the reference recording, far lines excluded: at most
+            1.9 px undistorted over five stretches at 1080p, 720p and
+            540p; 4.8-5.9 px with mild barrel distortion (k1 = 0.06) and
+            14-17 px with k1 = 0.12.
     """
 
     ransac_threshold: float = 0.004
@@ -208,6 +216,7 @@ class CalibrationConfig:
     min_near_far_ratio: float = 1.0
     frames_for_median: int = 9
     median_span_seconds: float = 8.0
+    max_line_bow_px: float = 4.0
 
 
 @dataclass(frozen=True)
@@ -448,6 +457,14 @@ class BallConfig:
             brightness and colour summary.
         heatmap_threshold: Smallest heatmap value (0..1) a learned
             detector's peak needs to become a candidate.
+        extend_backward: After the paths are chosen, grow each one
+            backward in time from its own later motion (offline: it uses
+            future frames), over the frames since the previous chosen
+            path. Adds only detections that fit; never fills a gap
+            longer than `max_gap_seconds`.
+        extend_stops_at_players: The backward growth stops at the first
+            detection inside a player's (padded) box - where a flight most
+            likely began with a hit.
     """
 
     change_threshold: float = 22.0
@@ -491,6 +508,68 @@ class BallConfig:
     weak_confidence: float = 0.25
     scene_sample_stride: int = 30
     heatmap_threshold: float = 0.5
+    extend_backward: bool = False
+    extend_stops_at_players: bool = True
+
+
+@dataclass(frozen=True)
+class HeatmapConfig:
+    """How the learned ball model (Track B) is run on a CPU.
+
+    The model costs far more per frame than the classic detector, so it is
+    run on less: frames reduced to its own input size before it sees them,
+    a region of the picture rather than all of it, and - optionally - only
+    every few frames until it finds something. Every setting is written
+    into the detector's provenance name (`ball.HeatmapBallDetector.name`),
+    so checkpoints made under one setting are never resumed under another.
+
+    Attributes:
+        input_size: (width, height) the model was trained at. Frames are
+            reduced to it with area averaging, exactly as the training
+            frames were, before the model sees them - which also spares it
+            the full-size tensor.
+        region: "frame" runs the model on the whole (reduced) picture;
+            "far" only on the part where a ball over the far half of the
+            court, up to `region_height_m`, can appear - the end the
+            classic detector misses. Falls back to the whole picture when
+            there is no calibration or the camera cannot be recovered.
+        region_height_m: How high above the far half the region reaches.
+        region_margin_px: Pixels (of the full frame) added around the region.
+        stride: With nothing found recently, the model is run on every
+            `stride`-th frame only. 1 runs it on every frame. Each such
+            probe looks `stride - 1` frames ahead of the frame being
+            judged, so once a probe finds a ball the frames since the last
+            probe are still run: nothing between probes is lost.
+        dense_seconds: After any frame where the model found a candidate,
+            it is run on every frame for this long.
+        merge_px: In the hybrid detector, a learned and a classic
+            candidate closer than this (full-frame pixels) are taken to be
+            the same thing and kept once, at the learned position, with
+            the higher score.
+        threads: CPU threads torch may use, or None to leave its default.
+    """
+
+    input_size: tuple[int, int] = (512, 288)
+    region: str = "frame"
+    region_height_m: float = 6.0
+    region_margin_px: int = 24
+    stride: int = 1
+    dense_seconds: float = 0.5
+    merge_px: float = 8.0
+    threads: int | None = None
+
+    def tag(self) -> str:
+        """A short description of the settings, for provenance names.
+
+        Returns:
+            e.g. "512x288 far(6m) stride 4 dense 0.5s".
+        """
+        width, height = self.input_size
+        where = "frame" if self.region == "frame" else f"{self.region}({self.region_height_m:g}m)"
+        text = f"{width}x{height} {where}"
+        if self.stride > 1:
+            text += f" stride {self.stride} dense {self.dense_seconds:g}s"
+        return text
 
 
 @dataclass(frozen=True)
@@ -703,6 +782,10 @@ class StrokeConfig:
             centre before a forehand or backhand is named.
         min_confidence: A stroke scored below this is reported as
             `unknown`.
+        path_before: The ball's image positions from this long before a
+            hit are handed to a stroke classifier (`HitContext.ball_path`)...
+        path_after: ...to this long after it. Only the learned classifier
+            reads them; the rules do not.
     """
 
     handedness: tuple[tuple[str, str], ...] = (("A", "right"), ("B", "right"))
@@ -719,6 +802,63 @@ class StrokeConfig:
     volley_line_m: float = 0.5
     side_margin: float = 0.08
     min_confidence: float = 0.4
+    path_before: float = 0.5
+    path_after: float = 0.5
+
+
+@dataclass(frozen=True)
+class StrokeModelConfig:
+    """Which stroke classifier names the hits, and how the learned one is trained.
+
+    Strokes are named after the chunks are tracked, so nothing here is part
+    of a checkpoint's settings fingerprint: switching classifier needs only
+    a re-stage.
+
+    Attributes:
+        classifier: "rules" (`strokes.RuleStrokeClassifier`), "learned"
+            (`stroke_model.LearnedStrokeClassifier`) or "hybrid"
+            (`stroke_model.HybridStrokeClassifier`). The library default is
+            the rules; `scripts/track_match.py` asks for the hybrid unless
+            told otherwise, falling back to the rules when no pinned model
+            file is installed.
+        model: The learned model's entry in `tracking.models.REGISTRY`.
+        threshold: Least calibrated probability at which the learned model
+            names a stroke; None for the threshold stored in the model file
+            (chosen at training time by blocked cross-validation).
+        hybrid_policy: How the hybrid combines the two (see
+            `stroke_model.HybridStrokeClassifier`): "groundstrokes" (the
+            rules keep Serve and Overhead, which segmentation reads; the
+            learned model names forehand / backhand elsewhere),
+            "learned_first" or "rules_first". "learned_first" agreed with
+            the reference most per shot on the 2026-08-21 match but lost 9
+            of 127 points at segmentation, so "groundstrokes" is the
+            default.
+        l2: Ridge penalty of the logistic regression, on standardised
+            features.
+        folds: Contiguous time blocks used for blocked cross-validation.
+        test_fraction: The last part of the match, by time, held out from
+            training altogether for the reported comparison.
+        target_agreement: The threshold is the lowest at which the model's
+            cross-validated agreement with the reference, over the strokes
+            it names, reaches this. At 0.95 the one match there is never
+            abstained; 0.97 keeps "Unclear" for the few shots it is unsure
+            of (6 of 157 held out).
+        tolerance: Pairing tolerance between a tracker hit and a reference
+            row, seconds - as `scripts/eval_tracker.py`.
+        serve_tolerance: The same for serves, whose contact is harder to
+            time.
+    """
+
+    classifier: str = "rules"
+    model: str = "stroke-logreg-v1"
+    threshold: float | None = None
+    hybrid_policy: str = "groundstrokes"
+    l2: float = 1.0
+    folds: int = 5
+    test_fraction: float = 1 / 3
+    target_agreement: float = 0.97
+    tolerance: float = 0.15
+    serve_tolerance: float = 0.3
 
 
 @dataclass(frozen=True)
@@ -862,18 +1002,23 @@ class EndsConfig:
 
     Attributes:
         min_run_points: A run of points served from one end is judged
-            only when it has at least this many. Eight is the fewest
-            points two games can have, and far more than one turn of
-            serve in a tiebreak (two points) - a rule of the game, not a
-            fitted number.
+            only when it has at least this many points (faults folded
+            into their point are not counted) and both players served in
+            it - one game can run to eight points or more at deuce, but it
+            has one server. Eight is the fewest points two games can have,
+            and far more than one turn of serve in a tiebreak (two points)
+            - a rule of the game, not a fitted number.
         min_changeover_seconds: A break shorter than this is not where
             the players changed ends: walking round the net alone takes
             about this long. (On the real recording every change of ends
             sat in a break of 83s or more.)
         lean_margin: The appearance margin (`players.SwapCandidate`)
             above which the players' look counts as leaning toward a
-            change, when the rules call for one. Zero: any lean. On
-            appearance alone `PlayerConfig.swap_margin` is still needed.
+            change, when the rules call for one. 0.10: a clear lean, two
+            thirds of the way to `PlayerConfig.swap_margin` (0.15), which
+            appearance alone still needs; a margin near zero is noise, and
+            the rules call for a change only where a run is miscounted as
+            often as where one was missed.
         candidate_grace_seconds: An arrangement judged up to this long
             after a break ended is evidence about that break (it settles
             a few seconds into the next point).
@@ -881,7 +1026,7 @@ class EndsConfig:
 
     min_run_points: int = 8
     min_changeover_seconds: float = 30.0
-    lean_margin: float = 0.0
+    lean_margin: float = 0.10
     candidate_grace_seconds: float = 20.0
 
 
@@ -917,6 +1062,97 @@ class AssembleConfig:
     unknown_stroke: str = "Unclear"
     far_weak_ratio: float = 0.6
     unseen_net_sides: tuple[str, ...] = ("far",)
+
+
+@dataclass(frozen=True)
+class LandingConfig:
+    """Settings for estimating an unseen landing from the ball's flight (`landing`).
+
+    Used only where no bounce was seen past the net. Not part of what a
+    chunk's output depends on: changing it needs only a re-stage.
+
+    Attributes:
+        enabled: Estimate landings at all.
+        samples: Refits drawn to measure the estimate's spread
+            (randomise-then-optimise: each refit perturbs the image track
+            by its noise, the priors by their width and the drag within
+            its range).
+        max_flight_seconds: Longest stretch after the hit the track is
+            read over, and the longest a flight is followed for.
+        pixel_sigma: The smallest one-standard-deviation error assumed
+            for a tracked ball position, pixels.
+        contact_pixel_sigma: The same for the ball's position at the hit.
+        min_observations: Fewest tracked positions a fit needs.
+        min_span_seconds: Shortest stretch of flight a fit needs.
+        max_rms_px: A fit whose positions miss the track by more than
+            this (root mean square, pixels) is not used.
+        outlier_sigmas: A position further than this many standard
+            deviations from the fitted flight is not part of it.
+        iterations: Least-squares iterations for the best fit.
+        sample_iterations: ...for each refit.
+        drag: Quadratic drag constant rho * Cd * A / (2m), 1/m, for a
+            regulation ball at Cd 0.55.
+        drag_range: Factors the drag is drawn between for each refit.
+        rally_contact_m: (mean, sd) of a groundstroke's contact height.
+        serve_contact_m: (mean, sd) of a serve's contact height.
+        contact_place_m: Sd of the contact's court position about the
+            hitter's feet, metres.
+        spin_accel: (mean, sd) of the extra vertical acceleration spin
+            gives, m/s^2 (negative: topspin dips the ball). Measured on
+            the real recording by fitting flights with their seen bounce
+            in view (196 shots): median -0.4, sd 1.7-2.5 by end and stroke.
+            Measured on the one match the estimates were then checked on,
+            so the check is not fully independent of it.
+        step_seconds: Integration step; at 1/60s the flight's positions
+            differ from a 1/480s integration by well under a centimetre.
+        restitution: (mean, sd) of the bounce's vertical coefficient of
+            restitution.
+        grip: (mean, sd) of the share of horizontal speed kept through a
+            bounce.
+        max_speed_mps: Fastest a ball may leave the racket.
+        max_spin_sigmas: A best fit whose spin acceleration lies further
+            than this many `spin_accel` sds from its mean abstains: on the
+            real recording such fits were flights almost straight at the
+            camera, matched by a floater no stroke makes.
+        level: The share of the estimate's spread a call must clear the
+            line with: 0.95 is the 95% region.
+        wide_margin_m: How far beyond that 95% region the deciding line
+            must be for an estimated landing to decide a point's winner
+            on its own (a confident call). Anything less is at most a
+            suggestion. Chosen from hidden seen bounces on the real
+            recording (see `landing`).
+        call_net: Call "Net" when `level` of the refits fail to clear.
+            Off: on hidden seen bounces - all of which had cleared the
+            net - about one fit in ten said the ball went into it.
+        seed: Seed for the refits, so a re-stage gives the same answer.
+    """
+
+    enabled: bool = True
+    samples: int = 40
+    step_seconds: float = 1 / 60
+    max_flight_seconds: float = 2.0
+    pixel_sigma: float = 1.5
+    contact_pixel_sigma: float = 4.0
+    min_observations: int = 8
+    min_span_seconds: float = 0.25
+    max_rms_px: float = 4.0
+    outlier_sigmas: float = 4.0
+    iterations: int = 40
+    sample_iterations: int = 25
+    drag: float = 0.0202
+    drag_range: tuple[float, float] = (0.85, 1.2)
+    rally_contact_m: tuple[float, float] = (1.0, 0.45)
+    serve_contact_m: tuple[float, float] = (2.6, 0.3)
+    contact_place_m: float = 1.0
+    spin_accel: tuple[float, float] = (-0.5, 2.0)
+    restitution: tuple[float, float] = (0.75, 0.07)
+    grip: tuple[float, float] = (0.65, 0.12)
+    max_speed_mps: float = 70.0
+    max_spin_sigmas: float = 2.0
+    level: float = 0.95
+    wide_margin_m: float = 1.0
+    call_net: bool = False
+    seed: int = 0
 
 
 @dataclass(frozen=True)
@@ -1023,6 +1259,12 @@ class RetrainingConfig:
             this share of the points had weak ball tracking.
         max_abstention: More than this share of shots with no result
             counts as weak event reading.
+        min_height_ratio: Footage whose frame height is below this share
+            of the reference recording's is flagged as lower resolution
+            (`conditions.compare`). 720p against the 1080p reference
+            (0.67) is flagged; the bench measured a clear loss at 540p.
+        min_fps_ratio: Footage whose nominal frame rate is below this
+            share of the reference's is flagged (30 against 60 fps is).
     """
 
     reference_path: Path | None = field(
@@ -1039,6 +1281,8 @@ class RetrainingConfig:
     weak_confidence: float = 0.25
     weak_point_share: float = 0.5
     max_abstention: float = 0.6
+    min_height_ratio: float = 0.75
+    min_fps_ratio: float = 0.75
 
 
 @dataclass(frozen=True)
@@ -1161,11 +1405,15 @@ class TrackerConfig:
         models: Learned-model choice and weight storage.
         players: Person detection, tracking and identity settings.
         ball: Ball candidate detection and track linking settings.
+        heatmap: How the learned ball model is run, when it is used.
         events: Hit, bounce, net and shot-result settings.
         strokes: Stroke classification settings.
+        stroke_model: Which stroke classifier is used (rules, learned,
+            hybrid) and how the learned one is trained.
         segment: Serve-attempt and point segmentation settings.
         assemble: `RawShotRow` emission settings.
         scoring: The scoring format the match was played under.
+        landing: Estimating unseen landings from the ball's flight.
         ends: Change-of-ends review settings.
         pipeline: Chunking, overlap and checkpoint settings.
         retraining: When the "retraining recommended" note is given.
@@ -1178,11 +1426,14 @@ class TrackerConfig:
     models: ModelConfig = field(default_factory=ModelConfig)
     players: PlayerConfig = field(default_factory=PlayerConfig)
     ball: BallConfig = field(default_factory=BallConfig)
+    heatmap: HeatmapConfig = field(default_factory=HeatmapConfig)
     events: EventConfig = field(default_factory=EventConfig)
     strokes: StrokeConfig = field(default_factory=StrokeConfig)
+    stroke_model: StrokeModelConfig = field(default_factory=StrokeModelConfig)
     segment: SegmentConfig = field(default_factory=SegmentConfig)
     assemble: AssembleConfig = field(default_factory=AssembleConfig)
     scoring: ScoringConfig = field(default_factory=ScoringConfig)
+    landing: LandingConfig = field(default_factory=LandingConfig)
     ends: EndsConfig = field(default_factory=EndsConfig)
     pipeline: PipelineConfig = field(default_factory=PipelineConfig)
     retraining: RetrainingConfig = field(default_factory=RetrainingConfig)

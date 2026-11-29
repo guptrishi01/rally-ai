@@ -44,20 +44,45 @@ _FETCH_POINTS_SQL = """
 """
 
 
-def _pct(numerator: int, denominator: int) -> float:
-    """Computes a percentage, returning 0.0 rather than dividing by zero.
+def _pct(numerator: int, denominator: int) -> float | None:
+    """Computes a percentage, or None when there is nothing to divide by.
 
     Args:
         numerator: The count meeting the condition.
         denominator: The total count.
 
     Returns:
-        `numerator / denominator * 100`, rounded to 1 decimal place, or 0.0
-        if denominator is 0.
+        `numerator / denominator * 100`, rounded to 1 decimal place, or
+        None if denominator is 0 - "no data", never shown as 0%.
     """
     if denominator == 0:
-        return 0.0
+        return None
     return round(numerator / denominator * 100, 1)
+
+
+def _game_finished(game: list[PointRow], ad_scoring: bool) -> bool | None:
+    """Says who won a standard game, if it finished by the rules.
+
+    Args:
+        game: The game's points in order.
+        ad_scoring: Two clear points after deuce (True) or the deciding
+            point at 3-3 (no-ad).
+
+    Returns:
+        True if the tracked player won it, False if they lost it, None if
+        the points do not make a finished game (cut off, or a fragment).
+    """
+    mine = theirs = 0
+    for index, row in enumerate(game):
+        if row.point_won:
+            mine += 1
+        else:
+            theirs += 1
+        lead = max(mine, theirs)
+        if lead >= 4 and (abs(mine - theirs) >= 2 or not ad_scoring):
+            # Finished here; points after this do not make a legal game.
+            return mine > theirs if index == len(game) - 1 else None
+    return None
 
 
 def _fetch_points(
@@ -117,31 +142,47 @@ def _non_tiebreak_games(points: list[PointRow]) -> list[list[PointRow]]:
     return [games[key] for key in order]
 
 
-def serving_stats_from_points(points: list[PointRow]) -> ServingStats:
+def serving_stats_from_points(
+    points: list[PointRow], *, ad_scoring: bool = True
+) -> ServingStats:
     """Computes serving stats from already-fetched point rows.
 
     Args:
         points: Ordered point rows for a match or a single set.
+        ad_scoring: The match's game format, for deciding which games
+            finished (see _game_finished).
 
     Returns:
         The serving stats for that scope.
     """
     serve_points = [p for p in points if p.is_serving]
-    first_serves_total = len(serve_points)
-    first_serves_in = sum(1 for p in serve_points if p.first_serve_in)
-    second_serve_points = [p for p in serve_points if p.first_serve_in is False]
+    # A first serve whose result is not known is neither in nor out: it is
+    # left out of FST rather than counted as a miss.
+    known_first = [p for p in serve_points if p.first_serve_in is not None]
+    first_serves_total = len(known_first)
+    first_serves_in = sum(1 for p in known_first if p.first_serve_in)
+    second_serve_points = [
+        p for p in serve_points if p.first_serve_in is False and p.second_serve_in is not None
+    ]
     second_serves_total = len(second_serve_points)
     second_serves_in = sum(1 for p in second_serve_points if p.second_serve_in)
-    aces = sum(1 for p in points if p.point_end_type == "ace")
-    double_faults = sum(1 for p in points if p.point_end_type == "double_fault")
+    # Only the tracked player's own serves: on a return point the same
+    # labels would be the opponent's.
+    aces = sum(1 for p in serve_points if p.point_end_type == "ace")
+    double_faults = sum(1 for p in serve_points if p.point_end_type == "double_fault")
 
     service_games_won = 0
     service_games_total = 0
+    service_games_incomplete = 0
     for game in _non_tiebreak_games(points):
         if not game[0].is_serving:
             continue
+        won = _game_finished(game, ad_scoring)
+        if won is None:
+            service_games_incomplete += 1
+            continue
         service_games_total += 1
-        if game[-1].point_won:
+        if won:
             service_games_won += 1
 
     return ServingStats(
@@ -156,29 +197,39 @@ def serving_stats_from_points(points: list[PointRow]) -> ServingStats:
         service_games_won=service_games_won,
         service_games_total=service_games_total,
         service_hold_pct=_pct(service_games_won, service_games_total),
+        service_games_incomplete=service_games_incomplete,
     )
 
 
-def receiving_stats_from_points(points: list[PointRow]) -> ReceivingStats:
+def receiving_stats_from_points(
+    points: list[PointRow], *, ad_scoring: bool = True
+) -> ReceivingStats:
     """Computes receiving stats from already-fetched point rows.
 
     Args:
         points: Ordered point rows for a match or a single set.
+        ad_scoring: The match's game format: in no-ad the 3-3 point is a
+            break point when receiving.
 
     Returns:
         The receiving stats for that scope.
     """
-    contexts = reconstruct(points)
+    contexts = reconstruct(points, ad_scoring=ad_scoring)
     break_points_total = sum(1 for c in contexts if c.is_break_point)
     break_points_converted = sum(1 for c in contexts if c.is_break_point and c.point.point_won)
 
     return_games_won = 0
     return_games_total = 0
+    return_games_incomplete = 0
     for game in _non_tiebreak_games(points):
         if game[0].is_serving:
             continue
+        won = _game_finished(game, ad_scoring)
+        if won is None:
+            return_games_incomplete += 1
+            continue
         return_games_total += 1
-        if game[-1].point_won:
+        if won:
             return_games_won += 1
 
     return ReceivingStats(
@@ -188,6 +239,7 @@ def receiving_stats_from_points(points: list[PointRow]) -> ReceivingStats:
         return_games_won=return_games_won,
         return_games_total=return_games_total,
         return_win_pct=_pct(return_games_won, return_games_total),
+        return_games_incomplete=return_games_incomplete,
     )
 
 
@@ -217,7 +269,9 @@ def point_outcome_stats_from_points(points: list[PointRow]) -> PointOutcomeStats
         forced_errors=forced_errors,
         return_winners=return_winners,
         return_errors=return_errors,
-        winner_to_ue_ratio=round(winners / unforced_errors, 2) if unforced_errors else 0.0,
+        # Undefined (not 0) with no unforced errors: 8 winners and 0 UE is
+        # the best case, and 0.0 would read as the worst.
+        winner_to_ue_ratio=round(winners / unforced_errors, 2) if unforced_errors else None,
     )
 
 
@@ -239,16 +293,19 @@ def net_stats_from_points(points: list[PointRow]) -> NetStats:
     )
 
 
-def clutch_stats_from_points(points: list[PointRow]) -> ClutchStats:
+def clutch_stats_from_points(
+    points: list[PointRow], *, ad_scoring: bool = True
+) -> ClutchStats:
     """Computes clutch stats from already-fetched point rows.
 
     Args:
         points: Ordered point rows for a match or a single set.
+        ad_scoring: The match's game format.
 
     Returns:
         The clutch stats for that scope.
     """
-    contexts = reconstruct(points)
+    contexts = reconstruct(points, ad_scoring=ad_scoring)
     deuce_points_played = sum(1 for c in contexts if c.is_deuce_point)
     deuces_converted = sum(1 for c in contexts if c.is_deuce_point and c.point.point_won)
     return ClutchStats(
@@ -283,17 +340,18 @@ def match_stats(conn: sqlite3.Connection, match_id: int, set_id: int | None = No
     date, opponent, result, energy_rating, mental_rating, pros, cons, notes = row
 
     points = _fetch_points(conn, match_id, set_id)
+    ad_scoring = _ad_scoring(conn, match_id)
 
     return MatchStats(
         match_id=match_id,
         date=date,
         opponent=opponent,
         result=result,
-        serving=serving_stats_from_points(points),
-        receiving=receiving_stats_from_points(points),
+        serving=serving_stats_from_points(points, ad_scoring=ad_scoring),
+        receiving=receiving_stats_from_points(points, ad_scoring=ad_scoring),
         point_outcomes=point_outcome_stats_from_points(points),
         net=net_stats_from_points(points),
-        clutch=clutch_stats_from_points(points),
+        clutch=clutch_stats_from_points(points, ad_scoring=ad_scoring),
         self_assessment=SelfAssessment(
             energy_rating=energy_rating,
             mental_rating=mental_rating,
@@ -302,6 +360,24 @@ def match_stats(conn: sqlite3.Connection, match_id: int, set_id: int | None = No
             notes=notes,
         ),
     )
+
+
+def _ad_scoring(conn: sqlite3.Connection, match_id: int) -> bool:
+    """Reads a match's game format (advantage or no-ad).
+
+    Args:
+        conn: An open SQLite connection.
+        match_id: The match.
+
+    Returns:
+        False only when the match row says no-ad; True otherwise, including
+        for a database made before the column existed.
+    """
+    columns = {row[1] for row in conn.execute("PRAGMA table_info(match)")}
+    if "ad_scoring" not in columns:
+        return True
+    row = conn.execute("SELECT ad_scoring FROM match WHERE match_id = ?", (match_id,)).fetchone()
+    return row is None or row[0] is None or bool(row[0])
 
 
 def all_match_ids(conn: sqlite3.Connection) -> list[int]:
@@ -365,20 +441,21 @@ def career_stats_from_matches(stats: list[MatchStats]) -> CareerStats:
         stats: Every finalized match's MatchStats, in any order.
 
     Returns:
-        The career-wide rollup. Every count/percentage field is 0/0.0 and
-        both highlights are None if stats is empty, matching this
-        package's "0.0 rather than raising" convention for empty scopes.
+        The career-wide rollup. Percentages are pooled from the matches'
+        counts, not averaged across matches (a 2-serve match must not weigh
+        as much as a 100-serve one), and are None with nothing to divide
+        by; both highlights are None if stats is empty.
     """
     if not stats:
         return CareerStats(
             total_matches=0,
             wins=0,
             losses=0,
-            win_pct=0.0,
+            win_pct=None,
             current_streak_result=None,
             current_streak_count=0,
-            avg_first_serve_pct=0.0,
-            avg_points_won_pct=0.0,
+            avg_first_serve_pct=None,
+            avg_points_won_pct=None,
             best_match_by_points_won_pct=None,
             most_aces_in_a_match=None,
         )
@@ -394,7 +471,8 @@ def career_stats_from_matches(stats: list[MatchStats]) -> CareerStats:
             break
         current_streak_count += 1
 
-    best = max(stats, key=lambda m: m.point_outcomes.points_won_pct)
+    rated = [m for m in stats if m.point_outcomes.points_won_pct is not None]
+    best = max(rated, key=lambda m: m.point_outcomes.points_won_pct) if rated else None
     most_aces = max(stats, key=lambda m: m.serving.aces)
 
     return CareerStats(
@@ -404,15 +482,23 @@ def career_stats_from_matches(stats: list[MatchStats]) -> CareerStats:
         win_pct=_pct(wins, total),
         current_streak_result=current_streak_result,
         current_streak_count=current_streak_count,
-        avg_first_serve_pct=round(sum(m.serving.first_serve_pct for m in stats) / total, 1),
-        avg_points_won_pct=round(sum(m.point_outcomes.points_won_pct for m in stats) / total, 1),
+        avg_first_serve_pct=_pct(
+            sum(m.serving.first_serves_in for m in stats),
+            sum(m.serving.first_serves_total for m in stats),
+        ),
+        avg_points_won_pct=_pct(
+            sum(m.point_outcomes.total_points_won for m in stats),
+            sum(m.point_outcomes.total_points_played for m in stats),
+        ),
         best_match_by_points_won_pct=CareerHighlight(
             match_id=best.match_id,
             date=best.date,
             opponent=best.opponent,
             value=best.point_outcomes.points_won_pct,
             label="Best points-won%",
-        ),
+        )
+        if best is not None
+        else None,
         most_aces_in_a_match=CareerHighlight(
             match_id=most_aces.match_id,
             date=most_aces.date,

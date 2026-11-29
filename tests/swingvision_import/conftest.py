@@ -5,7 +5,9 @@ from pathlib import Path
 import pytest
 from openpyxl import Workbook
 
+from swingvision_import import games_review
 from swingvision_import.config import ImportConfig
+from swingvision_import.review import load_pending, save_pending
 
 
 def add_settings_and_shots_sheets(
@@ -141,3 +143,31 @@ def import_config(tmp_path: Path) -> ImportConfig:
         pending_dir=tmp_path / "pending",
         db_path=tmp_path / "rallyai.db",
     )
+
+
+def settle_games(json_path: Path) -> None:
+    """Resolves a staged reconstruction's Games & sets step as a reviewer would.
+
+    For tests whose subject is something after review: every unfinished
+    game is marked won by the host (the last one recorded as where the
+    match stopped), every game served by both players won by the host,
+    and every set kept as counted - each as a recorded decision, exactly
+    as the review step would write it.
+
+    Args:
+        json_path: The staged match.
+    """
+    record = load_pending(json_path)
+    for _ in range(200):
+        items = games_review.payload(record)["discrepancies"]
+        if not items:
+            break
+        item = items[0]
+        if item["kind"] in (games_review.SET_SCORE, games_review.EXTRA_GAMES):
+            action = {"action": "accept_set", "set_number": item["set_number"], "use": "counted"}
+        else:
+            game = item["details"][0]
+            winner = "none" if game["last"] and item["kind"] == "unfinished_game" else "host"
+            action = {"action": "game_won", "point": game["first"], "winner": winner}
+        games_review.apply_action(record, action)
+    save_pending(record, json_path.parent)

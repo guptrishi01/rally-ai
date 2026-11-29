@@ -260,6 +260,13 @@ def estimate_clock_offset(
 CONFIDENT = "confident"
 SUGGESTION = "suggestion"
 UNKNOWN = "unknown"
+# What a confident call can rest on (owner's decisions of 2026-11-27: T4/T6
+# and option A), with how the report describes each.
+CALL_BASES = {
+    "seen": "the ending was seen",
+    "not_arrived": "far-end shot not seen to arrive, taken as net",
+    "estimated": "landing estimated from the flight, >= the wide margin",
+}
 
 
 def winner_calls(record) -> dict[int, dict]:
@@ -275,8 +282,9 @@ def winner_calls(record) -> dict[int, dict]:
         record: A `swingvision_import.records.MatchRecord`.
 
     Returns:
-        source_point_number -> `{"call", "host_won"}` (`host_won` the
-        called or suggested winner, None when unknown) for every point
+        source_point_number -> `{"call", "host_won", "basis"}` (`host_won`
+        the called or suggested winner, None when unknown; `basis` what
+        the call rests on, see `assemble.WinnerCall`) for every point
         whose block carries a call; empty for a match staged before
         calls existed, or not staged by the tracker.
     """
@@ -288,6 +296,7 @@ def winner_calls(record) -> dict[int, dict]:
                 found[point.source_point_number] = {
                     "call": ending["call"],
                     "host_won": ending.get("host_won"),
+                    "basis": ending.get("basis"),
                 }
     return found
 
@@ -629,7 +638,17 @@ def compare_shots(
 # --------------------------------------------------------------------------
 
 # How `pipeline.TrackerPipeline` reconstructs the tracker's own rows.
-TRACKER_RULES = {"fold_chains": True, "boundaries": "serve", "trust_serve_labels": True}
+# The same options the tracker reconstructs with (assemble.RECONSTRUCTION).
+TRACKER_RULES = {
+    "fold_chains": True,
+    "boundaries": "serve",
+    "trust_serve_labels": True,
+    "unknown_result_loses": True,
+}
+
+# How a SwingVision import reconstructs since the 2026-11-27 owner decision
+# (C1): games from changes of server. The reference is read the same way.
+REFERENCE_RULES = {"boundaries": "serve"}
 
 ONE_TO_ONE = "one_to_one"
 MISSED = "missed"
@@ -658,6 +677,8 @@ class PointSpan:
             when no calls were given.
         suggested: For a suggestion, whether the host is the suggested
             winner.
+        basis: What the tracker's call rests on ("seen", "not_arrived",
+            "estimated", "rules", ...); None when not known.
         server_side: The end the serve was struck from, or None.
         shots: Shot rows in it (the folded fault's not counted).
         fault_number: The (earliest) folded first-serve fault's point number,
@@ -679,6 +700,7 @@ class PointSpan:
     attempts: int = 1
     call: str | None = None
     suggested: bool | None = None
+    basis: str | None = None
 
     def to_dict(self) -> dict:
         """Serialises to plain JSON-ready types.
@@ -715,7 +737,9 @@ def point_spans(
         host: That source's host name.
         offset: Added to every time (the reference's clock offset).
         tracker: True for the tracker's rows, which are reconstructed as
-            `pipeline.TrackerPipeline` stages them (`TRACKER_RULES`).
+            `pipeline.TrackerPipeline` stages them (`TRACKER_RULES`); a
+            reference export is reconstructed as an import is
+            (`REFERENCE_RULES`).
         calls: The tracker's winner calls (`winner_calls`). When given,
             a point not called with confidence has no `host_won`.
 
@@ -723,7 +747,8 @@ def point_spans(
         (the points in time order, the reconstruction they came from).
     """
     rows = [row for row in rows if row.video_time is not None]
-    result = reconstruct.reconstruct_all(list(rows), host, **(TRACKER_RULES if tracker else {}))
+    rules = TRACKER_RULES if tracker else REFERENCE_RULES
+    result = reconstruct.reconstruct_all(list(rows), host, **rules)
     grouped = reconstruct.group_shots_by_point(list(rows))
     merged = set(result.merged_fault_points)
     played = sorted(number for number in grouped if number not in result.excluded_points)
@@ -750,6 +775,7 @@ def point_spans(
                 host_won=point.point_won if tier in (None, CONFIDENT) else None,
                 call=tier,
                 suggested=call.get("host_won") if tier == SUGGESTION else None,
+                basis=None if call is None else call.get("basis"),
                 server_side=None if serve is None else serve.hit_side,
                 shots=len(shots),
                 fault_number=fault,
@@ -837,11 +863,22 @@ class PointComparison:
             confidence, when its calls are given.
         suggested: One-to-one points the tracker only has a suggestion
             for, where the suggestion and the reference agree.
+        suggested_by_rules: The same, for the suggestions that are the
+            rules' only possible winner (basis "rules") - staged before
+            the owner's decision of 2026-11-27, suggestions since.
         unknown: One-to-one points the tracker has no winner and no
             suggestion for.
+        called_by_basis: The confident calls split by what they rest on
+            ("seen", "not_arrived", "estimated" - the landing estimated
+            from the ball's flight with room to spare): agreement among
+            each.
         staged_sets: Whether `tracker_sets` is the staged score (given
             by the caller) rather than one replayed from the rows, which
             would count every uncalled point for somebody.
+        staged_sources: Per staged set, how its tally was obtained
+            ("entered": the score the user typed in, not anything the
+            tracker measured; "known_winners": counted from the games the
+            tracker called). Empty when not known.
         server_won: The same about whether the server won - untouched by
             a host/guest mix-up, so read it beside `host_won`.
         reference_sets: The reference's reconstructed set scores.
@@ -861,8 +898,11 @@ class PointComparison:
     tracker_sets: list[tuple[int, int]]
     table: list[dict]
     suggested: Ratio = Ratio(0, 0)
+    suggested_by_rules: Ratio = Ratio(0, 0)
     unknown: int = 0
+    called_by_basis: dict[str, Ratio] = field(default_factory=dict)
     staged_sets: bool = False
+    staged_sources: tuple[str, ...] = ()
 
     def to_dict(self) -> dict:
         """Serialises to plain JSON-ready types.
@@ -871,8 +911,18 @@ class PointComparison:
             Every field.
         """
         out = dict(self.__dict__)
-        for name in ("server_end", "server_identity", "host_won", "server_won", "suggested"):
+        for name in (
+            "server_end",
+            "server_identity",
+            "host_won",
+            "server_won",
+            "suggested",
+            "suggested_by_rules",
+        ):
             out[name] = out[name].to_dict()
+        out["called_by_basis"] = {
+            name: ratio.to_dict() for name, ratio in self.called_by_basis.items()
+        }
         out["groups"] = {name: list(counts) for name, counts in self.groups.items()}
         out["reference_sets"] = [list(score) for score in self.reference_sets]
         out["tracker_sets"] = [list(score) for score in self.tracker_sets]
@@ -896,17 +946,36 @@ class PointComparison:
         for name in ALIGNMENTS:
             groups, refs, ours = self.groups[name]
             out.append(f"  {name:11s} {groups:3d} group(s): {refs} reference, {ours} tracker")
+        if not self.staged_sets:
+            how = " (from its rows)."
+        elif self.staged_sources and all(s == "entered" for s in self.staged_sources):
+            how = " (the score you entered, not measured by the tracker)."
+        elif self.staged_sources:
+            how = (
+                " (as staged: "
+                + ", ".join(
+                    f"set {n} {'entered' if s == 'entered' else 'from called games'}"
+                    for n, s in enumerate(self.staged_sources, start=1)
+                )
+                + ")."
+            )
+        else:
+            how = " (as staged)."
         out += [
             "On the one-to-one points (agreement with a weak reference, not accuracy):",
             f"  server end       {self.server_end}",
             f"  server is host   {self.server_identity}",
             f"  host won point   {self.host_won}  (points the tracker called)",
             f"  server won point {self.server_won}  (the same points)",
+            *(
+                f"    {name.replace('_', ' '):13s}{ratio}  (called: {CALL_BASES.get(name, name)})"
+                for name, ratio in self.called_by_basis.items()
+            ),
             f"  suggestions      {self.suggested}  (a suggested winner, not staged)",
+            f"    by the rules   {self.suggested_by_rules}  (the rules' only possible winner)",
             f"  no winner given  {self.unknown} point(s)",
             f"Set scores (host first): reference {score(self.reference_sets)}; "
-            f"tracker {score(self.tracker_sets)}"
-            + (" (as staged)." if self.staged_sets else " (from its rows)."),
+            f"tracker {score(self.tracker_sets)}" + how,
         ]
         return out
 
@@ -922,6 +991,7 @@ def compare_points(
     pad: float = 0.75,
     calls: Mapping[int, Mapping] | None = None,
     staged_sets: Sequence[tuple[int, int]] | None = None,
+    staged_sources: Sequence[str] = (),
 ) -> PointComparison:
     """Lines the tracker's points up with a reference export's.
 
@@ -939,6 +1009,9 @@ def compare_points(
             confident calls, suggestions and unknowns are scored apart.
         staged_sets: The staged set scores, shown instead of a score
             replayed from the rows.
+        staged_sources: How each staged set's tally was obtained (the
+            record's `tracking["score"]["sets"][i]["source"]`), so an
+            entered score is labelled as entered.
 
     Returns:
         The comparison, with a row per group of overlapping points.
@@ -952,6 +1025,8 @@ def compare_points(
     )
     counts = {name: [0, 0, 0] for name in ALIGNMENTS}
     end_ok = identity_ok = host_ok = server_ok = called = hinted = hint_ok = unknown = 0
+    ruled = rule_ok = 0
+    by_basis: dict[str, list[int]] = {name: [0, 0] for name in CALL_BASES}
     table = []
     for category, refs, mine in align_points(ref, ours, pad):
         tally = counts[category]
@@ -972,11 +1047,18 @@ def compare_points(
             if b.call == SUGGESTION:
                 hinted += 1
                 hint_ok += a.host_won == b.suggested
+                if b.basis == "rules":
+                    ruled += 1
+                    rule_ok += a.host_won == b.suggested
             elif b.host_won is None:
                 unknown += 1
             else:
                 called += 1
                 host_ok += a.host_won == b.host_won
+                if b.basis is not None:
+                    tally = by_basis.setdefault(b.basis, [0, 0])
+                    tally[0] += a.host_won == b.host_won
+                    tally[1] += 1
                 server_ok += (a.host_serving == a.host_won) == (b.host_serving == b.host_won)
     paired = counts[ONE_TO_ONE][0]
     return PointComparison(
@@ -991,8 +1073,13 @@ def compare_points(
         tracker_sets=set_scores(our_result) if staged_sets is None else list(staged_sets),
         table=table,
         suggested=Ratio(hint_ok, hinted),
+        suggested_by_rules=Ratio(rule_ok, ruled),
         unknown=unknown,
+        called_by_basis={
+            name: Ratio(ok, total) for name, (ok, total) in by_basis.items() if total
+        },
         staged_sets=staged_sets is not None,
+        staged_sources=tuple(staged_sources),
     )
 
 

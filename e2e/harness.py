@@ -52,21 +52,61 @@ def _ignorable(text: str) -> bool:
     return any(pattern in text for pattern in IGNORED_CONSOLE)
 
 
-def _apply_actions(page, actions: list[dict]) -> list[str]:
+_REPO_ROOT = Path(__file__).resolve().parents[1]
+
+
+def _apply_actions(
+    page, actions: list[dict], base_url: str = "", state: dict | None = None
+) -> list[str]:
     """Performs a step's actions in order.
 
     Args:
         page: The Playwright page.
         actions: Action dicts - {"click": sel}, {"fill": [sel, value]},
-            {"wait": ms}, {"press": [sel, key]}, {"select": [sel, value]}.
+            {"wait": ms}, {"press": [sel, key]}, {"select": [sel, value]},
+            {"upload": [sel, path]} (a file input; path from the repo root),
+            {"wait_for": sel} (up to 30 s, for slow server work),
+            {"files": [sel, [paths relative to the repo]]} to pick files,
+            {"goto_eval": js} to navigate to the path a page script returns,
+            {"offline": bool} to drop or restore the network, {"reload": true},
+            and {"expect_text": text, "timeout": ms} to wait (10s unless
+            given) for text mid-step.
+        base_url: The app's root, which goto_eval paths are relative to.
+        state: Shared with the network listeners, so failures this step
+            causes on purpose (offline, a reload mid-request) aren't
+            reported as the app's.
 
     Returns:
         Messages for any action that could not be performed.
     """
+    state = state if state is not None else {}
     problems: list[str] = []
     for action in actions:
         try:
-            if "click" in action:
+            if "files" in action:
+                selector, paths = action["files"]
+                page.set_input_files(
+                    selector, [str(_REPO_ROOT / path) for path in paths], timeout=5000
+                )
+            elif "goto_eval" in action:
+                target = page.evaluate(action["goto_eval"])
+                page.goto(base_url + target, wait_until="networkidle", timeout=30000)
+            elif "offline" in action:
+                state["offline"] = bool(action["offline"])
+                page.context.set_offline(state["offline"])
+            elif "reload" in action:
+                state["reloading"] = True
+                try:
+                    page.reload(wait_until="networkidle", timeout=30000)
+                finally:
+                    state["reloading"] = False
+            elif "expect_text" in action:
+                page.wait_for_function(
+                    "text => document.body.innerText.includes(text)",
+                    arg=action["expect_text"],
+                    timeout=int(action.get("timeout", 10000)),
+                )
+            elif "click" in action:
                 page.click(action["click"], timeout=5000)
             elif "fill" in action:
                 selector, value = action["fill"]
@@ -77,6 +117,11 @@ def _apply_actions(page, actions: list[dict]) -> list[str]:
             elif "press" in action:
                 selector, key = action["press"]
                 page.press(selector, key, timeout=5000)
+            elif "upload" in action:
+                selector, path = action["upload"]
+                page.set_input_files(selector, str(Path(path).resolve()), timeout=5000)
+            elif "wait_for" in action:
+                page.wait_for_selector(action["wait_for"], timeout=30000)
             elif "wait" in action:
                 page.wait_for_timeout(int(action["wait"]))
             else:
@@ -161,23 +206,36 @@ def run(config: dict, out_dir: Path, headed: bool = False) -> dict:
             )
             page = context.new_page()
 
+            # Set by the offline/reload actions: the failures they cause on
+            # purpose are the test, not a finding.
+            state = {"offline": False, "reloading": False}
+
+            def induced(text: str, state=state) -> bool:
+                return (state["offline"] and "ERR_INTERNET_DISCONNECTED" in text) or (
+                    state["reloading"] and "ERR_ABORTED" in text
+                )
+
             console_errors: list[str] = []
             page.on(
                 "console",
                 lambda m: console_errors.append(f"console.{m.type}: {m.text}")
-                if m.type == "error" and not _ignorable(m.text)
+                if m.type == "error" and not _ignorable(m.text) and not induced(m.text)
                 else None,
             )
             page.on("pageerror", lambda e: console_errors.append(f"pageerror: {e}"))
             failed_requests: list[str] = []
             page.on(
                 "requestfailed",
-                lambda r: failed_requests.append(f"{r.method} {r.url}")
-                if not _ignorable(r.url)
+                lambda r: failed_requests.append(f"{r.method} {r.url} ({r.failure})")
+                if not _ignorable(r.url) and not induced(str(r.failure or ""))
                 else None,
             )
 
             for step in steps:
+                # A step may name the viewports it is for: the phone page's
+                # pairing and upload only mean something at phone width.
+                if "viewports" in step and viewport["name"] not in step["viewports"]:
+                    continue
                 before = len(console_errors)
                 name = f"{step['name']}-{viewport['name']}"
                 problems: list[str] = []
@@ -185,10 +243,13 @@ def run(config: dict, out_dir: Path, headed: bool = False) -> dict:
                     page.goto(base_url + step.get("goto", "/"), wait_until="networkidle",
                               timeout=30000)
                     page.wait_for_timeout(step.get("settle", 400))
-                    problems += _apply_actions(page, step.get("actions", []))
+                    problems += _apply_actions(page, step.get("actions", []), base_url, state)
                     problems += _check_assertions(page, step.get("assert", {}))
                 except Exception as exc:  # noqa: BLE001 - becomes a reported failure
                     problems.append(f"{type(exc).__name__}: {exc}")
+                if state["offline"]:  # never hand the next step a dead network
+                    state["offline"] = False
+                    context.set_offline(False)
 
                 shot = out_dir / f"{name}.png"
                 try:

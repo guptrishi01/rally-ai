@@ -33,7 +33,7 @@ class PointContext:
     is_deuce_point: bool
 
 
-def reconstruct(points: list[PointRow]) -> list[PointContext]:
+def reconstruct(points: list[PointRow], *, ad_scoring: bool = True) -> list[PointContext]:
     """Annotates each point with its break-point/deuce-point status.
 
     Tiebreak games are excluded from both: a tiebreak's server rotates
@@ -45,6 +45,8 @@ def reconstruct(points: list[PointRow]) -> list[PointContext]:
         points: Point rows for one match or set, already ordered by
             (set_number, game_number, point_number) — as returned by
             queries._fetch_points.
+        ad_scoring: The match's game format. In no-ad the point at 3-3
+            decides the game, so it is a break point when receiving.
 
     Returns:
         One PointContext per input point, in the same order.
@@ -71,7 +73,10 @@ def reconstruct(points: list[PointRow]) -> list[PointContext]:
             is_break_point = (
                 not current_game_is_serving
                 and player_points >= 3
-                and player_points - opponent_points >= 1
+                and (
+                    player_points - opponent_points >= 1
+                    or (not ad_scoring and player_points == opponent_points)
+                )
             )
 
         contexts.append(

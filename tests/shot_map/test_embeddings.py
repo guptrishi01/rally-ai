@@ -6,6 +6,7 @@ from shot_map.embeddings import ShotPoint, _feature_vector, _pca_3d, build_shot_
 from swingvision_import.pipeline import SwingVisionImportPipeline
 from swingvision_import.raw import RawShotRow
 from swingvision_import.review import load_pending, save_pending
+from tests.swingvision_import.conftest import settle_games
 
 
 def _clear_review_flags(pipeline: SwingVisionImportPipeline, json_path) -> None:
@@ -14,6 +15,7 @@ def _clear_review_flags(pipeline: SwingVisionImportPipeline, json_path) -> None:
         for point in set_record.points:
             point.needs_review = False
     save_pending(record, pipeline.config.pending_dir)
+    settle_games(json_path)
 
 
 # --- _pca_3d -----------------------------------------------------------
@@ -47,8 +49,12 @@ def test_pca_3d_produces_finite_coordinates_for_varied_samples():
 
 def test_feature_vector_one_hot_encodes_known_categories():
     shot = RawShotRow(
-        point_number=1, shot_number=1, player="Test Player",
-        shot_type="first_serve", stroke="Serve", result="In",
+        point_number=1,
+        shot_number=1,
+        player="Test Player",
+        shot_type="first_serve",
+        stroke="Serve",
+        result="In",
     )
 
     vector = _feature_vector(shot, is_serving=True, rally_position=0)
@@ -147,3 +153,36 @@ def test_build_shot_embeddings_ignores_an_unknown_match_id(import_config):
     points = build_shot_embeddings(import_config.db_path, import_config.pending_dir, [999])
 
     assert points == []
+
+
+# --- pca_project ---------------------------------------------------------
+
+
+def test_pca_project_reports_loadings_and_explained_variance():
+    from shot_map.embeddings import pca_project
+
+    rng = np.random.default_rng(0)
+    base = rng.normal(size=(50, 1))
+    features = np.hstack(
+        [
+            base * 5,
+            base * -5 + rng.normal(scale=0.01, size=(50, 1)),
+            rng.normal(scale=0.1, size=(50, 1)),
+        ]
+    )
+    projection = pca_project(features, 2)
+    assert projection.coords.shape == (50, 2)
+    assert projection.explained[0] > 0.95
+    assert np.allclose(np.linalg.norm(projection.components[0]), 1.0)
+    # Oriented so the largest loading is positive: no mirror between runs.
+    first = projection.components[0]
+    assert first[np.argmax(np.abs(first))] > 0
+
+
+def test_pca_project_pads_degenerate_inputs():
+    from shot_map.embeddings import pca_project
+
+    empty = pca_project(np.zeros((0, 4)), 2)
+    assert empty.coords.shape == (0, 2) and not empty.explained.any()
+    constant = pca_project(np.ones((5, 3)), 2)
+    assert np.allclose(constant.coords, 0) and not constant.explained.any()

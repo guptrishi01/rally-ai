@@ -24,15 +24,19 @@ from werkzeug.utils import secure_filename
 from swingvision_import.review import slugify_filename
 
 _DIGITS = re.compile(r"(\d+)")
+_NON_ALNUM = re.compile(r"[^a-z0-9]+")
 
 
 def part_key(filename: str) -> str:
     """Reduces an uploaded filename to the token that pairs it with others.
 
-    The sanitized stem, lowercased: "Set 2.xlsx" and "set_2.MP4" both
+    The sanitized stem, lowercased, with every run of anything but a letter
+    or digit made one "_": "Set 2.xlsx", "set-2.MP4" and "set.2.mov" all
     reduce to "set_2" and so belong to the same part. Extension and case
     are dropped because the two files come off different devices (the
     SwingVision app and a phone's camera roll) and rarely agree on either.
+    The browser's preview (frontend/src/partKey.ts) applies the same rule;
+    both are tested against tests/webapp/part_key_cases.json.
 
     Args:
         filename: The client-supplied filename.
@@ -40,7 +44,8 @@ def part_key(filename: str) -> str:
     Returns:
         The pairing key, or "" if nothing survived sanitizing.
     """
-    return Path(secure_filename(filename or "")).stem.lower()
+    stem = Path(secure_filename(filename or "")).stem.lower()
+    return _NON_ALNUM.sub("_", stem).strip("_")
 
 
 def _natural_key(key: str) -> tuple[object, ...]:
@@ -174,7 +179,9 @@ def match_slug(date: str, opponent: str) -> str:
     Returns:
         A filesystem-safe "<date>_<slugified opponent>" identifier.
     """
-    return f"{date}_{slugify_filename(opponent)}"
+    # Both parts slugified: the date arrives as free text from a form, and a
+    # "../" in it must never steer a file out of uploads_dir or media_dir.
+    return f"{slugify_filename(date)}_{slugify_filename(opponent)}"
 
 
 def save_uploaded_xlsx(
@@ -205,6 +212,7 @@ def save_uploaded_videos(
     opponent: str,
     media_dir: Path,
     prefix: str = "",
+    folder: str | None = None,
 ) -> list[Path]:
     """Saves uploaded match video into a per-match subdirectory of media_dir.
 
@@ -217,11 +225,17 @@ def save_uploaded_videos(
         prefix: Optional sanitized prefix prepended to each saved filename
             (see save_paired_videos). Empty by default, so a single-part
             match keeps the exact filename the user uploaded.
+        folder: The per-match subdirectory to use instead of
+            "<date>_<opponent>" - the staged file's stem, so two matches
+            on the same day against the same opponent keep their footage
+            apart. Sanitized here.
 
     Returns:
         Paths to every file actually saved (skips empty file inputs).
     """
-    match_dir = media_dir / match_slug(date, opponent)
+    match_dir = media_dir / (
+        slugify_filename(folder) if folder else match_slug(date, opponent)
+    )
     saved: list[Path] = []
     for file in files:
         if not file or not file.filename:
@@ -237,7 +251,12 @@ def save_uploaded_videos(
 
 
 def save_paired_videos(
-    pairing: UploadPairing, *, date: str, opponent: str, media_dir: Path
+    pairing: UploadPairing,
+    *,
+    date: str,
+    opponent: str,
+    media_dir: Path,
+    folder: str | None = None,
 ) -> list[Path]:
     """Saves a pairing's footage so its filenames carry the part order.
 
@@ -257,6 +276,7 @@ def save_paired_videos(
         date: The match date, used to namespace the per-match subdirectory.
         opponent: The opponent's name, used to namespace the subdirectory.
         media_dir: Base directory for all matches' video.
+        folder: See save_uploaded_videos.
 
     Returns:
         Paths to every file actually saved.
@@ -266,7 +286,12 @@ def save_paired_videos(
         prefix = f"part{part.index:02d}__" if pairing.is_multi_part else ""
         saved.extend(
             save_uploaded_videos(
-                part.videos, date=date, opponent=opponent, media_dir=media_dir, prefix=prefix
+                part.videos,
+                date=date,
+                opponent=opponent,
+                media_dir=media_dir,
+                prefix=prefix,
+                folder=folder,
             )
         )
     saved.extend(
@@ -276,6 +301,7 @@ def save_paired_videos(
             opponent=opponent,
             media_dir=media_dir,
             prefix="unpaired__",
+            folder=folder,
         )
     )
     return saved
