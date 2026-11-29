@@ -41,6 +41,10 @@ logger = logging.getLogger(__name__)
 __all__ = [
     "BALL_HEATMAP",
     "BALL_HEATMAP_V1",
+    "BALL_HEATMAP_V2",
+    "BALL_HEATMAP_V2_COMPAT",
+    "BALL_HEATMAP_V2_FINE",
+    "OnnxPeaks",
     "PERSON_YOLO",
     "POSE_YOLO",
     "REGISTRY",
@@ -48,6 +52,7 @@ __all__ = [
     "BackendMissingError",
     "LoadedModel",
     "TorchScriptHeatmap",
+    "TwoStagePeaks",
     "ModelError",
     "ModelSpec",
     "WeightsChecksumError",
@@ -55,6 +60,7 @@ __all__ = [
     "default_weights_dir",
     "import_backend",
     "load_ball_heatmap",
+    "load_ball_peaks",
     "load_person_model",
     "load_pose_model",
     "model_spec",
@@ -91,6 +97,9 @@ class ModelSpec:
         release: The upstream release the weights belong to.
         licence: The licence the code and weights are under.
         sha256: The weights file's SHA-256, or None when not pinned.
+        companion: The registry name of a second file loaded with this one
+            (`ball-heatmap-v2`'s fine stage), each pinned by its own
+            SHA-256; None for a single-file model.
     """
 
     name: str
@@ -100,6 +109,7 @@ class ModelSpec:
     release: str
     licence: str
     sha256: str | None = None
+    companion: str | None = None
 
 
 PERSON_YOLO = ModelSpec(
@@ -131,6 +141,45 @@ BALL_HEATMAP_V1 = ModelSpec(
     sha256="c655cf6badfb03a388848c3c9cf073c8ac04985bed4ced2f19f5a6b3f71228a9",
 )
 
+# ball-heatmap-v2 (docs/ball-model-training.md, section 10): two ONNX fp32 files,
+# a whole-picture "coarse" stage and a far-court "fine" stage, each pinned. Only
+# the fp32 exports are registered: the int8-static exports found 0 of 785 held-out
+# balls, and int8-dynamic matched fp32 but ran slower on the owner's laptop.
+_V2_RELEASE = "first-party 2026-11-28 (Colab, one daylight match, tracker-made labels)"
+
+BALL_HEATMAP_V2 = ModelSpec(
+    name="ball-heatmap-v2",
+    task="ball_peaks",
+    backend="onnxruntime",
+    weights="ball-heatmap-v2-coarse.onnx",
+    release=_V2_RELEASE,
+    licence="first-party",
+    sha256="3ed82bc2642dc70b7280d299e040ec1bac622276973a251e7524f0fbb2840062",
+    companion="ball-heatmap-v2-fine",
+)
+
+BALL_HEATMAP_V2_FINE = ModelSpec(
+    name="ball-heatmap-v2-fine",
+    task="ball_peaks_fine",
+    backend="onnxruntime",
+    weights="ball-heatmap-v2-fine.onnx",
+    release=_V2_RELEASE,
+    licence="first-party",
+    sha256="532509e32618a4970f631d0a533c8a184f47fdf6cf095975b5c28e587c36f73a",
+)
+
+# The same v2 coarse network behind the v1 contract (three frames -> one heatmap,
+# background = the median of the three), runnable by the existing v1 path.
+BALL_HEATMAP_V2_COMPAT = ModelSpec(
+    name="ball-heatmap-v2-compat",
+    task="ball_heatmap",
+    backend="torch",
+    weights="ball-heatmap-v2-compat.pt",
+    release=_V2_RELEASE + ", v1 contract",
+    licence="first-party",
+    sha256="58e1e78b7cd370a651fc7e7378f83863e48bd843bc2c45745b9dc985b47bf039",
+)
+
 POSE_YOLO = ModelSpec(
     name="yolo11n-pose",
     task="pose",
@@ -153,7 +202,16 @@ STROKE_LOGREG = ModelSpec(
 
 REGISTRY: dict[str, ModelSpec] = {
     spec.name: spec
-    for spec in (PERSON_YOLO, BALL_HEATMAP, BALL_HEATMAP_V1, POSE_YOLO, STROKE_LOGREG)
+    for spec in (
+        PERSON_YOLO,
+        BALL_HEATMAP,
+        BALL_HEATMAP_V1,
+        BALL_HEATMAP_V2,
+        BALL_HEATMAP_V2_FINE,
+        BALL_HEATMAP_V2_COMPAT,
+        POSE_YOLO,
+        STROKE_LOGREG,
+    )
 }
 
 
@@ -456,8 +514,47 @@ def load_ball_heatmap(
     """
     config = config or ModelConfig()
     spec = model_spec(config.ball_model)
+    if spec.task == "ball_peaks":
+        raise ModelError(
+            f"{spec.name!r} uses the two-stage v2 contract; load it with load_ball_peaks."
+        )
     if spec.task != "ball_heatmap":
         raise ModelError(f"{spec.name!r} is not a ball model.")
+    path = _pinned_file(spec, config)
+    torch = import_backend(spec.backend)
+    if threads:
+        torch.set_num_threads(int(threads))
+    module = torch.jit.load(str(path), map_location="cpu")
+    module.eval()
+    wrapped = TorchScriptHeatmap(module, torch)
+    if wrapped.can_crop:
+        drift = wrapped.check_region_path(input_size)
+        if drift > 1e-4:
+            raise ModelError(
+                f"{spec.name!r}: running a region through its network differs from the pinned "
+                f"wrapper by {drift:.2g}; region crops cannot be trusted with this export."
+            )
+    source = f"{spec.name}@{spec.release}"
+    logger.info("Loaded ball model %s from %s", source, path)
+    return LoadedModel(spec=spec, model=wrapped, source=source, weights_path=path)
+
+
+def _pinned_file(spec: ModelSpec, config: ModelConfig) -> Path:
+    """Finds a ball model's local weights file and verifies its checksum.
+
+    Args:
+        spec: The registry entry.
+        config: Where weights are kept and whether checksums are enforced.
+
+    Returns:
+        The file's absolute path.
+
+    Raises:
+        WeightsMissingError: If the entry names no trained weights, or the
+            file is not in the weights folder.
+        WeightsChecksumError: If the file is not the pinned one, or the
+            entry pins no checksum while checksums are enforced.
+    """
     if spec.weights is None:
         raise WeightsMissingError(
             f"No trained weights exist for {spec.name!r}. The learned ball detector (Track B) "
@@ -477,22 +574,129 @@ def load_ball_heatmap(
                 "checksum (tracking.models.weights_checksum) to the registry entry."
             )
         _verify(path, spec)
-    torch = import_backend(spec.backend)
-    if threads:
-        torch.set_num_threads(int(threads))
-    module = torch.jit.load(str(path), map_location="cpu")
-    module.eval()
-    wrapped = TorchScriptHeatmap(module, torch)
-    if wrapped.can_crop:
-        drift = wrapped.check_region_path(input_size)
-        if drift > 1e-4:
+    return path
+
+
+class OnnxPeaks:
+    """Adapts one exported v2 stage (an onnxruntime session) to `ball.PeakModel`.
+
+    The exported graph takes `frames` (3, H, W, 3) uint8 RGB and
+    `background` (H, W, 3) uint8 RGB, and returns `peaks` (3, 4, 3): for
+    each of the three frames, its four best local maxima as (x, y, score)
+    in the input's own pixels. The peak finder is inside the pinned file;
+    no resizing is - the caller reduces frames with area averaging.
+
+    Attributes:
+        session: The onnxruntime inference session.
+    """
+
+    def __init__(self, session: Any) -> None:
+        """Wraps a session.
+
+        Args:
+            session: An `onnxruntime.InferenceSession` (or a stand-in with
+                `run` and `get_inputs`).
+
+        Raises:
+            ModelError: If its inputs are not `frames` and `background`.
+        """
+        names = sorted(node.name for node in session.get_inputs())
+        if names != ["background", "frames"]:
             raise ModelError(
-                f"{spec.name!r}: running a region through its network differs from the pinned "
-                f"wrapper by {drift:.2g}; region crops cannot be trusted with this export."
+                f"A v2 ball stage must take 'frames' and 'background'; this one takes {names}."
             )
+        self.session = session
+
+    def peaks(self, frames: Any, background: Any) -> Any:
+        """Finds the ball candidates in three consecutive frames.
+
+        Args:
+            frames: (3, H, W, 3) uint8 RGB, in play order.
+            background: (H, W, 3) uint8 RGB, the same size.
+
+        Returns:
+            (3, k, 3) float array of (x, y, score), best first per frame.
+
+        Raises:
+            ModelError: If the output is not (3, k, 3).
+        """
+        import numpy as np
+
+        feed = {
+            "frames": np.ascontiguousarray(frames, dtype=np.uint8),
+            "background": np.ascontiguousarray(background, dtype=np.uint8),
+        }
+        found = np.asarray(self.session.run(["peaks"], feed)[0], dtype=float)
+        if found.ndim != 3 or found.shape[0] != 3 or found.shape[2] != 3:
+            raise ModelError(f"A v2 ball stage returned peaks of shape {found.shape}.")
+        return found
+
+
+@dataclass(frozen=True)
+class TwoStagePeaks:
+    """The two stages of `ball-heatmap-v2`, loaded together.
+
+    Attributes:
+        coarse: The whole-picture stage (288x512 input).
+        fine: The far-court stage (a crop at `HeatmapConfig.fine_scale`).
+    """
+
+    coarse: Any
+    fine: Any
+
+
+def load_ball_peaks(config: ModelConfig | None = None, threads: int | None = None) -> LoadedModel:
+    """Loads a two-stage v2 ball model (`ball-heatmap-v2`) from pinned, local files.
+
+    Both files must be in the weights folder and match their own pinned
+    SHA-256 before onnxruntime is even imported. Never downloaded, never
+    committed - the same rules as `load_ball_heatmap`.
+
+    Args:
+        config: Which ball model (`ModelConfig.ball_model`), where weights
+            are kept, and whether checksums are enforced.
+        threads: CPU threads for onnxruntime (`intra_op_num_threads`), or
+            None to leave its default.
+
+    Returns:
+        The loaded model, a `TwoStagePeaks` of `OnnxPeaks`, with its
+        provenance string ("name@release").
+
+    Raises:
+        ModelError: If the configured entry is not a two-stage ball model.
+        WeightsMissingError: If either file is not in the weights folder.
+        WeightsChecksumError: If either file is not the pinned one.
+        BackendMissingError: If onnxruntime is not installed.
+    """
+    config = config or ModelConfig()
+    spec = model_spec(config.ball_model)
+    if spec.task != "ball_peaks" or spec.companion is None:
+        raise ModelError(f"{spec.name!r} is not a two-stage (v2) ball model.")
+    fine_spec = model_spec(spec.companion)
+    coarse_path = _pinned_file(spec, config)
+    fine_path = _pinned_file(fine_spec, config)
+    runtime = import_backend(spec.backend)
+    options = runtime.SessionOptions()
+    options.graph_optimization_level = runtime.GraphOptimizationLevel.ORT_ENABLE_ALL
+    if threads:
+        options.intra_op_num_threads = int(threads)
+
+    def session(path: Path) -> OnnxPeaks:
+        """Opens one stage on the CPU."""
+        made = runtime.InferenceSession(str(path), options, providers=["CPUExecutionProvider"])
+        return OnnxPeaks(made)
+
+    model = TwoStagePeaks(coarse=session(coarse_path), fine=session(fine_path))
+    version = getattr(runtime, "__version__", "unknown")
     source = f"{spec.name}@{spec.release}"
-    logger.info("Loaded ball model %s from %s", source, path)
-    return LoadedModel(spec=spec, model=wrapped, source=source, weights_path=path)
+    logger.info(
+        "Loaded ball model %s (onnxruntime %s) from %s and %s",
+        source,
+        version,
+        coarse_path,
+        fine_path.name,
+    )
+    return LoadedModel(spec=spec, model=model, source=source, weights_path=coarse_path)
 
 
 def stroke_model_path(name: str, config: ModelConfig | None = None) -> Path:

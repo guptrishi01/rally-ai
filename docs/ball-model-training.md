@@ -479,3 +479,132 @@ today.
 * A finer far crop (the far ball is under a pixel at 512x288) would need a model
   trained at that scale; running v1 at 2x is outside what it was trained on, and was
   not measured.
+
+## 10. ball-heatmap-v2: two stages, three frames per pass (2026-11-28)
+
+`ball-heatmap-v2` was trained by the separate v2 kit (`rally-ai-ball-training-v2`,
+outside the repo) to fix v1's two measured problems: the far ball is under a pixel
+at 512x288, and v1 costs 0.38 s a frame on this laptop. It is pinned and loads,
+and it is **opt-in**; classic stays the default (results below).
+
+### What it is
+
+* A first-party network (BallNetV2, 239,699 weights per stage against v1's 1.95 M),
+  trained from scratch on the owner's 2026-08-21 match. **Every training label was
+  made by the classic tracker** (29,181 tracker-measured, 0 human), so the kit's own
+  "found 97%" is agreement with the classic tracker, not accuracy.
+* Two stages, the same design with separate weights, each a pinned ONNX fp32 file:
+  * **coarse**: the whole frame reduced to 512x288 with area averaging;
+  * **fine**: the far-court box (`FlightVolume.far_box(6 m, 24 px)`, widened by
+    `ball.aligned_box` so the crop divides by 16 at the fine scale) cut from the
+    **full** 1920x1080 frame and reduced x0.75 - 384x800 on this camera, where the
+    far ball is about 2 px.
+* Each pass takes three consecutive frames plus a background picture and returns
+  the four best peaks `(x, y, score)` for **each** of the three frames. The tracker
+  runs non-overlapping windows (3k, 3k+1, 3k+2): one pass per stage per three frames.
+  Nothing is skipped - every frame gets its own answer.
+* Background: the per-pixel median of the last 15 frames stored once a second, at
+  each stage's own size; until 15 are stored, the median of the window's own three
+  frames (which training also used 30% of the time).
+* Peaks scoring 0.5 or more (`BallConfig.heatmap_threshold`) become candidates
+  **with no size**. The fine stage is used inside its box; a coarse peak inside the
+  box is dropped whenever the fine stage ran.
+* Only the fp32 ONNX files are registered. The int8-static exports found **0 of 785**
+  held-out balls (broken); int8-dynamic matched fp32 but ran slower here.
+* `ball-heatmap-v2-compat` (registered too) is v2's coarse network behind v1's
+  contract (three frames -> the middle frame's heatmap, torch). It runs through the
+  v1 path unchanged (`--ball-model ball-heatmap-v2-compat`); it has neither the far
+  stage nor the three-frames-per-pass saving, and was not measured here.
+
+### Running it
+
+```
+pip install onnxruntime        # not in requirements.txt: v2 has not earned it yet
+python scripts/track_match.py match.mp4 ... --ball-detector learned --ball-model ball-heatmap-v2
+python scripts/track_match.py match.mp4 ... --ball-detector hybrid  --ball-model ball-heatmap-v2
+```
+
+* `learned` + `--ball-region frame` (its default) runs both stages; `--ball-region
+  far` (the hybrid's default) runs the far-court stage alone.
+* `--ball-stride` must be 1 (one pass already answers three frames).
+* Settings live in `HeatmapConfig` (`contract="v2"`, `fine_scale`,
+  `background_frames`, `background_every_s`) and are all in the provenance name,
+  e.g. `ball-heatmap-v2@... [v2 512x288+fine(6m x0.75) bg 15x1s]`, so the checkpoint
+  fingerprint changes with the model or any setting and resuming under others is
+  refused.
+* `models.load_ball_peaks` checks both files against their own SHA-256 before
+  onnxruntime is imported, and refuses a missing or different file. Copy
+  `ball-heatmap-v2-coarse.onnx` and `ball-heatmap-v2-fine.onnx` into
+  `%LOCALAPPDATA%/rally-ai/models`; never into the repo.
+
+### Quality, 5250-5400 s, `--no-pose --stroke-classifier rules` (2026-11-28)
+
+The same stretch, flags, clock offset (1.99 s) and scorer as section 9. Classic was
+re-run on today's code and reproduced its 2026-11-27 figures exactly, so the v1 row
+below (a replay run from section 9) is directly comparable. v2 rows are production
+runs of `scripts/track_match.py`, not replays.
+
+**Read these carefully:**
+
+* The shot columns are **agreement with the SwingVision export** (29 shots: 14 far,
+  15 near), a weak reference - not accuracy.
+* The footage labels overlap this stretch at **one** point (5316.8 s). Every run
+  found it as one point with the right server. One label cannot separate detectors.
+* **This stretch is inside v2's training set.** v2 held out rallies in time blocks
+  5, 10 and 14 of 20 (about 1371-1583 s, 2828-3194 s, 4226-4351 s); rallies
+  p0241-p0248 (5258-5390 s) were trained on. v1 held out the last 15% of rallies,
+  which includes this stretch. So v2 was measured where it should look its best.
+
+| Run | recall | far | near | far precision | near precision | serves | measured ball frames (far / near of the net line) |
+|---|---|---|---|---|---|---|---|
+| Classic | 24/29 | 9/14 | 15/15 | 9/17 | 15/21 | 6/6 | 1,839 / 1,427 |
+| v1 hybrid, far region 6 m (section 9) | 21/29 | 8/14 | 13/15 | 8/19 | 13/20 | 5/6 | 2,641 / 1,353 |
+| v2 learned, both stages | 20/29 | 7/14 | 13/15 | 7/18 | 13/18 | 4/6 | 2,083 / 787 |
+| v2 hybrid, far-court stage + classic | 22/29 | 8/14 | 14/15 | 8/19 | 14/21 | 5/6 | 2,287 / 1,511 |
+
+* **Far-end shots did not improve**: 9/14 classic, 7/14 v2 alone, 8/14 v2 hybrid.
+  The far-court stage adds measured far ball frames (+13% alone, +24% in the
+  hybrid), and - as with v1 - the events stage, tuned on classic tracks, does not
+  turn them into more far shots.
+* v2 alone measures far fewer near-court frames (787 against 1,427). Why is not
+  established; the training labels' near half was the weaker one (1,052 of 4,521
+  checked labels), and the background here is a 15-second running median rather
+  than the per-rally median training used.
+* Points: every run staged the same 4 points as the reference, one-to-one.
+* The kit's README asks for the hit and bounce thresholds to be retuned on v2
+  tracks (on another stretch) before v2 is judged. That was **not** done here: these
+  are identical settings, so the rows are comparable with each other and with
+  section 9, and they may under-count what a retuned events stage would get from v2.
+
+### Speed (i7-1165G7, onnxruntime fp32, 4 threads; the laptop was loaded and short of memory)
+
+| Measurement | Value |
+|---|---|
+| Kit benchmark, quiet (random input) | coarse 0.061 s/pass, fine 0.130 s/pass = 0.063 s per output frame |
+| Production detector on 1,200 real frames (5271-5291 s), loaded | coarse 0.119 s/pass, fine 0.237 s/pass = 0.119 s/frame of model time |
+| Same run, reduction + crop + running medians | 0.051 s/frame |
+| Decoding 1080p | 0.017 s/frame |
+| Whole-stretch tracker chunk (9,000 frames) | classic 672 s; v2 learned 950 s; v2 hybrid 2,125 s (run while memory was short; not a fair figure) |
+
+On the loaded machine the model ran about 2x the quiet benchmark, consistent with
+the kit's own observation that load roughly doubles these figures. The v2 learned
+chunk took 41% longer than classic (950 s against 672 s, under similar but not
+controlled load): v2 replaces the classic detector's cost with its own, it does not
+remove it.
+
+### Verdict
+
+**Classic stays the default.** v2 is about 6x cheaper than v1 per frame and its
+far-court stage does find more far ball positions, but on the one stretch measured -
+which it was trained on - it found fewer shots than classic alone or as a hybrid,
+and no more far shots. What would change this, in order:
+
+1. **Human ball labels**, especially far-end frames and frames where v2 and classic
+   disagree, on a stretch neither model trained on (for example 4226-4351 s, held
+   out from v2). Every label so far is the classic tracker's, so v2 is taught to
+   copy the detector it is meant to beat.
+2. **Shot-level footage labels** - each hit's time and end, checked on the video -
+   for a held-out stretch. The point-level footage labels (one in this stretch)
+   cannot separate ball detectors at all.
+3. **Retuning the events stage on v2 tracks** on a separate stretch, then scoring
+   here again.

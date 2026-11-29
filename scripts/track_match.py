@@ -55,6 +55,7 @@ from tracking import video as video_stage  # noqa: E402
 from tracking.assemble import MatchSetup, TrackingBlock  # noqa: E402
 from tracking.ball import (  # noqa: E402
     HeatmapBallDetector,
+    HeatmapV2Detector,
     HybridBallDetector,
     MotionBallDetector,
 )
@@ -73,6 +74,8 @@ from tracking.pipeline import (  # noqa: E402
     TrackingProgress,
 )
 
+# Trained ball models `--ball-model` may name (all opt-in; classic is the default).
+BALL_MODELS = ("ball-heatmap-v1", "ball-heatmap-v2", "ball-heatmap-v2-compat")
 
 def _seconds(value: str) -> float:
     """argparse type for a non-negative number of seconds.
@@ -347,12 +350,23 @@ def build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument(
         "--ball-detector", choices=["classic", "learned", "hybrid"], default="classic",
-        help="'learned' uses the trained ball model (ball-heatmap-v1; its pinned weights must "
+        help="'learned' uses a trained ball model (--ball-model; its pinned weights must "
         "be in the per-user models folder) instead of the classic detector; 'hybrid' uses both, "
         "the learned one only where --ball-region says. Both are opt-in: neither beat the "
         "classic detector on the held-out stretch, and both are far slower on a CPU "
         "(docs/ball-model-training.md, section 9). Checkpoints made with another detector "
         "or other settings are refused.",
+    )
+    parser.add_argument(
+        "--ball-model",
+        choices=BALL_MODELS,
+        default="ball-heatmap-v1",
+        help="Which trained ball model 'learned'/'hybrid' use (pinned weights in the per-user "
+        "models folder). ball-heatmap-v2 runs two ONNX stages - the whole picture and a "
+        "far-court crop - three frames per pass, and needs `pip install onnxruntime`; with it "
+        "--ball-region far runs the far-court stage alone and --ball-stride must be 1. "
+        "ball-heatmap-v2-compat is v2's whole-picture network behind v1's contract "
+        "(docs/ball-model-training.md, section 10).",
     )
     parser.add_argument(
         "--ball-region", choices=["frame", "far"],
@@ -393,11 +407,17 @@ def learned_ball_factory(config: TrackerConfig, hybrid: bool = False, lazy: bool
             are not the pinned file.
     """
     settings = config.heatmap
+    two_stage = settings.contract == "v2"
+
+    def load():
+        """Loads the configured model (v1 heatmap or v2 two-stage)."""
+        if two_stage:
+            return models.load_ball_peaks(config.models, settings.threads)
+        return models.load_ball_heatmap(config.models, settings.threads, settings.input_size)
+
     loaded = []
     if not lazy:
-        loaded.append(
-            models.load_ball_heatmap(config.models, settings.threads, settings.input_size)
-        )
+        loaded.append(load())
         source = loaded[0].source
     else:
         spec = models.model_spec(config.models.ball_model)
@@ -406,13 +426,16 @@ def learned_ball_factory(config: TrackerConfig, hybrid: bool = False, lazy: bool
     def make(calibration, fps):
         """Builds one chunk's detector."""
         if not loaded:
-            loaded.append(
-                models.load_ball_heatmap(config.models, settings.threads, settings.input_size)
-            )
+            loaded.append(load())
         model = loaded[0]
-        learned = HeatmapBallDetector(
-            model.model, config.ball, model.source, 1, settings, calibration, fps
-        )
+        if two_stage:
+            learned = HeatmapV2Detector(
+                model.model, config.ball, model.source, settings, calibration, fps
+            )
+        else:
+            learned = HeatmapBallDetector(
+                model.model, config.ball, model.source, 1, settings, calibration, fps
+            )
         if not hybrid:
             return learned
         classic = MotionBallDetector(calibration, config.ball, fps)
@@ -450,10 +473,19 @@ def build_pipeline(args: argparse.Namespace) -> TrackerPipeline:
     if args.ball_detector != "classic":
         hybrid = args.ball_detector == "hybrid"
         region = args.ball_region or ("far" if hybrid else "frame")
+        name = getattr(args, "ball_model", "ball-heatmap-v1")
+        contract = "v2" if models.model_spec(name).task == "ball_peaks" else "v1"
+        if contract == "v2" and args.ball_stride != 1:
+            raise ValueError(
+                "--ball-stride must be 1 with ball-heatmap-v2: one pass already answers three "
+                "frames."
+            )
         config = replace(
             config,
-            models=replace(config.models, ball_model="ball-heatmap-v1"),
-            heatmap=replace(config.heatmap, region=region, stride=args.ball_stride),
+            models=replace(config.models, ball_model=name),
+            heatmap=replace(
+                config.heatmap, region=region, stride=args.ball_stride, contract=contract
+            ),
         )
         stages.ball_detector = learned_ball_factory(config, hybrid, lazy=args.restage)
     return TrackerPipeline(config, imports, stages)

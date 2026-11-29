@@ -1366,3 +1366,152 @@ def test_growing_backward_steps_over_a_frame_whose_only_detection_does_not_fit()
 
     assert track.segments[0].start_frame == 0
     assert track.at(4 / 60).provenance is Provenance.INTERPOLATED
+
+
+# --- ball-heatmap-v2: three frames per pass, two stages, peaks only ----------------
+
+
+class _FakePeaks:
+    """A v2 stage: records each window and answers with fixed peaks per frame."""
+
+    def __init__(self, answer=None):
+        self.answer = answer or [[(10.0, 6.0, 0.9), (1.0, 1.0, 0.3)]] * 3
+        self.calls = []
+
+    def peaks(self, frames, background):
+        numbers = [int(frame[0, 0, 0]) for frame in frames]
+        self.calls.append((frames.shape, numbers, int(background[0, 0, 0])))
+        out = np.zeros((3, 4, 3))
+        for index, found in enumerate(self.answer):
+            for rank, peak in enumerate(found):
+                out[index, rank] = peak
+        return out
+
+
+class _TwoStage:
+    def __init__(self, coarse=None, fine=None):
+        self.coarse = coarse or _FakePeaks()
+        self.fine = fine or _FakePeaks()
+
+
+def _v2(**overrides):
+    return HeatmapConfig(contract="v2", input_size=(32, 24), **overrides)
+
+
+def test_v2_runs_one_pass_per_three_frames_and_places_peaks_in_the_full_frame(caplog):
+    model = _TwoStage()
+    detector = ball.HeatmapV2Detector(model, name="v2@t", heatmap=_v2(), frame_rate=60.0)
+
+    with caplog.at_level(logging.WARNING, logger="tracking.ball"):
+        found = _judge_all(detector, 12)
+
+    assert isinstance(detector, ball.BallDetector) and isinstance(model.coarse, ball.PeakModel)
+    assert detector.span == 2 and detector.name == "v2@t [v2 32x24+fine(6m x0.75) bg 15x1s]"
+    # Frames 2-9 are judged; they fall in windows 0, 3, 6 and 9 - one pass each.
+    assert [frames for _, frames, _ in model.coarse.calls] == [
+        [0, 1, 2], [3, 4, 5], [6, 7, 8], [9, 10, 11]
+    ]
+    assert detector.frames_run == 4 and model.fine.calls == []
+    assert "whole-picture stage covers the whole frame" in caplog.text
+    # Only the peak above the threshold, scaled back from 32x24 to 64x48, with no size.
+    assert found[5] == (ball.BallCandidate((20.5, 12.5), 0.9),)
+    assert found[0] == () and found[11] == ()
+    assert len(detector._frames) <= 6 and len(detector._results) <= 1
+
+
+def test_v2_backgrounds_warm_up_on_the_window_then_use_the_running_median():
+    model = _TwoStage()
+    settings = _v2(background_frames=15, background_every_s=1 / 60)
+    detector = ball.HeatmapV2Detector(model, heatmap=settings, frame_rate=60.0)
+
+    _judge_all(detector, 20)
+
+    backgrounds = {frames[0]: background for _, frames, background in model.coarse.calls}
+    # Until 15 frames are stored, the median of the window's own three frames.
+    assert backgrounds[0] == 1 and backgrounds[9] == 10
+    # Window 12 runs once frames 0-14 are stored (their median, 7); window 15
+    # once frames 3-17 are the last fifteen (10).
+    assert backgrounds[12] == 7 and backgrounds[15] == 10
+
+
+def test_v2_uses_the_fine_stage_inside_the_far_box_and_the_coarse_one_outside(calibration):
+    settings = HeatmapConfig(contract="v2", input_size=(480, 272))
+    probe = ball.HeatmapV2Detector(_TwoStage(), heatmap=settings, calibration=calibration)
+    probe.prepare(np.zeros((SIZE[1], SIZE[0], 3), np.uint8))
+    top, bottom, left, right = probe.box
+    middle = ((left + right) / 2 / 2, (top + bottom) / 2 * 272 / 540)
+    coarse = _FakePeaks([[(*middle, 0.95), (470.0, 265.0, 0.6)]] * 3)
+    fine = _FakePeaks([[(4.0, 4.0, 0.8)]] * 3)
+    detector = ball.HeatmapV2Detector(
+        _TwoStage(coarse, fine), heatmap=settings, calibration=calibration, frame_rate=60.0
+    )
+
+    found = _judge_all(detector, 6, size=SIZE)
+
+    assert detector.box == probe.box
+    height, width = round((bottom - top) * 0.75), round((right - left) * 0.75)
+    assert height % 16 == 0 and width % 16 == 0
+    assert fine.calls[0][0] == (3, height, width, 3) and coarse.calls[0][0] == (3, 272, 480, 3)
+    box = ball.FlightVolume(calibration).far_box(6.0, 24)
+    assert top <= box[0] and bottom >= box[1] and left <= box[2] and right >= box[3]
+    # The coarse peak inside the box is dropped; the fine one replaces it.
+    xs = [candidate.xy for candidate in found[2]]
+    assert xs[0] == pytest.approx((left + 4.5 / 0.75 - 0.5, top + 4.5 / 0.75 - 0.5))
+    assert xs[1] == pytest.approx((470.5 * 2 - 0.5, 265.5 * 540 / 272 - 0.5))
+    assert len(xs) == 2 and all(candidate.extent == 0.0 for candidate in found[2])
+
+
+def test_v2_far_region_runs_the_fine_stage_alone(calibration):
+    model = _TwoStage()
+    settings = HeatmapConfig(contract="v2", input_size=(480, 272), region="far")
+    detector = ball.HeatmapV2Detector(model, heatmap=settings, calibration=calibration)
+
+    _judge_all(detector, 6, size=SIZE)
+
+    assert model.coarse.calls == [] and len(model.fine.calls) == 2
+    assert detector.name.endswith("[v2 fine(6m x0.75) bg 15x1s]")
+
+
+def test_v2_at_scale_one_cuts_the_crop_unreduced():
+    detector = ball.HeatmapV2Detector(_TwoStage(), heatmap=_v2(fine_scale=1.0))
+    detector.box = (0, 16, 0, 32)
+    image = np.zeros((48, 64, 3), np.uint8)
+    assert detector._fine_crop(image).shape == (16, 32, 3)
+
+
+@pytest.mark.parametrize(
+    "settings, message",
+    [
+        (HeatmapConfig(), "contract='v2'"),
+        (HeatmapConfig(contract="v2", region="moon"), "Unknown heatmap region"),
+        (HeatmapConfig(contract="v2", stride=2), "no stride"),
+    ],
+)
+def test_v2_refuses_settings_it_cannot_honour(settings, message):
+    with pytest.raises(ValueError, match=message):
+        ball.HeatmapV2Detector(_TwoStage(), heatmap=settings)
+
+
+def test_v2_defaults_to_v2_settings():
+    assert ball.HeatmapV2Detector(_TwoStage()).name.startswith("ball-heatmap-v2 [v2 512x288")
+
+
+def test_the_v2_tag_differs_from_v1_so_checkpoints_are_never_mixed():
+    assert HeatmapConfig(contract="v2").tag() == "v2 512x288+fine(6m x0.75) bg 15x1s"
+    assert HeatmapConfig(contract="v2", region="far", fine_scale=0.5).tag() == (
+        "v2 fine(6m x0.5) bg 15x1s"
+    )
+    assert HeatmapConfig().tag() == "512x288 frame"
+
+
+def test_the_crop_box_is_widened_exactly_as_the_training_kit_did():
+    # The kit's own figures for the 2026-08-21 calibration (its README).
+    assert ball.aligned_box((171, 662, 411, 1462), (1920, 1080), 0.75) == (160, 672, 403, 1470)
+    assert ball.aligned_box((0, 1080, 0, 1920), (1920, 1080), 0.75, 16)[1] <= 1080
+
+
+def test_the_hybrid_pairs_the_classic_detector_with_v2():
+    classic = _ListDetector("classic", 1, {})
+    hybrid = ball.HybridBallDetector(classic, ball.HeatmapV2Detector(_TwoStage(), heatmap=_v2()))
+    found = _judge_all(hybrid, 9)
+    assert hybrid.span == 2 and found[4] == (ball.BallCandidate((20.5, 12.5), 0.9),)
