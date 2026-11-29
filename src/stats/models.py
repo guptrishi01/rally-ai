@@ -1,10 +1,10 @@
 """Dataclasses for derived stats, mirroring docs/stat-definitions.md exactly.
 
-Every percentage/ratio field returns 0.0 when its denominator is 0 (e.g. no
-first serves attempted) rather than raising or returning None — that keeps
-every field a plain float, renderable without Optional-handling throughout
-the AI context builder and the HTML report, at the cost of not distinguishing
-"0%" from "undefined." Revisit only if that distinction turns out to matter.
+Every percentage/ratio field is None when its denominator is 0 (e.g. no
+first serves attempted): "no data" is said, never shown as 0%. The counts
+the figure is made from sit beside it in the same dataclass, so a renderer
+can always say what the figure is out of. W/UE is also None when there are
+no unforced errors (the ratio is undefined there, not 0).
 """
 
 from __future__ import annotations
@@ -59,19 +59,23 @@ class ServingStats:
         service_games_won: SGW.
         service_games_total: SGT.
         service_hold_pct: SH%.
+        service_games_incomplete: Service games that did not finish by the
+            rules (e.g. cut off at the end of a recording); counted in
+            neither SGW nor SGT.
     """
 
     first_serves_total: int
     first_serves_in: int
-    first_serve_pct: float
+    first_serve_pct: float | None
     second_serves_total: int
     second_serves_in: int
-    second_serve_pct: float
+    second_serve_pct: float | None
     aces: int
     double_faults: int
     service_games_won: int
     service_games_total: int
-    service_hold_pct: float
+    service_hold_pct: float | None
+    service_games_incomplete: int = 0
 
 
 @dataclass(frozen=True)
@@ -85,14 +89,17 @@ class ReceivingStats:
         return_games_won: RGW.
         return_games_total: RGT.
         return_win_pct: RW%.
+        return_games_incomplete: Return games that did not finish by the
+            rules; counted in neither RGW nor RGT.
     """
 
     break_points_total: int
     break_points_converted: int
-    break_point_conversion_pct: float
+    break_point_conversion_pct: float | None
     return_games_won: int
     return_games_total: int
-    return_win_pct: float
+    return_win_pct: float | None
+    return_games_incomplete: int = 0
 
 
 @dataclass(frozen=True)
@@ -108,18 +115,18 @@ class PointOutcomeStats:
         forced_errors: FE.
         return_winners: RW.
         return_errors: RE.
-        winner_to_ue_ratio: W/UE. 0.0 when UE is 0.
+        winner_to_ue_ratio: W/UE. None when UE is 0 (undefined, not 0).
     """
 
     total_points_played: int
     total_points_won: int
-    points_won_pct: float
+    points_won_pct: float | None
     winners: int
     unforced_errors: int
     forced_errors: int
     return_winners: int
     return_errors: int
-    winner_to_ue_ratio: float
+    winner_to_ue_ratio: float | None
 
 
 @dataclass(frozen=True)
@@ -134,7 +141,7 @@ class NetStats:
 
     net_approaches: int
     net_points_won: int
-    net_success_pct: float
+    net_success_pct: float | None
 
 
 @dataclass(frozen=True)
@@ -152,7 +159,7 @@ class ClutchStats:
 
     deuce_points_played: int
     deuces_converted: int
-    deuce_conversion_pct: float
+    deuce_conversion_pct: float | None
 
 
 @dataclass(frozen=True)
@@ -238,13 +245,16 @@ class CareerStats:
         total_matches: Count of finalized matches.
         wins: Count with result == "W".
         losses: Count with result == "L".
-        win_pct: wins / total_matches, 0.0 if there are no matches.
+        win_pct: wins / total_matches, None if there are no matches.
         current_streak_result: "W" or "L" — the most recent match's
             result — or None if there are no matches.
         current_streak_count: How many matches in a row ended in
             current_streak_result, counting back from the most recent.
-        avg_first_serve_pct: Mean FS% across every match.
-        avg_points_won_pct: Mean PW% across every match.
+        avg_first_serve_pct: Career FS%, pooled from every match's counts
+            (all first serves in / all first serves with a known result),
+            not a mean of per-match percentages; None with no such serve.
+        avg_points_won_pct: Career PW%, pooled the same way; None with no
+            points.
         best_match_by_points_won_pct: The match with the highest PW%, or
             None if there are no matches.
         most_aces_in_a_match: The match with the most aces, or None if
@@ -254,10 +264,10 @@ class CareerStats:
     total_matches: int
     wins: int
     losses: int
-    win_pct: float
+    win_pct: float | None
     current_streak_result: str | None
     current_streak_count: int
-    avg_first_serve_pct: float
-    avg_points_won_pct: float
+    avg_first_serve_pct: float | None
+    avg_points_won_pct: float | None
     best_match_by_points_won_pct: CareerHighlight | None
     most_aces_in_a_match: CareerHighlight | None

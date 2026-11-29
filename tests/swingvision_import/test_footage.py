@@ -129,7 +129,9 @@ def test_condensed_footage_is_refused_before_anything_is_spent():
 
 
 def test_full_length_footage_passes_alignment():
-    footage.check_alignment({0: 2190.0, 1: 3012.8}, [2223.0, 3100.0])
+    # check_alignment's contract is to return None or raise; returning
+    # None for footage long enough is the whole of passing.
+    assert footage.check_alignment({0: 2190.0, 1: 3012.8}, [2223.0, 3100.0]) is None
 
 
 def test_a_part_with_no_video_is_refused():

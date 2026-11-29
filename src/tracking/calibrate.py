@@ -23,7 +23,7 @@ from __future__ import annotations
 import logging
 import math
 from collections.abc import Iterable, Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 
 import cv2
@@ -89,6 +89,12 @@ class CalibrationQuality:
             lines were found. A heuristic for ranking setups, not a
             probability.
         warnings: Sentences for the user about what is weak.
+        line_bow_px: How far the painted lines stray from the fitted
+            court, in pixels: the worst line's 90th-percentile distance
+            (`line_bow_px`). Large when the lens bends straight lines,
+            which no homography can follow; None when not measured (a
+            calibration from clicked points, or one made before this was
+            measured).
     """
 
     points: int
@@ -105,6 +111,7 @@ class CalibrationQuality:
     support: float | None
     setup_score: float
     warnings: tuple[str, ...]
+    line_bow_px: float | None = None
 
     def to_dict(self) -> dict:
         """Serialises to plain JSON-ready types, for the staged `tracking` block.
@@ -127,6 +134,7 @@ class CalibrationQuality:
             "support": self.support,
             "setup_score": self.setup_score,
             "warnings": list(self.warnings),
+            "line_bow_px": self.line_bow_px,
         }
 
     @classmethod
@@ -155,6 +163,7 @@ class CalibrationQuality:
             support=data.get("support"),
             setup_score=float(data["setup_score"]),
             warnings=tuple(data.get("warnings", ())),
+            line_bow_px=data.get("line_bow_px"),
         )
 
 
@@ -332,14 +341,36 @@ def _shape_problem(
     return None
 
 
+def setup_score_parts(
+    far_depth: float, residual_px: float, limit_px: float, lines: float | None, worst: float
+) -> dict[str, float | None]:
+    """Splits the setup score into its three parts, each 0 to 1.
+
+    Args:
+        far_depth: Metres of court depth one pixel covers at the far baseline.
+        residual_px: Median reprojection residual, pixels.
+        limit_px: The residual at which the fit part reaches 0.
+        lines: Share of the template's lines located, or None for clicked points.
+        worst: The far depth resolution at which the far part reaches 0.
+
+    Returns:
+        {"far", "fit", "lines"}; "lines" is None when there is no line count.
+    """
+    best = 0.05
+    far = 1.0 - math.log(max(far_depth, best) / best) / math.log(worst / best)
+    return {
+        "far": min(1.0, max(0.0, far)),
+        "fit": min(1.0, max(0.0, 1.0 - residual_px / limit_px)),
+        "lines": lines,
+    }
+
+
 def _setup_score(
     far_depth: float, residual_px: float, limit_px: float, lines: float | None, worst: float
 ) -> float:
     """Combines far-end resolution, residual and lines found into 0-100."""
-    best = 0.05
-    far = 1.0 - math.log(max(far_depth, best) / best) / math.log(worst / best)
-    far = min(1.0, max(0.0, far))
-    fit = min(1.0, max(0.0, 1.0 - residual_px / limit_px))
+    parts = setup_score_parts(far_depth, residual_px, limit_px, lines, worst)
+    far, fit = parts["far"], parts["fit"]
     if lines is None:
         return round(100.0 * (2 * far + fit) / 3, 1)
     return round(100.0 * (0.5 * far + 0.25 * fit + 0.25 * lines), 1)
@@ -554,7 +585,25 @@ def calibrate_frame(frame: np.ndarray, config: TrackerConfig | None = None) -> C
         A calibration, or an abstention with the reason.
     """
     config = config or TrackerConfig()
-    return calibrate_detection(court_module.detect_court(frame, config.court), config.calibration)
+    result = calibrate_detection(court_module.detect_court(frame, config.court), config.calibration)
+    if not result.ok:
+        return result
+    bow, line = line_bow_px(result.calibration, frame, config)
+    if bow is None:
+        return result
+    quality = replace(result.quality, line_bow_px=bow)
+    if bow > config.calibration.max_line_bow_px:
+        quality = replace(
+            quality,
+            warnings=quality.warnings
+            + (
+                f"The painted {line.replace('_', ' ')} strays up to {bow:.0f} px from the fitted "
+                "court: a wide-angle lens bending straight lines, or the camera moving while the "
+                "court was measured - this calibration can follow neither.",
+            ),
+        )
+    calibration = replace(result.calibration, quality=quality)
+    return replace(result, calibration=calibration, quality=quality)
 
 
 def calibrate_frames(
@@ -725,6 +774,78 @@ def line_alignment_px(
     return float(np.mean(np.minimum(distance[rows, columns], cap_px)))
 
 
+def line_bow_px(
+    calibration: Calibration,
+    frame: np.ndarray,
+    config: TrackerConfig | None = None,
+    cap_px: float = 30.0,
+    per_line: int = 40,
+    min_samples: int = 5,
+) -> tuple[float | None, str | None]:
+    """Measures how far the painted lines stray from the fitted court, line by line.
+
+    `line_alignment_px` averages over every line, so a court that fits
+    well in the middle and badly at the edges still scores about a pixel.
+    A wide-angle lens does exactly that: it bows the near baseline and the
+    sidelines, the line finder fits straight lines to the bows, and their
+    crossings agree with a homography to under a pixel - while the court
+    near the picture's edges is tens of pixels off (measured by the
+    robustness bench: barrel distortion k1 = 0.12 put the near singles
+    corners 30 px out with a 0.6 px residual). Each line is scored
+    separately here, by the 90th percentile of its samples' distance to
+    the nearest line pixel, and the worst line is reported.
+
+    Only lines detection found are scored (a line hidden behind the net
+    tape is extrapolated, not seen), and only where at least
+    `min_samples` of a line's samples fall inside the frame. The far
+    service line and far baseline are never scored: a few foreshortened
+    pixels wide, they stray by several pixels at 720p with no distortion
+    at all (measured by the bench), and a lens bends the lines near the
+    picture's edges - the near baseline and the sidelines - most.
+
+    Args:
+        calibration: The calibration to check.
+        frame: (H, W, 3) uint8 RGB frame it was made from.
+        config: Supplies the line-detection settings.
+        cap_px: Largest distance one sample can contribute.
+        per_line: Samples per template line.
+        min_samples: Fewest in-frame samples for a line to be scored.
+
+    Returns:
+        (the worst line's 90th-percentile distance in pixels, its name),
+        or (None, None) when no line could be scored.
+    """
+    config = config or TrackerConfig()
+    mask = court_module.line_mask(frame, config.court)
+    if not mask.any():
+        return None, None
+    distance = cv2.distanceTransform((~mask).astype(np.uint8), cv2.DIST_L2, 3)
+    template = court_template(calibration.template_kind)
+    samples, _ = court_module._template_samples(template, per_line)
+    found = calibration.quality.lines_found
+    height, width = mask.shape
+    worst, name = None, None
+    for line, points in zip(template.lines, samples):
+        if line.name.startswith("far_") or (found is not None and line.name not in found):
+            continue
+        pixels = calibration.to_image(points)
+        inside = (
+            np.isfinite(pixels).all(axis=1)
+            & (pixels[:, 0] >= 0)
+            & (pixels[:, 0] <= width - 1)
+            & (pixels[:, 1] >= 0)
+            & (pixels[:, 1] <= height - 1)
+        )
+        if inside.sum() < min_samples:
+            continue
+        rows = np.rint(pixels[inside, 1]).astype(np.intp)
+        columns = np.rint(pixels[inside, 0]).astype(np.intp)
+        spread = float(np.percentile(np.minimum(distance[rows, columns], cap_px), 90))
+        if worst is None or spread > worst:
+            worst, name = spread, line.name
+    return worst, name
+
+
 @dataclass(frozen=True)
 class SetupAdvice:
     """What the camera's position means for this match, in plain words.
@@ -815,6 +936,15 @@ def setup_advice(
         consequences.append(
             "The far baseline could not be seen - from this height it sits behind the net tape - "
             "so the far end of the court is extrapolated, not measured."
+        )
+    bow = quality.line_bow_px
+    if bow is not None and bow > config.max_line_bow_px:
+        consequences.append(
+            f"The painted lines curve away from the fitted court by up to {bow:.0f} px: a "
+            "wide-angle lens bends straight lines, or the camera moved while the court was being "
+            "measured, and a flat court map can follow neither - positions are off by about that "
+            "much where the lines stray. Film with the main lens (or lens correction on) on a "
+            "mount that does not move."
         )
     if quality.residual_px_median > 3.0:
         consequences.append(

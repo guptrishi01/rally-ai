@@ -12,8 +12,16 @@ never be checked. This builds a small, fully synthetic dataset in
   placement heatmap has both kinds to draw;
 - one tracked match staged and still flagged, so the review modal shows
   tracker provenance and "Unclear" strokes;
+- one export-shaped match with every point confirmed but games that do not
+  add up, so the review modal opens on its "Games & sets" step;
 - one tracking job stopped part-way, so the progress panel and its Resume
-  button render.
+  button render;
+- drawn (not decoded) frames for the benchmark labelling tool and the
+  shot-correction preview, and label files kept under the seed folder;
+- `setup_court.png`, a court rendered through a known low camera (the
+  tracker tests' `render_court`), for the pre-match camera check to upload;
+- an export and a stand-in video under `phone/`, which the phone-companion
+  check uploads through the real pairing and chunked-upload API.
 
 No real tracking can start from here: the launcher is a no-op stand-in,
 so even pressing Resume launches nothing. The user's own data is never
@@ -37,16 +45,20 @@ _REPO_ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(_REPO_ROOT / "src"))
 sys.path.insert(0, str(_REPO_ROOT))
 
+from swingvision_import import games_review  # noqa: E402
 from swingvision_import.config import ImportConfig  # noqa: E402
 from swingvision_import.db import get_connection  # noqa: E402
 from swingvision_import.load import finalize_and_load  # noqa: E402
 from swingvision_import.raw import RawShotRow  # noqa: E402
 from swingvision_import.records import MatchRecord, PointRecord, SetRecord  # noqa: E402
 from swingvision_import.review import save_pending  # noqa: E402
+from tracking.benchmark import BenchmarkConfig  # noqa: E402
 from webapp.app import create_app  # noqa: E402
 from webapp.config import WebAppConfig  # noqa: E402
 
 SEED_DIR = _REPO_ROOT / "e2e" / "output" / "seed"
+# Labels go under the seed folder, never the user's own label files.
+BENCHMARK = BenchmarkConfig(labels_dir=SEED_DIR / "labels", ball_frames=24)
 HOST = "Test Player"
 GUEST = "Test Opponent"
 PROVENANCES = ("measured", "measured", "measured", "interpolated", "inferred")
@@ -121,30 +133,59 @@ def _trace(shot: RawShotRow, rng: random.Random) -> dict:
     """A provenance trace shaped like tracking.assemble.ShotTrace.to_dict()."""
     guesses = ["result"] if shot.result != "In" else []
     fields = {
-        "player": {"value": shot.player, "provenance": "measured", "confidence": 0.9,
-                   "source": "players"},
-        "hit_side": {"value": shot.hit_side, "provenance": "measured", "confidence": 0.9,
-                     "source": None},
-        "shot_type": {"value": shot.shot_type, "provenance": "inferred", "confidence": 0.6,
-                      "source": "segment-v1"},
-        "stroke": {"value": shot.stroke,
-                   "provenance": "inferred" if shot.stroke == "Unclear" else "measured",
-                   "confidence": None if shot.stroke == "Unclear" else 0.7, "source": "pose"},
-        "result": {"value": shot.result, "provenance": "inferred" if guesses else "measured",
-                   "confidence": 0.3 if guesses else 0.8, "source": "assemble-v1"},
+        "player": {
+            "value": shot.player,
+            "provenance": "measured",
+            "confidence": 0.9,
+            "source": "players",
+        },
+        "hit_side": {
+            "value": shot.hit_side,
+            "provenance": "measured",
+            "confidence": 0.9,
+            "source": None,
+        },
+        "shot_type": {
+            "value": shot.shot_type,
+            "provenance": "inferred",
+            "confidence": 0.6,
+            "source": "segment-v1",
+        },
+        "stroke": {
+            "value": shot.stroke,
+            "provenance": "inferred" if shot.stroke == "Unclear" else "measured",
+            "confidence": None if shot.stroke == "Unclear" else 0.7,
+            "source": "pose",
+        },
+        "result": {
+            "value": shot.result,
+            "provenance": "inferred" if guesses else "measured",
+            "confidence": 0.3 if guesses else 0.8,
+            "source": "assemble-v1",
+        },
     }
     if shot.bounce_x is not None:
-        fields["bounce_xy"] = {"value": [shot.bounce_x, shot.bounce_y],
-                               "provenance": rng.choice(PROVENANCES), "confidence": 0.6,
-                               "source": "ball"}
+        fields["bounce_xy"] = {
+            "value": [shot.bounce_x, shot.bounce_y],
+            "provenance": rng.choice(PROVENANCES),
+            "confidence": 0.6,
+            "source": "ball",
+        }
     if shot.stroke == "Unclear":
         guesses.append("stroke")
     return {
-        "point_number": shot.point_number, "shot_number": shot.shot_number, "event_index": 0,
-        "pts": shot.video_time, "time_uncertainty": 0.04, "confidence": 0.7,
-        "tracked": shot.stroke != "Unclear", "fields": fields, "guesses": guesses,
+        "point_number": shot.point_number,
+        "shot_number": shot.shot_number,
+        "event_index": 0,
+        "pts": shot.video_time,
+        "time_uncertainty": 0.04,
+        "confidence": 0.7,
+        "tracked": shot.stroke != "Unclear",
+        "fields": fields,
+        "guesses": guesses,
         "notes": ["stroke too low-confidence to name: shown as 'Unclear'"]
-        if shot.stroke == "Unclear" else [],
+        if shot.stroke == "Unclear"
+        else [],
     }
 
 
@@ -154,28 +195,47 @@ def _tracked_record(date: str, opponent: str, flagged: bool, seed: int) -> Match
     shots = _shots(rng, 24)
     attempts = {}
     for shot in shots:
-        attempt = attempts.setdefault(shot.point_number, {
-            "number": shot.point_number, "kind": "served", "start": 0.0, "end": 1.0,
-            "server_side": shot.hit_side, "server": shot.player, "serve_zone": "deuce",
-            "zone_source": "feet", "second_serve": False, "fault": False,
-            "confidence": round(rng.uniform(0.4, 0.9), 2),
-            "reasons": ["serve seen", "rally of plausible length"], "shots": [],
-        })
+        attempt = attempts.setdefault(
+            shot.point_number,
+            {
+                "number": shot.point_number,
+                "kind": "served",
+                "start": 0.0,
+                "end": 1.0,
+                "server_side": shot.hit_side,
+                "server": shot.player,
+                "serve_zone": "deuce",
+                "zone_source": "feet",
+                "second_serve": False,
+                "fault": False,
+                "confidence": round(rng.uniform(0.4, 0.9), 2),
+                "reasons": ["serve seen", "rally of plausible length"],
+                "shots": [],
+            },
+        )
         attempt["shots"].append(_trace(shot, rng))
     points = []
     for number in sorted(attempts):
         won = rng.random() < 0.55
-        points.append(PointRecord(
-            game_number=(number - 1) // 4 + 1, point_number=(number - 1) % 4 + 1,
-            is_serving=attempts[number]["server"] == HOST, point_won=won,
-            point_end_type="winner" if won else "unforced_error",
-            needs_review=flagged, source_point_number=number,
-            confirmed_by=None if flagged else "human",
-            tracking=attempts[number],
-        ))
+        points.append(
+            PointRecord(
+                game_number=(number - 1) // 4 + 1,
+                point_number=(number - 1) % 4 + 1,
+                is_serving=attempts[number]["server"] == HOST,
+                point_won=won,
+                point_end_type="winner" if won else "unforced_error",
+                needs_review=flagged,
+                source_point_number=number,
+                confirmed_by=None if flagged else "human",
+                tracking=attempts[number],
+            )
+        )
     tracked = sum(1 for a in attempts.values() for t in a["shots"] if t["tracked"])
     return MatchRecord(
-        date=date, opponent=opponent, result="W", source_file=f"{date}_match.mp4",
+        date=date,
+        opponent=opponent,
+        result="W",
+        source_file=f"{date}_match.mp4",
         sets=[SetRecord(set_number=1, games_won=4, games_lost=2, points=points)],
         import_notes=[
             "Staged by the independent tracker from match.mp4, not from a SwingVision export: "
@@ -183,46 +243,86 @@ def _tracked_record(date: str, opponent: str, flagged: bool, seed: int) -> Match
         ],
         tracking={
             "source": "assemble-v1",
-            "summary": {"shots": len(shots), "tracked_shots": tracked,
-                        "guesses": {"result": 9, "stroke": 7, "serve_row": 0}},
-            "notes": [f"Tracked {tracked} of {len(shots)} shots with confidence (a hit seen or "
-                      "bridged, not inferred, at confidence 0.40 or more)."],
+            "summary": {
+                "shots": len(shots),
+                "tracked_shots": tracked,
+                "guesses": {"result": 9, "stroke": 7, "serve_row": 0},
+            },
+            "notes": [
+                f"Tracked {tracked} of {len(shots)} shots with confidence (a hit seen or "
+                "bridged, not inferred, at confidence 0.40 or more)."
+            ],
             "attempts": list(attempts.values()),
             "settings": {"host_name": HOST, "guest_name": GUEST},
             "shots": [asdict(shot) for shot in shots],
             "models": {"ball": "classic-ball-v1", "person": "motion"},
             "video": {"name": "match.mp4"},
-            "calibration": {"quality": {
-                "points": 11, "inliers": 11, "residual_px_median": 0.6, "residual_px_max": 2.1,
-                "residual_m_median": 0.01, "residual_m_max": 0.15, "near_depth_m_per_px": 0.014,
-                "far_depth_m_per_px": 0.28, "far_lateral_m_per_px": 0.023, "lines_found": None,
-                "far_baseline_found": False, "support": None, "setup_score": 66.5,
-                "warnings": [],
-            }},
+            "calibration": {
+                "quality": {
+                    "points": 11,
+                    "inliers": 11,
+                    "residual_px_median": 0.6,
+                    "residual_px_max": 2.1,
+                    "residual_m_median": 0.01,
+                    "residual_m_max": 0.15,
+                    "near_depth_m_per_px": 0.014,
+                    "far_depth_m_per_px": 0.28,
+                    "far_lateral_m_per_px": 0.023,
+                    "lines_found": None,
+                    "far_baseline_found": False,
+                    "support": None,
+                    "setup_score": 66.5,
+                    "warnings": [],
+                }
+            },
             "retraining": {
-                "recommended": True, "weak_tracking": True, "conditions": [],
+                "recommended": True,
+                "weak_tracking": True,
+                "conditions": [],
                 "note": "Ball tracking was weak on this match (a ball position in 45% of rally "
-                        "frames), although the lighting and court colour are within the range "
-                        "the ball detector was tuned on. This is informational: nothing is "
-                        "blocked, and every point is reviewed as usual.",
+                "frames), although the lighting and court colour are within the range "
+                "the ball detector was tuned on. This is informational: nothing is "
+                "blocked, and every point is reviewed as usual.",
             },
         },
     )
 
 
-def _export_record(seed: int, folder: Path) -> MatchRecord:
+def _export_record(
+    seed: int, folder: Path, date: str = "2026-08-14", opponent: str = "Alex"
+) -> MatchRecord:
     """A match imported from a SwingVision-shaped .xlsx with bounce columns.
 
     Args:
         seed: Seeds the synthetic shots.
         folder: Where the .xlsx is written.
+        date: The match date.
+        opponent: The opponent's name.
 
     Returns:
         The staged record, pointing at that export like a real import.
     """
+    record = _tracked_record(date, opponent, flagged=False, seed=seed)
+    path = folder / f"{date}_{opponent}_export.xlsx"
+    _write_export(record, path)
+    record.tracking = None
+    for set_record in record.sets:
+        for point in set_record.points:
+            point.tracking = None
+    record.source_file = str(path)
+    record.import_notes = []
+    return record
+
+
+def _write_export(record: MatchRecord, path: Path) -> None:
+    """Writes a tracked record's shots as a SwingVision-shaped .xlsx.
+
+    Args:
+        record: A record from _tracked_record (its tracking sidecar holds the shots).
+        path: Where to save the workbook.
+    """
     from openpyxl import Workbook
 
-    record = _tracked_record("2026-08-14", "Alex", flagged=False, seed=seed)
     shots = [RawShotRow(**row) for row in record.tracking["shots"]]
     workbook = Workbook()
     sets = workbook.active
@@ -237,21 +337,95 @@ def _export_record(seed: int, folder: Path) -> MatchRecord:
     settings.append(["Host Team", "Guest Team"])
     settings.append([HOST, GUEST])
     sheet = workbook.create_sheet("Shots")
-    sheet.append(["Point", "Shot", "Player", "Type", "Stroke", "Result", "Video Time",
-                  "Hit Side", "Bounce (x)", "Bounce (y)"])
+    sheet.append(
+        [
+            "Point",
+            "Shot",
+            "Player",
+            "Type",
+            "Stroke",
+            "Result",
+            "Video Time",
+            "Hit Side",
+            "Bounce (x)",
+            "Bounce (y)",
+        ]
+    )
     for shot in shots:
         stroke = "Forehand" if shot.stroke == "Unclear" else shot.stroke
-        sheet.append([shot.point_number, shot.shot_number, shot.player, shot.shot_type, stroke,
-                      shot.result, shot.video_time, shot.hit_side, shot.bounce_x, shot.bounce_y])
-    folder.mkdir(parents=True, exist_ok=True)
-    path = folder / "2026-08-14_Alex_export.xlsx"
+        sheet.append(
+            [
+                shot.point_number,
+                shot.shot_number,
+                shot.player,
+                shot.shot_type,
+                stroke,
+                shot.result,
+                shot.video_time,
+                shot.hit_side,
+                shot.bounce_x,
+                shot.bounce_y,
+            ]
+        )
+    path.parent.mkdir(parents=True, exist_ok=True)
     workbook.save(path)
-    record.tracking = None
-    for set_record in record.sets:
-        for point in set_record.points:
-            point.tracking = None
-    record.source_file = str(path)
-    record.import_notes = []
+
+
+def _phone_fixtures(folder: Path) -> None:
+    """Files the phone-companion check uploads, as a phone would pick them.
+
+    A valid export (so staging really runs) and a few hundred KB of
+    stand-in "video" - random bytes, never footage - big enough to need
+    several chunks at the check's small chunk size.
+
+    Args:
+        folder: Where to write them (e2e/output/seed/phone/).
+    """
+    _write_export(_tracked_record("2026-09-12", "Riley", False, 21), folder / "match_export.xlsx")
+    noise = random.Random(7)
+    (folder / "match_clip.mp4").write_bytes(bytes(noise.getrandbits(8) for _ in range(400_000)))
+
+
+def _settle_games(record: MatchRecord) -> None:
+    """Resolves an export record's Games & sets step, as a reviewer would.
+
+    The finalized seed matches are past review: each open game is given to
+    whoever won more of its points (the last one left unfinished), and each
+    set kept as counted.
+    """
+    for _ in range(200):
+        items = games_review.payload(record)["discrepancies"]
+        if not items:
+            return
+        item = items[0]
+        if item["kind"] in (games_review.SET_SCORE, games_review.EXTRA_GAMES):
+            action = {"action": "accept_set", "set_number": item["set_number"], "use": "counted"}
+        else:
+            game = item["details"][0]
+            won = sum(bool(p["point_won"]) for p in game["points"])
+            winner = "host" if 2 * won >= len(game["points"]) else "guest"
+            if game["last"] and item["kind"] == games_review.UNFINISHED_GAME:
+                winner = "none"
+            action = {"action": "game_won", "point": game["first"], "winner": winner}
+        games_review.apply_action(record, action)
+
+
+def _games_record(folder: Path) -> MatchRecord:
+    """An export-shaped match whose points are all confirmed, with games to settle.
+
+    Its set must add up to 4-2 (the Sets sheet); its first game's last
+    point is turned around so that game no longer finishes, which is what
+    the "Games & sets" step lists.
+    """
+    record = _export_record(7, folder, date="2026-09-07", opponent="Riley")
+    record.pending_name = None
+    record.games_review = games_review.new_block(games_review.build_target([(4, 2)]))
+    games_review.rebuild(record)
+    first_game = [p for p in record.sets[0].points if p.game_number == 1]
+    last = first_game[-1]
+    last.point_won = not last.point_won
+    last.point_end_type = "winner" if last.point_won else "unforced_error"
+    record.import_notes = games_review.summary_notes(record)
     return record
 
 
@@ -278,24 +452,94 @@ def build(seed_dir: Path) -> tuple[ImportConfig, WebAppConfig]:
             _tracked_record("2026-08-28", "Jordan", False, 5),
         )
         for record in finalized:
+            _settle_games(record)
             save_pending(record, imports.pending_dir)
             finalize_and_load(connection, record)
     finally:
         connection.close()
-    save_pending(_tracked_record("2026-09-02", "Sam", True, 11), imports.pending_dir)
+    sam = _tracked_record("2026-09-02", "Sam", True, 11)
+    save_pending(sam, imports.pending_dir)
+    save_pending(_games_record(web.uploads_dir), imports.pending_dir)
+    # Labelling is already started for Sam, so the tool opens on its samples
+    # in every viewport the checks run in.
+    from tracking import benchmark
+
+    labels = BENCHMARK
+    view = benchmark.tracker_view(sam, read_checkpoints=False)
+    split = benchmark.assign_split(labels, sam, "test")
+    data = benchmark.new_label_file(
+        sam, view, benchmark.sample_match(view, labels), split=split, config=labels
+    )
+    benchmark.save_labels(benchmark.label_path(labels, sam), data)
+    _phone_fixtures(seed_dir / "phone")
 
     work = imports.pending_dir / "tracking_work"
     work.mkdir(parents=True, exist_ok=True)
-    job = {"json_filename": "2026-09-05_Casey.json", "argv": ["match.mp4"],
-           "date": "2026-09-05", "opponent": "Casey", "video": "casey_match.mp4",
-           "launches": 1, "pid": 0, "started_at": 1_790_000_000}
+    job = {
+        "json_filename": "2026-09-05_Casey.json",
+        "argv": ["match.mp4"],
+        "date": "2026-09-05",
+        "opponent": "Casey",
+        "video": "casey_match.mp4",
+        "launches": 1,
+        "pid": 0,
+        "started_at": 1_790_000_000,
+    }
     (work / "2026-09-05_Casey.job.json").write_text(json.dumps(job), "utf-8")
-    progress = {"stage": "tracking", "chunks_total": 20, "chunks_done": 7, "chunks_resumed": 2,
-                "video_seconds": 5400.0, "video_seconds_done": 1890.0, "elapsed_seconds": 9000.0,
-                "eta_seconds": 16740.0, "seconds_per_video_minute": 318.0,
-                "message": "Chunk 7/20 tracked."}
+    progress = {
+        "stage": "tracking",
+        "chunks_total": 20,
+        "chunks_done": 7,
+        "chunks_resumed": 2,
+        "video_seconds": 5400.0,
+        "video_seconds_done": 1890.0,
+        "elapsed_seconds": 9000.0,
+        "eta_seconds": 16740.0,
+        "seconds_per_video_minute": 318.0,
+        "message": "Chunk 7/20 tracked.",
+    }
     (work / "2026-09-05_Casey.progress.json").write_text(json.dumps(progress), "utf-8")
+
+    import cv2
+
+    from tests.tracking.conftest import make_camera, render_court
+
+    court = render_court(make_camera(height=2.47, back=5.0, aim_y=6.0))
+    cv2.imwrite(str(seed_dir / "setup_court.png"), court[:, :, ::-1])
     return imports, web
+
+
+class _Frame:
+    """A decoded frame: a timestamp and RGB pixels."""
+
+    def __init__(self, pts: float, image) -> None:
+        self.pts = pts
+        self.image = image
+
+
+def synthetic_frames(video, start: float, end: float, width):
+    """Frames for the labelling tool and the correction UI, drawn, never decoded.
+
+    A green court with white lines and a yellow ball moving across it, at
+    50 fps - enough for every frame-stepping control to be exercised with no
+    video on disk.
+    """
+    import numpy as np
+
+    width = int(width or 1280)
+    height = width * 9 // 16
+    k = int(np.ceil(max(0.0, start) * 50 - 1e-9))
+    while k / 50 <= end:
+        t = k / 50
+        image = np.empty((height, width, 3), dtype=np.uint8)
+        image[:] = (54, 110, 84)
+        for row in (height // 5, height // 2, height * 9 // 10):
+            image[row : row + 2, width // 8 : width * 7 // 8] = 235
+        x = int((0.2 + 0.6 * ((t * 0.37) % 1.0)) * width)
+        y = int((0.3 + 0.4 * ((t * 0.21) % 1.0)) * height)
+        image[max(0, y - 4) : y + 4, max(0, x - 4) : x + 4] = (230, 230, 40)
+        yield _Frame(t, image)
+        k += 1
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -311,9 +555,13 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--port", type=int, default=5055)
     args = parser.parse_args(argv)
     imports, web = build(SEED_DIR)
-    create_app(imports, web, tracking_launcher=NoLaunch()).run(
-        host="127.0.0.1", port=args.port, debug=False
-    )
+    create_app(
+        imports,
+        web,
+        tracking_launcher=NoLaunch(),
+        benchmark_config=BENCHMARK,
+        frame_reader=synthetic_frames,
+    ).run(host="127.0.0.1", port=args.port, debug=False)
     return 0
 
 

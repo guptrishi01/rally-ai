@@ -1,0 +1,135 @@
+/* The phone page's own additions to the design system (index.css).
+   Everything here is about a small touch screen: 16px inputs so iOS
+   Safari doesn't zoom on focus, 44px touch targets, and padding that
+   respects the notch and home indicator. */
+
+.m-page {
+  position: relative;
+  z-index: 1;
+  max-width: 520px;
+  margin-inline: auto;
+  padding: calc(env(safe-area-inset-top) + 18px) calc(env(safe-area-inset-right) + 16px)
+    calc(env(safe-area-inset-bottom) + 40px) calc(env(safe-area-inset-left) + 16px);
+}
+
+.m-page .field {
+  font-size: 16px;
+  padding: 12px 14px;
+  min-height: 46px;
+}
+
+.m-page .btn {
+  min-height: 48px;
+  font-size: 13px;
+}
+
+.m-brand {
+  font-family: var(--font-serif);
+  font-size: 22px;
+  letter-spacing: -0.01em;
+}
+
+.m-title {
+  font-family: var(--font-serif);
+  font-weight: 450;
+  font-size: 34px;
+  line-height: 1.04;
+  letter-spacing: -0.015em;
+  overflow-wrap: anywhere;
+}
+
+.m-banner {
+  background: var(--color-paper-2);
+  border: 1px solid var(--color-line);
+  border-left: 3px solid var(--color-accent);
+  border-radius: 10px;
+  padding: 12px 14px;
+  font-size: 14px;
+  line-height: 1.5;
+}
+
+/* Radio buttons drawn as one segmented control. The real inputs stay in
+   the page (visually hidden), so the form, keyboard and screen readers
+   all see ordinary radios. */
+.m-segmented {
+  display: flex;
+  border: 1px solid var(--color-line-strong);
+  border-radius: 10px;
+  overflow: hidden;
+  background: var(--color-paper);
+}
+.m-segmented label {
+  flex: 1 1 0;
+  position: relative;
+}
+.m-segmented label + label {
+  border-left: 1px solid var(--color-line-strong);
+}
+.m-segmented input {
+  position: absolute;
+  opacity: 0;
+  inset: 0;
+  margin: 0;
+}
+.m-segmented span {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  min-height: 46px;
+  font-size: 16px;
+  color: var(--color-dim);
+  transition: background 0.15s ease, color 0.15s ease;
+}
+.m-segmented input:checked + span {
+  background: color-mix(in srgb, var(--color-accent) 12%, transparent);
+  color: var(--color-accent-deep);
+  font-weight: 500;
+}
+.m-segmented input:focus-visible + span {
+  outline: 2px solid var(--color-accent);
+  outline-offset: -3px;
+}
+
+.m-filebox {
+  border: 1px dashed var(--color-line-strong);
+  border-radius: 12px;
+  padding: 14px;
+  background: var(--color-paper-3);
+}
+
+.m-details summary {
+  cursor: pointer;
+  font-family: var(--font-mono);
+  font-size: 11px;
+  letter-spacing: 0.16em;
+  text-transform: uppercase;
+  color: var(--color-accent-deep);
+  min-height: 44px;
+  display: flex;
+  align-items: center;
+}
+
+.m-consent {
+  display: flex;
+  gap: 12px;
+  align-items: flex-start;
+  background: var(--color-paper-2);
+  border: 1px solid var(--color-line);
+  border-radius: 12px;
+  padding: 14px;
+  font-size: 14px;
+  line-height: 1.5;
+}
+.m-consent input {
+  width: 22px;
+  height: 22px;
+  flex-shrink: 0;
+  margin-top: 1px;
+  accent-color: var(--color-accent);
+}
+
+/* A file input inside a label-styled button: focus shows on the button. */
+.m-page label.btn:focus-within {
+  outline: 2px solid var(--color-accent);
+  outline-offset: 3px;
+}

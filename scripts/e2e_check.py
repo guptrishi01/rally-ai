@@ -90,9 +90,9 @@ def stale_sources() -> list[Path]:
         for path in (_FRONTEND / "src").rglob("*")
         if path.is_file() and path.stat().st_mtime > built_at
     ]
-    index_html = _FRONTEND / "index.html"
-    if index_html.exists() and index_html.stat().st_mtime > built_at:
-        sources.append(index_html)
+    for page in (_FRONTEND / "index.html", _FRONTEND / "mobile" / "index.html"):
+        if page.exists() and page.stat().st_mtime > built_at:
+            sources.append(page)
     return sorted(sources, key=lambda p: p.stat().st_mtime, reverse=True)[:5]
 
 

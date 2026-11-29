@@ -33,8 +33,8 @@ def test_build_context_is_deterministic(sample_match_stats):
 
 def test_to_dict_is_json_serializable(sample_match_stats):
     context = build_context(sample_match_stats)
-    # Must not raise.
-    json.dumps(context.to_dict())
+
+    assert json.loads(json.dumps(context.to_dict())) == context.to_dict()
 
 
 def test_build_context_folds_in_shot_pattern_summary_when_given(sample_match_stats):
@@ -42,9 +42,9 @@ def test_build_context_folds_in_shot_pattern_summary_when_given(sample_match_sta
 
     context = build_context(sample_match_stats, summary)
 
-    assert context.stats["avg_rally_length"] == 4.75
-    assert context.stats["rally_win_rate_short"] == 50.0
-    assert context.stats["rally_win_rate_long"] == 50.0
+    assert context.stats["avg_rally_length (from staging, before review)"] == 4.75
+    # Win rates come from the pre-review guessed winners: never passed on.
+    assert not any("win_rate" in key for key in context.stats)
     # Doesn't crowd out the existing SQL-derived stats.
     assert context.stats["FS%"] == sample_match_stats.serving.first_serve_pct
 
@@ -53,3 +53,12 @@ def test_build_context_omits_shot_pattern_keys_when_none(sample_match_stats):
     context = build_context(sample_match_stats, shot_pattern_summary=None)
 
     assert "avg_rally_length" not in context.stats
+
+
+def test_a_figure_with_no_data_is_left_out_not_passed_as_zero(sample_match_stats):
+    from dataclasses import replace
+
+    outcomes = replace(sample_match_stats.point_outcomes, winner_to_ue_ratio=None)
+    context = build_context(replace(sample_match_stats, point_outcomes=outcomes))
+
+    assert "W/UE" not in context.stats

@@ -37,6 +37,31 @@ def get_anthropic_client() -> anthropic.Anthropic:
 FOOTAGE_BACKENDS = frozenset({"api", "claude-code"})
 
 
+def footage_backend(backend: str | None = None) -> str:
+    """Which backend the footage check will judge through, without building it.
+
+    The same rule as get_footage_client, so what a status screen says it
+    will cost is what the run then does.
+
+    Args:
+        backend: "api" or "claude-code"; the environment decides if None.
+
+    Returns:
+        The backend's name.
+
+    Raises:
+        ValueError: If the backend is not one of FOOTAGE_BACKENDS.
+    """
+    load_dotenv()
+    requested = backend or os.environ.get("RALLY_AI_FOOTAGE_BACKEND") or "claude-code"
+    chosen = requested.strip().lower()
+    if chosen not in FOOTAGE_BACKENDS:
+        raise ValueError(
+            f"Unknown footage backend {chosen!r}; expected one of {sorted(FOOTAGE_BACKENDS)}."
+        )
+    return chosen
+
+
 def get_footage_client(backend: str | None = None):
     """Builds the client the footage check judges through.
 
@@ -59,13 +84,7 @@ def get_footage_client(backend: str | None = None):
         ValueError: If the backend is not one of FOOTAGE_BACKENDS.
         RuntimeError: If the API is chosen and ANTHROPIC_API_KEY isn't set.
     """
-    load_dotenv()
-    requested = backend or os.environ.get("RALLY_AI_FOOTAGE_BACKEND") or "claude-code"
-    chosen = requested.strip().lower()
-    if chosen not in FOOTAGE_BACKENDS:
-        raise ValueError(
-            f"Unknown footage backend {chosen!r}; expected one of {sorted(FOOTAGE_BACKENDS)}."
-        )
+    chosen = footage_backend(backend)
     if chosen == "claude-code":
         from scripts.claude_code_client import ClaudeCodeClient
 

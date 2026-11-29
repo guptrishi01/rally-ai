@@ -10,7 +10,7 @@ import numpy as np
 import pytest
 
 from tracking import ball, court, models
-from tracking.config import BallConfig
+from tracking.config import BallConfig, HeatmapConfig
 from tracking.players import PlayerObservation, PlayerTracks
 from tracking.provenance import Provenance
 from tracking.video import VideoFrame
@@ -65,9 +65,7 @@ def _noise(number):
     """One of a few fixed noise fields, so rendering a frame stays cheap."""
     if not _NOISE:
         rng = np.random.default_rng(11)
-        _NOISE.extend(
-            rng.normal(0, 3.0, (SIZE[1], SIZE[0], 3)).astype(np.int16) for _ in range(5)
-        )
+        _NOISE.extend(rng.normal(0, 3.0, (SIZE[1], SIZE[0], 3)).astype(np.int16) for _ in range(5))
     return np.roll(_NOISE[number % 5], 37 * number, axis=1)
 
 
@@ -347,9 +345,7 @@ def test_the_coherent_path_wins_over_scattered_stronger_candidates():
 
     track = ball.link_candidates(line_frames(extra=extra), SIZE)
 
-    on_path = [
-        o for o in track.observations if abs(o.image_xy[1] - (200 + 2 * o.frame)) < 1e-6
-    ]
+    on_path = [o for o in track.observations if abs(o.image_xy[1] - (200 + 2 * o.frame)) < 1e-6]
     assert len(on_path) >= 28
     assert len(on_path) / len(track.observations) > 0.95
 
@@ -394,12 +390,8 @@ def test_a_jittering_speck_is_not_a_flight():
         for n in range(60)
     ]
 
-    track = ball.link_candidates(
-        frames, SIZE, config=BallConfig(gate=0.02, max_roughness=0.2)
-    )
-    lenient = ball.link_candidates(
-        frames, SIZE, config=BallConfig(gate=0.02, max_roughness=5.0)
-    )
+    track = ball.link_candidates(frames, SIZE, config=BallConfig(gate=0.02, max_roughness=0.2))
+    lenient = ball.link_candidates(frames, SIZE, config=BallConfig(gate=0.02, max_roughness=5.0))
 
     assert track.observations == ()
     assert lenient.observations != ()
@@ -524,9 +516,7 @@ def test_track_ball_hands_the_frame_rate_to_its_default_detector(monkeypatch):
 
 def test_no_frames_and_no_candidates_give_an_empty_honest_track():
     nothing = ball.link_candidates([], SIZE)
-    blank = ball.link_candidates(
-        [ball.FrameCandidates(n, n / 60, ()) for n in range(10)], SIZE
-    )
+    blank = ball.link_candidates([ball.FrameCandidates(n, n / 60, ()) for n in range(10)], SIZE)
 
     assert nothing.observations == () and nothing.gaps == ()
     assert nothing.quality().frames == 0 and nothing.quality().coverage == 0.0
@@ -572,9 +562,7 @@ def test_quality_reports_coverage_gaps_and_confidence(clean_track):
 
 
 def test_weak_tracking_says_so_in_words():
-    frames = line_frames(12) + [
-        ball.FrameCandidates(n, n / 60, ()) for n in range(12, 2000)
-    ]
+    frames = line_frames(12) + [ball.FrameCandidates(n, n / 60, ()) for n in range(12, 2000)]
 
     quality = ball.link_candidates(frames, SIZE).quality()
 
@@ -607,7 +595,11 @@ def test_gaps_of_every_length_land_in_their_bucket():
     histogram = ball.link_candidates(frames, SIZE).quality().gap_histogram
 
     assert histogram == {
-        "under 0.1s": 0, "0.1-0.5s": 1, "0.5-2s": 1, "2-10s": 1, "over 10s": 1,
+        "under 0.1s": 0,
+        "0.1-0.5s": 1,
+        "0.5-2s": 1,
+        "2-10s": 1,
+        "over 10s": 1,
     }
 
 
@@ -628,8 +620,16 @@ def test_the_track_serialises_to_json(clean_track):
 def test_coherence_counts_only_plausible_steps():
     def seen(frame, x):
         return ball.BallObservation(
-            frame, frame / 30, (x, 100.0), None, (0.0, 0.0), 0.9,
-            ball.Visibility.VISIBLE, Provenance.MEASURED, 0, 4.0,
+            frame,
+            frame / 30,
+            (x, 100.0),
+            None,
+            (0.0, 0.0),
+            0.9,
+            ball.Visibility.VISIBLE,
+            Provenance.MEASURED,
+            0,
+            4.0,
         )
 
     steady = [seen(n, 50.0 * n) for n in range(5)]
@@ -832,9 +832,7 @@ def test_without_a_camera_the_volume_allows_everything(calibration, monkeypatch)
     assert ball.flight_region(calibration).all()
 
 
-def test_the_volume_is_the_same_whichever_way_the_camera_matrix_is_signed(
-    calibration, monkeypatch
-):
+def test_the_volume_is_the_same_whichever_way_the_camera_matrix_is_signed(calibration, monkeypatch):
     real = court.camera_from_homography
     spots = np.array([[480.0, 300.0], [200.0, 450.0]])
     usual = ball.FlightVolume(calibration).depth_span(spots)
@@ -898,8 +896,20 @@ def test_the_learned_detector_slot_turns_a_heatmap_into_candidates():
     assert model.seen == (3, 48, 64, 3)
     assert [round(c.score, 2) for c in found] == [0.99, 0.6]
     assert found[0].xy == pytest.approx((21.0, 11.0), abs=0.1)
-    assert found[0].extent == 3.0
+    assert found[0].extent == 0.0
     assert detector.name == "fake-heatmap@1" and detector.span == 2
+
+
+def test_a_heatmap_of_another_size_than_the_frame_is_refused():
+    class _Small:
+        def predict(self, frames):
+            return np.zeros((frames.shape[1] // 2, frames.shape[2] // 2))
+
+    detector = ball.HeatmapBallDetector(_Small(), name="small@1", span=2)
+    image = np.zeros((48, 64, 3), dtype=np.uint8)
+
+    with pytest.raises(ValueError, match="must match"):
+        detector.detect(detector.prepare(image), image, image)
 
 
 def test_the_learned_detector_cannot_be_loaded_because_nothing_is_trained():
@@ -1025,3 +1035,334 @@ def test_linking_survives_a_calibration_that_cannot_place_the_net():
 
     assert len(track.segments) == 1
     assert all(o.ground_ray_xy is None for o in track.observations)
+
+
+# ------------------------------------------------------ learned model on a CPU
+
+
+class _NumberedHeatmap:
+    """A stand-in model that reads the middle frame's number from its pixels.
+
+    Every frame is filled with its own number, which survives area
+    reduction, so the fake knows which frame it was asked about. It puts a
+    peak at `spot` (in the pixels it was given) for the numbers in `hits`.
+    """
+
+    def __init__(self, hits=(), spot=(10, 6)):
+        self.hits, self.spot = set(hits), spot
+        self.asked: list[int] = []
+        self.shapes: list[tuple[int, ...]] = []
+
+    def predict(self, frames):
+        self.shapes.append(frames.shape)
+        number = int(frames[1, 0, 0, 0])
+        self.asked.append(number)
+        heat = np.zeros(frames.shape[1:3])
+        if number in self.hits:
+            x, y = self.spot
+            heat[y - 1 : y + 2, x - 1 : x + 2] = 0.7
+            heat[y, x] = 0.95
+        return heat
+
+
+class _RegionHeatmap(_NumberedHeatmap):
+    """The same, able to score a region on its own."""
+
+    def predict_region(self, frames):
+        return self.predict(frames)
+
+
+def _flat(number, size=(64, 48)):
+    """A frame filled with its own number."""
+    return np.full((size[1], size[0], 3), number, dtype=np.uint8)
+
+
+def _judge_all(detector, count, size=(64, 48)):
+    """Feeds `count` numbered frames through a stream; returns {frame: candidates}."""
+    frames = (VideoFrame(n / 60, _flat(n, size), n) for n in range(count))
+    return {f.frame: f.candidates for f in ball.find_candidates(frames, detector)}
+
+
+def test_heatmap_peaks_are_weighted_centres_highest_first():
+    heat = np.zeros((20, 30))
+    heat[2:5, 3:6] = 0.6
+    heat[3, 4] = 0.9
+    heat[10, 20:22] = 0.55
+    heat[15, 15] = 0.3
+
+    peaks = ball.heatmap_peaks(heat, 0.5, 5)
+
+    assert [round(p[2], 2) for p in peaks] == [0.9, 0.55]
+    assert peaks[0][:2] == pytest.approx((4.0, 3.0), abs=0.01) and peaks[0][3] == 3.0
+    assert peaks[1][:2] == pytest.approx((20.5, 10.0), abs=0.01)
+    assert ball.heatmap_peaks(heat, 0.5, 1) == peaks[:1]
+
+
+def test_frames_are_reduced_to_the_training_size_and_answers_scaled_back():
+    model = _NumberedHeatmap(hits=range(100), spot=(10, 6))
+    settings = HeatmapConfig(input_size=(32, 24))
+    detector = ball.HeatmapBallDetector(model, name="m@1", heatmap=settings)
+
+    found = _judge_all(detector, 5, size=(64, 48))
+
+    assert model.shapes[0] == (3, 24, 32, 3)
+    assert detector.name == "m@1 [32x24 frame]" and detector.span == 1
+    # Pixel (10, 6) of a half-size frame is the centre of pixels 20-21, 12-13.
+    assert found[2][0].xy == pytest.approx((20.5, 12.5))
+    # A heatmap's spread is not the ball's size: no size is claimed.
+    assert found[2][0].score == pytest.approx(0.95) and found[2][0].extent == 0.0
+    assert [n for n, c in found.items() if c] == [1, 2, 3]
+    assert detector.frames_run == 3 and detector.frames_skipped == 0
+
+
+def test_the_far_region_is_cut_from_the_calibration_and_run_alone(calibration):
+    model = _RegionHeatmap(hits=range(100), spot=(4, 4))
+    settings = HeatmapConfig(input_size=(480, 272), region="far", region_height_m=3.0)
+    detector = ball.HeatmapBallDetector(
+        model, heatmap=settings, calibration=calibration, frame_rate=60.0
+    )
+
+    found = _judge_all(detector, 4, size=SIZE)
+
+    top, bottom, left, right = detector._box
+    assert (bottom - top) % 8 == 0 and (right - left) % 8 == 0
+    assert 0 <= top < bottom <= 272 and 0 <= left < right <= 480
+    assert model.shapes[0] == (3, bottom - top, right - left, 3)
+    assert (bottom - top) * (right - left) < 0.5 * 480 * 272
+    # The answer is placed back in the full frame, inside the region.
+    x, y = found[1][0].xy
+    assert x == pytest.approx((left + 4.5) * 2 - 0.5)
+    assert y == pytest.approx((top + 4.5) * 540 / 272 - 0.5)
+    box = ball.FlightVolume(calibration).far_box(3.0)
+    net = calibration.to_image(np.array([0.0, court.NET_Y_M]))
+    assert box[0] < net[1] <= box[1] + 1
+
+
+def test_a_model_that_cannot_run_a_region_is_given_whole_frames(calibration):
+    model = _NumberedHeatmap(hits=range(100), spot=(1, 1))
+    settings = HeatmapConfig(input_size=(480, 272), region="far")
+    detector = ball.HeatmapBallDetector(model, heatmap=settings, calibration=calibration)
+
+    _judge_all(detector, 4, size=SIZE)
+
+    assert model.shapes[0] == (3, 272, 480, 3) and detector._box == (0, 272, 0, 480)
+
+
+def test_without_a_calibration_the_far_region_is_the_whole_frame(caplog):
+    detector = ball.HeatmapBallDetector(
+        _RegionHeatmap(), heatmap=HeatmapConfig((32, 24), region="far")
+    )
+    with caplog.at_level(logging.WARNING, logger="tracking.ball"):
+        _judge_all(detector, 4)
+    assert detector._box == (0, 24, 0, 32) and "whole frame" in caplog.text
+
+
+def test_a_far_box_needs_a_camera(calibration, monkeypatch):
+    monkeypatch.setattr(ball, "camera_from_homography", lambda *_: None)
+    assert ball.FlightVolume(calibration).far_box(3.0) is None
+
+
+def test_a_far_box_behind_the_camera_is_none(calibration):
+    volume = ball.FlightVolume(calibration)
+    volume._camera = volume._camera * np.array([[1.0], [1.0], [-1.0]])
+    assert volume.far_box(3.0) is None
+
+
+def test_a_far_box_squeezed_to_nothing_is_none(calibration):
+    volume = ball.FlightVolume(calibration)
+    volume._size = (0, 0)
+    assert volume.far_box(3.0) is None
+
+
+def test_with_a_stride_the_model_probes_ahead_and_loses_nothing_after_a_find():
+    # The ball is there from frame 13 to 40; probes every 5th frame.
+    model = _NumberedHeatmap(hits=range(13, 41))
+    settings = HeatmapConfig((32, 24), stride=5, dense_seconds=0.05)
+    detector = ball.HeatmapBallDetector(model, heatmap=settings, frame_rate=60.0)
+
+    found = _judge_all(detector, 80)
+
+    assert detector.span == 5 and "stride 5 dense 0.05s" in detector.name
+    seen = sorted(n for n, c in found.items() if c)
+    # The probe at 15 finds it while 13 and 14 are still to be judged.
+    assert seen == list(range(13, 41))
+    assert len(model.asked) == len(set(model.asked)), "no frame is scored twice"
+    assert detector.frames_run < 50 and detector.frames_skipped > 20
+    assert detector.frames_run + detector.frames_skipped >= 80 - 2 * detector.span
+
+
+def test_with_a_stride_nothing_found_means_only_probes_run():
+    model = _NumberedHeatmap()
+    detector = ball.HeatmapBallDetector(model, heatmap=HeatmapConfig((32, 24), stride=4))
+
+    _judge_all(detector, 60)
+
+    assert sorted(model.asked) == [n for n in range(60) if n % 4 == 0 and 8 <= n <= 56]
+
+
+@pytest.mark.parametrize(
+    ("settings", "message"),
+    [(HeatmapConfig(region="moon"), "Unknown heatmap region"), (HeatmapConfig(stride=0), "stride")],
+)
+def test_impossible_heatmap_settings_are_refused(settings, message):
+    with pytest.raises(ValueError, match=message):
+        ball.HeatmapBallDetector(_NumberedHeatmap(), heatmap=settings)
+
+
+def test_the_settings_tag_names_everything_that_changes_the_output():
+    assert HeatmapConfig().tag() == "512x288 frame"
+    assert HeatmapConfig(region="far", stride=4).tag() == "512x288 far(6m) stride 4 dense 0.5s"
+
+
+class _ListDetector:
+    """A detector that returns fixed candidates per frame number."""
+
+    def __init__(self, name, span, answers):
+        self.name, self.span, self.answers = name, span, answers
+        self.pairs = []
+
+    def prepare(self, image):
+        return int(image[0, 0, 0])
+
+    def detect(self, before, current, after):
+        self.pairs.append((before, current, after))
+        return list(self.answers.get(current, []))
+
+
+def test_the_hybrid_keeps_both_detectors_evidence_and_merges_duplicates():
+    c = ball.BallCandidate
+    classic = _ListDetector(
+        "classic", 3, {5: [c((100.0, 100.0), 0.4, 6.0), c((300.0, 40.0), 0.3, 4.0)]}
+    )
+    learned = _ListDetector("learned", 1, {5: [c((103.0, 101.0), 0.9)], 6: [c((1, 1), 0.2)]})
+    hybrid = ball.HybridBallDetector(classic, learned, merge_px=8.0)
+
+    found = _judge_all(hybrid, 12)
+
+    assert hybrid.span == 3 and hybrid.name == "classic+learned"
+    # One thing, seen by both: the learned position, the higher score, the measured size.
+    assert found[5] == (c((103.0, 101.0), 0.9, 6.0), c((300.0, 40.0), 0.3, 4.0))
+    assert found[6] == (c((1, 1), 0.2),)
+    # Each detector still compares with frames its own spacing away.
+    assert (2, 5, 8) in classic.pairs and (4, 5, 6) in learned.pairs
+    assert len(hybrid._held) <= 2 * hybrid.span + 1
+
+
+def test_a_stronger_classic_candidate_lends_its_score_to_the_learned_position():
+    c = ball.BallCandidate
+    classic = _ListDetector("classic", 1, {3: [c((50.0, 50.0), 0.8, 3.0)]})
+    learned = _ListDetector("learned", 1, {3: [c((52.0, 50.0), 0.6)]})
+
+    found = _judge_all(ball.HybridBallDetector(classic, learned), 6)
+
+    assert found[3] == (c((52.0, 50.0), 0.8, 3.0),)
+
+
+# ------------------------------------------------------- backward extension
+
+
+def _sparse_start(count=40, sparse_until=12):
+    """One straight flight; before `sparse_until` only every third frame has a detection."""
+    return [
+        f
+        if f.frame >= sparse_until or f.frame % 3 == 0
+        else ball.FrameCandidates(f.frame, f.pts, ())
+        for f in line_frames(count)
+    ]
+
+
+def test_a_flight_whose_start_was_too_sparse_to_seed_is_grown_backward():
+    frames = _sparse_start()
+
+    forward = ball.link_candidates(frames, SIZE)
+    both = ball.link_candidates(frames, SIZE, config=BallConfig(extend_backward=True))
+
+    assert forward.segments[0].start_frame >= 9
+    assert both.segments[0].start_frame == 0 and len(both.segments) == 1
+    measured = [o.frame for o in both.observations if o.provenance is Provenance.MEASURED]
+    assert {0, 3, 6} <= set(measured)
+    bridged = [o for o in both.observations if o.frame in (1, 2, 4)]
+    assert all(o.provenance is Provenance.INTERPOLATED for o in bridged)
+    assert all(abs(o.image_xy[1] - (200 + 2 * o.frame)) < 3.0 for o in both.observations)
+
+
+def test_growing_backward_never_reaches_into_the_previous_path():
+    first = line_frames(15)
+    second = _sparse_start(30, sparse_until=12)
+    frames = first + [
+        ball.FrameCandidates(15 + f.frame, (15 + f.frame) / 60, f.candidates) for f in second
+    ]
+
+    track = ball.link_candidates(frames, SIZE, config=BallConfig(extend_backward=True))
+
+    assert (track.segments[0].start_frame, track.segments[0].end_frame) == (0, 14)
+    assert track.segments[1].start_frame >= 15
+
+
+def test_growing_backward_stops_at_a_long_silence_and_never_fills_it():
+    silent = range(5, 20)
+    frames = [
+        ball.FrameCandidates(f.frame, f.pts, ()) if f.frame in silent else f
+        for f in line_frames(40)
+    ]
+
+    track = ball.link_candidates(frames, SIZE, config=BallConfig(extend_backward=True))
+
+    assert all(o.frame not in silent for o in track.observations)
+
+
+def test_a_backward_extension_that_spoils_the_path_is_dropped():
+    # Earlier detections fit the gate but not perfectly; with no roughness
+    # allowed at all, the longer path fails `judge` and is refused.
+    early = [
+        ball.FrameCandidates(
+            f.frame,
+            f.pts,
+            (ball.BallCandidate((f.candidates[0].xy[0], f.candidates[0].xy[1] + 2.0), 0.8, 4.0),),
+        )
+        for f in line_frames(10)
+    ]
+    config = BallConfig(max_roughness=0.0)
+    linker = ball._Linker(early + line_frames(20)[10:], SIZE, None, None, config)
+    path = ball._Path(nodes=[(10 + n, 0) for n in range(10)], errors=[0.0] * 8)
+
+    assert linker.extend_back(path, -1) is path
+
+
+def test_a_path_with_nothing_before_it_is_returned_as_it_was():
+    linker = ball._Linker(line_frames(10), SIZE, None, None, BallConfig())
+    path = ball._Path(nodes=[(n, 0) for n in range(10)], errors=[0.0] * 8)
+    assert linker.extend_back(path, -1) is path
+
+
+def test_growing_backward_stops_at_a_detection_inside_a_player_box():
+    frames = _sparse_start()
+    path = ball._Path(nodes=[(n, 0) for n in range(12, 40)], errors=[0.0] * 26)
+    stopping = ball._Linker(frames, SIZE, None, None, BallConfig(extend_backward=True))
+    stopping.boxed[6] = np.array([True])
+    going_on = ball._Linker(
+        frames, SIZE, None, None, BallConfig(extend_backward=True, extend_stops_at_players=False)
+    )
+    going_on.boxed[6] = np.array([True])
+
+    assert stopping.extend_back(path, -1).nodes[0] == (9, 0)
+    assert going_on.extend_back(path, -1).nodes[0] == (0, 0)
+
+
+def test_a_candidate_without_a_measured_size_gives_an_observation_without_one():
+    frames = [
+        ball.FrameCandidates(f.frame, f.pts, (ball.BallCandidate(f.candidates[0].xy, 0.8),))
+        for f in line_frames()
+    ]
+    track = ball.link_candidates(frames, SIZE)
+    assert track.observations and all(o.extent is None for o in track.observations)
+
+
+def test_growing_backward_steps_over_a_frame_whose_only_detection_does_not_fit():
+    frames = _sparse_start()
+    frames[4] = ball.FrameCandidates(4, 4 / 60, (ball.BallCandidate((700.0, 60.0), 1.0, 4.0),))
+
+    track = ball.link_candidates(frames, SIZE, config=BallConfig(extend_backward=True))
+
+    assert track.segments[0].start_frame == 0
+    assert track.at(4 / 60).provenance is Provenance.INTERPOLATED

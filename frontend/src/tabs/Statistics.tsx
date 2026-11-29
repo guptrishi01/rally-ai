@@ -1,5 +1,5 @@
-import { lazy, Suspense, useEffect, useMemo, useState } from 'react'
-import { AnimatePresence, motion } from 'motion/react'
+import { lazy, Suspense, useEffect, useMemo, useRef, useState } from 'react'
+import { AnimatePresence, motion, useInView } from 'motion/react'
 import {
   Bar,
   BarChart,
@@ -21,6 +21,39 @@ import PlacementCourt from '../components/PlacementCourt'
 // Lazy: three.js/@react-three/fiber only load once someone actually views
 // the Statistics tab, keeping the rest of the app's bundle unaffected.
 const ShotMap = lazy(() => import('../components/ShotMap'))
+const PointLandscape = lazy(() => import('../components/PointLandscape'))
+
+/** Read from staged files, not finalized matches, so it renders even before
+ *  the first match is finalized - with its own honest counts. */
+function LandscapeSection() {
+  // Mounted only once it is near the screen: the 3D bundle, the API call and
+  // the WebGL render loop then cost nothing for a visit that never scrolls here.
+  const ref = useRef<HTMLElement>(null)
+  const near = useInView(ref, { once: true, margin: '600px 0px' })
+  return (
+    <section data-testid="landscape-section" ref={ref}>
+      <Reveal>
+        <div className="border-t border-[var(--color-line)] pt-6">
+          <h2 className="h2">Point landscape</h2>
+          <p className="lede mt-4 text-[15px]">
+            Every point you have loaded, placed so that points which played out alike sit together.
+            The ground rises where points like those tended to be won and dips where they tended to
+            be lost. Thin areas stay flat, because a few points cannot tell a strength from luck.
+          </p>
+        </div>
+      </Reveal>
+      <div className="mt-8">
+        {near ? (
+          <Suspense fallback={<Skeleton className="h-[460px]" />}>
+            <PointLandscape />
+          </Suspense>
+        ) : (
+          <Skeleton className="h-[460px]" />
+        )}
+      </div>
+    </section>
+  )
+}
 
 const AXIS_STYLE = {
   fontSize: 11,
@@ -114,11 +147,14 @@ export default function Statistics() {
 
   if (matches.length === 0) {
     return (
-      <div className="border-y border-[var(--color-line)] py-14 text-center">
-        <p className="h2">Nothing to chart yet.</p>
-        <p className="lede mx-auto mt-4 text-center">
-          Statistics fill in as soon as your first match is finalized.
-        </p>
+      <div className="space-y-16">
+        <div className="border-y border-[var(--color-line)] py-14 text-center">
+          <p className="h2">Nothing to chart yet.</p>
+          <p className="lede mx-auto mt-4 text-center">
+            Statistics fill in as soon as your first match is finalized.
+          </p>
+        </div>
+        <LandscapeSection />
       </div>
     )
   }
@@ -244,7 +280,12 @@ export default function Statistics() {
                 />
                 <StatTile
                   label="Winner : unforced"
-                  value={selected.point_outcomes.winner_to_ue_ratio}
+                  value={
+                    selected.point_outcomes.winner_to_ue_ratio === null &&
+                    selected.point_outcomes.winners > 0
+                      ? 'no UEs'
+                      : selected.point_outcomes.winner_to_ue_ratio
+                  }
                   decimals={2}
                   delay={0.2}
                 />
@@ -326,6 +367,8 @@ export default function Statistics() {
           </AnimatePresence>
         )}
       </section>
+
+      <LandscapeSection />
 
       <section>
         <Reveal>

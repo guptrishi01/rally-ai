@@ -7,13 +7,14 @@ checked to end in an abstention with a reason, never in a made-up answer.
 
 import json
 import subprocess
+from dataclasses import replace
 
 import cv2
 import numpy as np
 import pytest
 
 from swingvision_import import footage
-from tracking import calibrate, court
+from tracking import calibrate, court, perturb
 from tracking.config import CalibrationConfig, TrackerConfig
 from tracking.provenance import Provenance
 
@@ -575,3 +576,59 @@ def test_a_good_setup_needs_no_reshoot_and_a_loose_fit_is_named():
     assert "fit loosely (4.0 px median)" in loose.consequences[0]
     flat = calibrate.setup_advice(_quality(50.0, far_depth=0.3, near=0.0, far_found=True))
     assert "inf times" in flat.consequences[0]
+
+
+# --------------------------------------------------------------------------
+# Lens distortion: lines that bow away from the fitted court
+# --------------------------------------------------------------------------
+
+
+def test_a_straight_court_lies_on_its_lines_everywhere(result):
+    assert result.quality.line_bow_px is not None and result.quality.line_bow_px < 2.0
+    assert not any("bending straight lines" in w for w in result.quality.warnings)
+    stored = calibrate.CalibrationQuality.from_dict(result.quality.to_dict())
+    assert stored.line_bow_px == result.quality.line_bow_px
+    old = {k: v for k, v in result.quality.to_dict().items() if k != "line_bow_px"}
+    assert calibrate.CalibrationQuality.from_dict(old).line_bow_px is None
+
+
+def test_a_wide_angle_lens_is_named_although_the_fit_looks_tight(court_image):
+    bent = perturb.distort_lens(court_image, 0.2)
+    outcome = calibrate.calibrate_frame(bent)
+
+    assert outcome.ok
+    quality = outcome.quality
+    assert quality is outcome.calibration.quality
+    assert quality.line_bow_px > CalibrationConfig().max_line_bow_px
+    assert any("bending straight lines" in w for w in quality.warnings)
+    advice = calibrate.setup_advice(quality)
+    assert any(c.startswith("The painted lines curve away") for c in advice.consequences)
+
+
+def test_line_bow_needs_line_pixels_and_lines_in_the_frame(result):
+    blank = np.full((SIZE[1], SIZE[0], 3), 60, dtype=np.uint8)
+    assert calibrate.line_bow_px(result.calibration, blank) == (None, None)
+    lined = np.full((SIZE[1], SIZE[0], 3), 60, dtype=np.uint8)
+    lined[100:103, :] = 255
+    away = calibrate.Calibration(
+        homography=np.array([[1.0, 0, -1e6], [0, 1.0, -1e6], [0, 0, 1.0]]),
+        inverse=np.array([[1.0, 0, 1e6], [0, 1.0, 1e6], [0, 0, 1.0]]),
+        image_size=SIZE,
+        template_kind="doubles",
+        provenance=Provenance.MEASURED,
+        quality=result.calibration.quality,
+    )
+    assert calibrate.line_bow_px(away, lined) == (None, None)
+
+
+def test_a_calibration_with_no_scorable_line_keeps_its_quality(court_image, monkeypatch):
+    monkeypatch.setattr(calibrate, "line_bow_px", lambda *a, **k: (None, None))
+    outcome = calibrate.calibrate_frame(court_image)
+    assert outcome.ok and outcome.quality.line_bow_px is None
+
+
+def test_setup_advice_names_bowed_lines():
+    bowed = calibrate.setup_advice(replace(_quality(66.0), line_bow_px=12.0))
+    assert any("curve away from the fitted court by up to 12 px" in c for c in bowed.consequences)
+    straight = calibrate.setup_advice(replace(_quality(66.0), line_bow_px=1.0))
+    assert not any("curve away" in c for c in straight.consequences)

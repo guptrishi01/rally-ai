@@ -19,6 +19,10 @@ CREATE TABLE match (
     pros            TEXT,
     cons            TEXT,
     notes           TEXT,
+    -- Game format: TRUE = advantage (two clear points after deuce), FALSE =
+    -- no-ad (the point at 3-3 decides the game). Break points and finished
+    -- games depend on it, so stats read it rather than assume advantage.
+    ad_scoring      BOOLEAN NOT NULL DEFAULT TRUE,
     created_at      TIMESTAMP DEFAULT CURRENT_TIMESTAMP
 );
 

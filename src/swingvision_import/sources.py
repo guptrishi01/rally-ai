@@ -14,6 +14,7 @@ import io
 import zipfile
 from pathlib import Path
 
+from .corrections import corrected_rows
 from .parse import SwingVisionParser
 from .raw import RawMatchExport, RawSettings, RawShotRow
 from .records import MatchRecord
@@ -50,7 +51,10 @@ def tracker_export(record: MatchRecord) -> RawMatchExport | None:
 
     Returns:
         The tracker's rows and names, or None for a match imported from a
-        SwingVision export.
+        SwingVision export. Event corrections a reviewer made
+        (`corrections.corrected_rows`) are applied, so every consumer sees
+        the shots as corrected; the tracker's own rows stay untouched in
+        the block for scoring the tracker.
     """
     block = record.tracking
     if not block or block.get("shots") is None:
@@ -59,7 +63,8 @@ def tracker_export(record: MatchRecord) -> RawMatchExport | None:
     settings = None
     if names.get("host_name") and names.get("guest_name"):
         settings = RawSettings(host_name=names["host_name"], guest_name=names["guest_name"])
-    return RawMatchExport(settings=settings, shots=[RawShotRow(**row) for row in block["shots"]])
+    rows = corrected_rows(block)
+    return RawMatchExport(settings=settings, shots=[RawShotRow(**row) for row in rows])
 
 
 def parse_sources(record: MatchRecord, parser: SwingVisionParser) -> list[RawMatchExport]:

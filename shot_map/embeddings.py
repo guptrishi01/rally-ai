@@ -115,6 +115,66 @@ def _feature_vector(shot: RawShotRow, *, is_serving: bool, rally_position: int) 
     return vector
 
 
+@dataclass(frozen=True)
+class PcaProjection:
+    """A feature matrix projected onto its leading principal components.
+
+    Attributes:
+        coords: (n_samples, n_components) projected coordinates; axes the
+            data cannot fill (too few samples or features) are zeros.
+        components: (n_components, n_features) unit loading vectors, one
+            row per axis - what each axis is made of, so a caller can say
+            which input features an axis runs along. Zero rows for padded
+            axes.
+        explained: Share of the total variance each axis carries, in
+            [0, 1]; zeros for padded axes or when there is no variance.
+    """
+
+    coords: np.ndarray
+    components: np.ndarray
+    explained: np.ndarray
+
+
+def pca_project(features: np.ndarray, n_components: int) -> PcaProjection:
+    """Projects a feature matrix onto its top principal components.
+
+    The one PCA in this package (numpy SVD, no fitted model to store):
+    the Shot Map takes three axes from it and the point landscape two.
+    Each axis is oriented so its largest loading is positive - SVD leaves
+    the sign arbitrary, and a map that mirrors between runs reads as a
+    different map.
+
+    Args:
+        features: (n_samples, n_features) array, not yet centered.
+        n_components: How many axes to return.
+
+    Returns:
+        The projection. Degenerate inputs (no samples, fewer usable
+        dimensions than asked for) are padded with zeros rather than
+        raising, so a view with too little data still renders.
+    """
+    n_samples, n_features = features.shape
+    coords = np.zeros((n_samples, n_components))
+    components = np.zeros((n_components, n_features))
+    explained = np.zeros(n_components)
+    usable = min(n_components, n_samples, n_features)
+    if usable == 0:
+        return PcaProjection(coords, components, explained)
+
+    centered = features - features.mean(axis=0, keepdims=True)
+    _, singular, vt = np.linalg.svd(centered, full_matrices=False)
+    axes = vt[:usable].copy()
+    for axis in axes:
+        if axis[np.argmax(np.abs(axis))] < 0:
+            axis *= -1.0
+    coords[:, :usable] = centered @ axes.T
+    components[:usable] = axes
+    total = float(np.sum(singular**2))
+    if total > 0:
+        explained[:usable] = singular[:usable] ** 2 / total
+    return PcaProjection(coords, components, explained)
+
+
 def _pca_3d(features: np.ndarray) -> np.ndarray:
     """Projects a feature matrix onto its top 3 principal components.
 
@@ -129,20 +189,7 @@ def _pca_3d(features: np.ndarray) -> np.ndarray:
         renders (a mostly-empty scene), instead of erroring the whole
         Statistics tab.
     """
-    n_samples = features.shape[0]
-    if n_samples == 0:
-        return np.zeros((0, 3))
-
-    centered = features - features.mean(axis=0, keepdims=True)
-    n_components = min(3, n_samples, features.shape[1])
-    if n_components == 0:
-        return np.zeros((n_samples, 3))
-
-    _, _, vt = np.linalg.svd(centered, full_matrices=False)
-    projected = centered @ vt[:n_components].T
-    if n_components < 3:
-        projected = np.hstack([projected, np.zeros((n_samples, 3 - n_components))])
-    return projected
+    return pca_project(features, 3).coords
 
 
 def _match_shots(

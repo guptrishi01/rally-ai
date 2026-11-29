@@ -3,8 +3,9 @@ import Counter from './Counter'
 
 interface StatTileProps {
   label: string
-  /** A number animates up from zero; a string (a score line, a dash) doesn't. */
-  value: number | string
+  /** A number animates up from zero; a string (a score line, a dash) doesn't.
+   *  null means "no data" (nothing to divide by) and reads as a dash. */
+  value: number | string | null
   suffix?: string
   decimals?: number
   sublabel?: string
@@ -62,7 +63,9 @@ export default function StatTile({
           fontWeight: 460,
         }}
       >
-        {typeof value === 'number' ? (
+        {value === null ? (
+          <span title="No data for this yet">&mdash;</span>
+        ) : typeof value === 'number' ? (
           <Counter value={value} decimals={decimals} suffix={suffix} />
         ) : (
           <>

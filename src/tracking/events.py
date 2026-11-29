@@ -96,6 +96,7 @@ import numpy as np
 
 from swingvision_import import footage
 
+from . import video as video_stage
 from .ball import BallObservation, BallTrack, _on_ground, row_scale
 from .calibrate import Calibration
 from .config import EventConfig
@@ -226,11 +227,22 @@ def read_audio_onsets(
     Returns:
         The onsets, on the video's clock, or None when the audio could
         not be read.
+
+    The clock is the container's, as in `video.iter_frames`: ffmpeg adds
+    the container's start offset to `-ss`, so it is taken off here. A
+    file whose timestamps do not start near zero - a clip cut from a
+    longer recording with its times kept - was otherwise read from the
+    wrong place: past its end, so with no sound at all and nothing said.
     """
-    command = [ffmpeg or footage.ffmpeg_exe(), "-hide_banner", "-loglevel", "error"]
-    command += ["-ss", f"{max(0.0, start):.3f}"]
+    exe = ffmpeg or footage.ffmpeg_exe()
+    try:
+        offset = video_stage._start_offset(Path(video), exe)
+    except OSError:
+        return None
+    seek = max(0.0, start - offset)
+    command = [exe, "-hide_banner", "-loglevel", "error", "-ss", f"{seek:.3f}"]
     if end is not None:
-        command += ["-t", f"{max(0.0, end - start):.3f}"]
+        command += ["-t", f"{max(0.0, end - offset - seek):.3f}"]
     command += ["-i", str(video), "-vn", "-ac", "1", "-ar", str(_AUDIO_RATE), "-f", "s16le", "-"]
     try:
         result = subprocess.run(command, capture_output=True)
@@ -239,7 +251,7 @@ def read_audio_onsets(
     if result.returncode != 0 or not result.stdout:
         return None
     samples = np.frombuffer(result.stdout[: len(result.stdout) // 2 * 2], dtype=np.int16)
-    return audio_onsets(samples, _AUDIO_RATE, max(0.0, start), config)
+    return audio_onsets(samples, _AUDIO_RATE, offset + seek, config)
 
 
 # --------------------------------------------------------------------------

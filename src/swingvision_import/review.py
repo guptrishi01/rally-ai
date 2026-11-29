@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import json
+import os
 import re
+import threading
 from pathlib import Path, PurePath
 
 from .records import LOSING_END_TYPES, VALID_END_TYPES, WINNING_END_TYPES, MatchRecord
@@ -71,7 +73,9 @@ def allocate_pending_name(record: MatchRecord, pending_dir: Path) -> str:
     Returns:
         The filename to write to.
     """
-    stem = f"{record.date}_{slugify_filename(record.opponent)}"
+    # Both parts slugified: the date is free text from a form too, and a
+    # "../" in it must not steer the file out of pending_dir.
+    stem = f"{slugify_filename(record.date)}_{slugify_filename(record.opponent)}"
     names = _source_names(record)
     suffix = 1
     while True:
@@ -111,8 +115,56 @@ def save_pending(record: MatchRecord, pending_dir: Path) -> Path:
     if not record.pending_name:
         record.pending_name = allocate_pending_name(record, pending_dir)
     path = pending_dir / record.pending_name
-    path.write_text(json.dumps(record.to_dict(), indent=2), encoding="utf-8")
+    # Written whole to a temporary file and swapped in, so a crash or a
+    # concurrent reader never sees half a file (the review state of a
+    # whole match lives in it).
+    temporary = path.with_name(f"{path.name}.{os.getpid()}.{threading.get_ident()}.tmp")
+    try:
+        temporary.write_text(json.dumps(record.to_dict(), indent=2), encoding="utf-8")
+        os.replace(temporary, path)
+    finally:
+        if temporary.exists():
+            temporary.unlink()
     return path
+
+
+_locks_guard = threading.Lock()
+_locks: dict[str, threading.RLock] = {}
+
+
+def pending_lock(path: Path) -> threading.RLock:
+    """The lock guarding every read-modify-write of one pending JSON file.
+
+    Several writers can work on the same staged match at once in the web
+    app: a footage check or a suggestion run on a background thread while
+    the reviewer confirms points. Each of them loads the record, changes it
+    and saves it whole, so without a shared lock the slower one saves a
+    stale copy over the other's work - a human confirmation overwritten by
+    the sheet's guess. Process-local, like the web app's job registry.
+
+    Args:
+        path: The pending JSON file.
+
+    Returns:
+        A re-entrant lock, the same object for every caller naming the
+        same file.
+    """
+    key = os.path.normcase(str(Path(path).resolve()))
+    with _locks_guard:
+        return _locks.setdefault(key, threading.RLock())
+
+
+def point_key(set_number: int, point) -> tuple[int, int, int]:
+    """Identifies a point within its record: (set, game, point number).
+
+    Args:
+        set_number: The point's set number.
+        point: The PointRecord.
+
+    Returns:
+        The key used to find the same point in a fresh copy of the record.
+    """
+    return (set_number, point.game_number, point.point_number)
 
 
 def find_pending_path(date: str, opponent: str, pending_dir: Path) -> Path | None:
@@ -145,15 +197,120 @@ def load_pending(path: Path) -> MatchRecord:
 
     Returns:
         The reconstructed MatchRecord.
+
+    Raises:
+        ValueError: If the file is not valid JSON or not shaped like a
+            staged match (json.JSONDecodeError is a ValueError too).
+        OSError: If the file cannot be read.
     """
     data = json.loads(path.read_text(encoding="utf-8"))
-    record = MatchRecord.from_dict(data)
+    try:
+        record = MatchRecord.from_dict(data)
+    except (TypeError, AttributeError, KeyError) as exc:
+        # Valid JSON that is not a staged match (a job file, a hand-edited
+        # record with a typo'd key): one kind of error for every caller.
+        raise ValueError(f"{path.name} is not a staged match: {exc}") from exc
     # Records staged before pending_name existed carry no name; adopt the
     # file they actually came from, so saving one back cannot allocate a
     # fresh suffixed copy of itself.
     if not record.pending_name:
         record.pending_name = path.name
     return record
+
+
+class ReviewInProgressError(ValueError):
+    """Raised when staging would overwrite a match someone has reviewed.
+
+    Re-staging the same export lands on the same pending file (see
+    allocate_pending_name). That is right for a fresh file, and wrong for
+    one carrying human confirmations or already loaded into SQL: the
+    re-stage would silently reset every decision to the guesses.
+    """
+
+
+def review_progress(record: MatchRecord) -> str | None:
+    """Says what re-staging this record's file would throw away, if anything.
+
+    Args:
+        record: The staged record currently on disk.
+
+    Returns:
+        A sentence for the user, or None when nothing would be lost.
+    """
+    if record.loaded_match_id is not None:
+        return (
+            f"This match is already loaded into your stats (match {record.loaded_match_id})."
+        )
+    decided = 0
+    for set_record in record.sets:
+        for point in set_record.points:
+            # Reconstructed and tracked points always start flagged, so a
+            # cleared one was cleared by somebody, even without a name on it.
+            cleared = point.source_point_number is not None and not point.needs_review
+            if (
+                point.confirmed_by is not None
+                or point.resolved_point_end_type is not None
+                or cleared
+            ):
+                decided += 1
+    if decided:
+        return (
+            f"This match is already staged with {decided} point(s) reviewed; staging it "
+            "again would reset them to the tracker's guesses."
+        )
+    return None
+
+
+def find_loaded_pending(match_id: int, pending_dir: Path) -> MatchRecord | None:
+    """Finds the staged record that became a given `match` row.
+
+    Args:
+        match_id: The match row's id.
+        pending_dir: Where staged matches live.
+
+    Returns:
+        The record whose loaded_match_id is match_id, or None (a match
+        finalized before loaded_match_id existed, or whose file is gone).
+    """
+    for record in _staged_records(pending_dir):
+        if record.loaded_match_id == match_id:
+            return record
+    return None
+
+
+def claimed_match_ids(pending_dir: Path, *, excluding: str | None = None) -> set[int]:
+    """The `match` rows other staged files say they became.
+
+    Args:
+        pending_dir: Where staged matches live.
+        excluding: A pending filename to leave out (the record asking).
+
+    Returns:
+        Every loaded_match_id recorded in pending_dir, except excluding's.
+    """
+    return {
+        record.loaded_match_id
+        for record in _staged_records(pending_dir)
+        if record.loaded_match_id is not None and record.pending_name != excluding
+    }
+
+
+def _staged_records(pending_dir: Path):
+    """Yields every readable staged record directly inside pending_dir.
+
+    Args:
+        pending_dir: Where staged matches live.
+
+    Yields:
+        Each record that loads; unreadable files are skipped.
+    """
+    if not pending_dir.is_dir():
+        return
+    for path in sorted(pending_dir.glob("*.json")):
+        try:
+            yield load_pending(path)
+        except (OSError, ValueError):
+            continue
 
 
 class ConfirmationError(ValueError):
@@ -206,15 +363,13 @@ def confirm_point(
     Raises:
         ConfirmationError: If point_end_type isn't a valid value, if it's
             inconsistent with point_won (mirrors the point table's own
-            CHECK constraint), or if no point matches the given
-            set/game/point numbers.
+            CHECK constraint) or with who served the point, or if no
+            point matches the given set/game/point numbers.
     """
-    if point_end_type not in VALID_END_TYPES:
+    if not isinstance(point_end_type, str) or point_end_type not in VALID_END_TYPES:
         raise ConfirmationError(f"not a valid point_end_type: {point_end_type!r}")
-    if point_end_type in WINNING_END_TYPES and not point_won:
-        raise ConfirmationError(f"{point_end_type!r} requires point_won=true, got false")
-    if point_end_type in LOSING_END_TYPES and point_won:
-        raise ConfirmationError(f"{point_end_type!r} requires point_won=false, got true")
+    if not isinstance(point_won, bool) or not isinstance(net_approach, bool):
+        raise ConfirmationError("point_won and net_approach must be true or false")
 
     for set_record in record.sets:
         if set_record.set_number != set_number:
@@ -222,16 +377,86 @@ def confirm_point(
         for point in set_record.points:
             if point.game_number != game_number or point.point_number != point_number:
                 continue
-            point.point_end_type = point_end_type
-            point.point_won = point_won
-            point.net_approach = net_approach
-            point.needs_review = False
+            apply_outcome(point, point_end_type, point_won, net_approach)
             point.confirmed_by = "human"
             return record
 
     raise ConfirmationError(
         f"no point at set {set_number} game {game_number} point {point_number}"
     )
+
+
+# Endings that only the server's or only the receiver's side can have, in
+# the tracked player's vocabulary (an opponent's ace is our return_error).
+SERVING_ONLY_END_TYPES = frozenset({"ace", "double_fault"})
+RECEIVING_ONLY_END_TYPES = frozenset({"return_winner", "return_error"})
+
+
+def check_outcome(point, point_end_type: str, point_won: bool) -> None:
+    """Refuses an outcome that contradicts itself or the point's server.
+
+    Args:
+        point: The PointRecord the outcome is for.
+        point_end_type: The proposed ending.
+        point_won: The proposed winner (True: the tracked player).
+
+    Raises:
+        ConfirmationError: If the pair breaks the point table's CHECK, or
+            the ending cannot happen on this side of the serve.
+    """
+    if point_end_type not in VALID_END_TYPES:
+        raise ConfirmationError(f"not a valid point_end_type: {point_end_type!r}")
+    if point_end_type in WINNING_END_TYPES and not point_won:
+        raise ConfirmationError(f"{point_end_type!r} requires point_won=true, got false")
+    if point_end_type in LOSING_END_TYPES and point_won:
+        raise ConfirmationError(f"{point_end_type!r} requires point_won=false, got true")
+    if point_end_type in SERVING_ONLY_END_TYPES and not point.is_serving:
+        raise ConfirmationError(
+            f"{point_end_type!r} is a server's ending, but the opponent served this point "
+            "(an opponent's ace is a return_error, their double fault a return_winner)"
+        )
+    if point_end_type in RECEIVING_ONLY_END_TYPES and point.is_serving:
+        raise ConfirmationError(
+            f"{point_end_type!r} is a receiver's ending, but you served this point"
+        )
+
+
+def apply_outcome(point, point_end_type: str, point_won: bool, net_approach: bool) -> None:
+    """Writes a reviewed outcome onto a point and keeps its serve facts in step.
+
+    The serve facts reach SQL with the point, so they must not contradict
+    the reviewed ending: a double fault missed both serves; any other
+    ending after a missed first serve means the second serve was in; an
+    ace was the live serve landing in. A first serve that is not known
+    stays unknown - nothing here invents it. Any parse of an older
+    review answer is cleared, so it cannot be applied over this later
+    decision.
+
+    Args:
+        point: The PointRecord to update in place.
+        point_end_type: The reviewed ending.
+        point_won: The reviewed winner.
+        net_approach: Whether the tracked player came to the net.
+
+    Raises:
+        ConfirmationError: See check_outcome.
+    """
+    check_outcome(point, point_end_type, point_won)
+    point.point_end_type = point_end_type
+    point.point_won = point_won
+    point.net_approach = net_approach
+    point.needs_review = False
+    if point_end_type == "double_fault":
+        point.first_serve_in = False
+        point.second_serve_in = False
+    elif point.first_serve_in is False:
+        point.second_serve_in = True
+    elif point.first_serve_in is True:
+        point.second_serve_in = None
+    point.resolved_point_end_type = None
+    point.resolved_point_won = None
+    point.resolved_net_approach = None
+    point.resolution_reasoning = None
 
 
 def unresolved_flags(record: MatchRecord) -> list[str]:
@@ -272,34 +497,106 @@ def unresolved_flags(record: MatchRecord) -> list[str]:
 
 
 def retally_sets(record: MatchRecord) -> MatchRecord:
-    """Counts a tracked match's games again from its points.
+    """Rebuilds what review changed: games, sets and their tallies.
 
-    Only for a match staged by the independent tracker, whose
-    `tracking["score"]` block says how each set's tally was obtained. A
-    set staged from "known_winners" counted only the games whose winner
-    the tracker knew; once every point has a winner (a person chose the
-    rest in review) the tally is counted from the points: a game goes to
-    whoever won more of its points, the last point deciding a tie. A
-    set whose tally the user entered is left as entered. A SwingVision
-    import is returned untouched.
+    Review settles who won each point, but games, sets and the set rows
+    were first built from the guesses. Left alone, SQL would keep set rows
+    and game numbers that contradict the reviewed points (every point
+    confirmed lost, set row 6-0 won). So at finalize:
+
+    - A SwingVision Shots reconstruction (every point traceable to its
+      shots, no tracking block) keeps its games from the changes of
+      server, with the reviewer's "Games & sets" decisions applied
+      (`games_review.rebuild`): each game goes to its reviewed winner or
+      the reviewer's decision, game and point numbers, tiebreak marks and
+      every set row follow, and points marked not played are left out.
+    - A tracked match keeps its games (they come from the serving
+      pattern, not from winners); a set whose tally the user entered is
+      left as entered, and any other set is counted from its finished
+      games - a game cut off before it finished counts for nobody.
+    - A direct (Pro) parse is returned untouched.
 
     Args:
         record: The match, every point's winner known.
 
     Returns:
-        The same record, its tracked sets' games recounted in place.
+        The same record, updated in place.
+    """
+    if record.tracking is not None:
+        return _retally_tracked(record)
+    # Imported here: games_review is only needed for a reconstruction.
+    from . import games_review
+
+    return games_review.rebuild(record)
+
+
+def _finished_game_winner(points: list, ad_scoring: bool) -> bool | None:
+    """Who won a game, if its points make a finished game by the rules.
+
+    Args:
+        points: The game's points in order.
+        ad_scoring: Advantage (two clear) or no-ad scoring.
+
+    Returns:
+        True/False for the tracked player winning/losing it; None if the
+        game is unfinished, or runs on past its end.
+    """
+    tiebreak = bool(points) and all(point.is_tiebreak_game for point in points)
+    target = 7 if tiebreak else 4
+    mine = theirs = 0
+    for index, point in enumerate(points):
+        if point.point_won:
+            mine += 1
+        else:
+            theirs += 1
+        if max(mine, theirs) >= target and (
+            abs(mine - theirs) >= 2 or (not ad_scoring and not tiebreak)
+        ):
+            return mine > theirs if index == len(points) - 1 else None
+    return None
+
+
+def _retally_tracked(record: MatchRecord) -> MatchRecord:
+    """Counts a tracked match's set tallies again from its games.
+
+    A tracked game is bounded by the serving pattern, so a game followed by
+    another one did end, even if the tracker missed some of its points: it
+    goes to whoever won more of its points, the last point deciding a tie.
+    Only the very last game of the match can have been cut off by the end
+    of the recording, so it counts only if its points finish it by the
+    rules.
+
+    Args:
+        record: A tracker-staged record, every point's winner known.
+
+    Returns:
+        The same record, its non-entered set tallies recounted in place.
     """
     described = ((record.tracking or {}).get("score") or {}).get("sets") or []
-    for set_record, how in zip(record.sets, described):
+    stated = ((record.tracking or {}).get("scoring") or {}).get("ad_scoring", True)
+    ad_scoring = bool(record.ad_scoring) and bool(stated)
+    for index, set_record in enumerate(record.sets):
+        # Every set is considered, not only those the score block lists: a
+        # shorter block used to leave the later sets' tallies untouched.
+        how = described[index] if index < len(described) else {}
         if how.get("source") == "entered":
             continue
         games: dict[int, list] = {}
         for point in set_record.points:
             games.setdefault(point.game_number, []).append(point)
-        won = 0
-        for points in games.values():
-            mine = sum(bool(point.point_won) for point in points)
-            theirs = len(points) - mine
-            won += mine > theirs or (mine == theirs and bool(points[-1].point_won))
-        set_record.games_won, set_record.games_lost = won, len(games) - won
+        last_set = index == len(record.sets) - 1
+        won = lost = 0
+        ordered = list(games.values())
+        for position, game_points in enumerate(ordered):
+            if last_set and position == len(ordered) - 1:
+                winner = _finished_game_winner(game_points, ad_scoring)
+            else:
+                mine = sum(bool(point.point_won) for point in game_points)
+                theirs = len(game_points) - mine
+                winner = mine > theirs or (mine == theirs and bool(game_points[-1].point_won))
+            if winner is True:
+                won += 1
+            elif winner is False:
+                lost += 1
+        set_record.games_won, set_record.games_lost = won, lost
     return record

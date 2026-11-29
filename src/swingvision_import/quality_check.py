@@ -29,11 +29,30 @@ def check_score_against_sets_sheet(
 
     Returns:
         One note per set_number present in both sides whose games_won/
-        games_lost disagree. Empty if every matched set agrees, or if
-        raw_sets has no row for a given set_number to compare against.
+        games_lost disagree, plus one when the reconstruction has a
+        different number of sets than the sheet (a trailing "set" the
+        sheet never had is exactly what the per-set comparison cannot
+        see). Empty if everything agrees or raw_sets is empty.
     """
     raw_by_set_number = {raw.set_number: raw for raw in raw_sets}
     notes = []
+    if raw_sets and len(sets) != len(raw_by_set_number):
+        extra = sorted(
+            set_record.set_number
+            for set_record in sets
+            if set_record.set_number not in raw_by_set_number
+        )
+        notes.append(
+            f"The reconstruction has {len(sets)} set(s) but the Sets sheet has "
+            f"{len(raw_by_set_number)}"
+            + (
+                f"; set(s) {extra} exist only in the reconstruction (likely its game/set "
+                "replay drifting from guessed winners - recounted from the reviewed points "
+                "at finalize)."
+                if extra
+                else "."
+            )
+        )
     for set_record in sets:
         raw = raw_by_set_number.get(set_record.set_number)
         if raw is None:

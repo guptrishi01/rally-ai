@@ -60,14 +60,35 @@ def _serve_chart(stats: MatchStats) -> str:
     )
 
 
+def _figure(value: float | None, suffix: str = "") -> str:
+    """Formats a stat for a tile; a figure with no data reads as a dash.
+
+    Args:
+        value: The stat, or None when its denominator was 0.
+        suffix: Appended to a real value (e.g. "%").
+
+    Returns:
+        The tile text.
+    """
+    return "-" if value is None else f"{value:g}{suffix}"
+
+
 def _stat_tiles(stats: MatchStats) -> list[str]:
+    outcomes = stats.point_outcomes
+    ratio = (
+        "no UEs"
+        if outcomes.winner_to_ue_ratio is None and outcomes.winners
+        else _figure(outcomes.winner_to_ue_ratio)
+    )
     return [
-        charts.stat_tile("First serve %", f"{stats.serving.first_serve_pct:g}%"),
-        charts.stat_tile("Service hold %", f"{stats.serving.service_hold_pct:g}%"),
-        charts.stat_tile("Return win %", f"{stats.receiving.return_win_pct:g}%"),
-        charts.stat_tile("Break point %", f"{stats.receiving.break_point_conversion_pct:g}%"),
-        charts.stat_tile("Winner : UE", f"{stats.point_outcomes.winner_to_ue_ratio:g}"),
-        charts.stat_tile("Points won %", f"{stats.point_outcomes.points_won_pct:g}%"),
+        charts.stat_tile("First serve %", _figure(stats.serving.first_serve_pct, "%")),
+        charts.stat_tile("Service hold %", _figure(stats.serving.service_hold_pct, "%")),
+        charts.stat_tile("Return win %", _figure(stats.receiving.return_win_pct, "%")),
+        charts.stat_tile(
+            "Break point %", _figure(stats.receiving.break_point_conversion_pct, "%")
+        ),
+        charts.stat_tile("Winner : UE", ratio),
+        charts.stat_tile("Points won %", _figure(outcomes.points_won_pct, "%")),
     ]
 
 
@@ -87,7 +108,7 @@ def render_match_report(
     template = _env.get_template("match_report.html.jinja")
 
     net_meter_html = None
-    if match_stats.net.net_approaches:
+    if match_stats.net.net_approaches and match_stats.net.net_success_pct is not None:
         net_meter_html = charts.meter(
             "net-success", "Net Success Rate", match_stats.net.net_success_pct
         )
@@ -158,10 +179,22 @@ def render_history_report(matches: list[MatchStats]) -> str:
     """
     template = _env.get_template("history_report.html.jinja")
 
-    fs_points = [charts.LinePoint(m.date, m.serving.first_serve_pct) for m in matches]
-    ue_points = [charts.LinePoint(m.date, m.point_outcomes.winner_to_ue_ratio) for m in matches]
+    # A match with no data for a figure is left off that line rather than
+    # plotted at 0.
+    fs_points = [
+        charts.LinePoint(m.date, m.serving.first_serve_pct)
+        for m in matches
+        if m.serving.first_serve_pct is not None
+    ]
+    ue_points = [
+        charts.LinePoint(m.date, m.point_outcomes.winner_to_ue_ratio)
+        for m in matches
+        if m.point_outcomes.winner_to_ue_ratio is not None
+    ]
     bp_points = [
-        charts.LinePoint(m.date, m.receiving.break_point_conversion_pct) for m in matches
+        charts.LinePoint(m.date, m.receiving.break_point_conversion_pct)
+        for m in matches
+        if m.receiving.break_point_conversion_pct is not None
     ]
     win_loss_entries = [
         charts.StatusEntry(f"{m.date} vs. {m.opponent}", m.result == "W") for m in matches

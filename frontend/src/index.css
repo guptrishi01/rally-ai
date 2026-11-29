@@ -1,4 +1,7 @@
 @import 'tailwindcss';
+/* Scan all of src/ explicitly: the phone page (vite.mobile.config.ts) builds
+   from frontend/mobile/, where automatic detection would miss src/. */
+@source '.';
 
 /* ---------------------------------------------------------------------------
    Rally AI design system - warm paper, editorial serif, hairline rules,

@@ -81,6 +81,7 @@ SERVE_ORDER = "serve_order"
 ENDS = "ends"
 ENTERED_SCORE = "entered_score"
 SET_ILLEGAL = "set_illegal"
+SET_ENDS = "set_ends"
 NO_SERVER = "no_server"
 
 _TIEBREAK_PROBE = 4
@@ -148,10 +149,29 @@ def parse_score(text: str | None) -> tuple[EnteredSet, ...]:
             f"cannot read the score {text.strip()!r}: write each set as 6-4, or 7-6(2) with "
             "the tiebreak loser's points in brackets, the host's games first."
         )
-    return tuple(
+    sets = tuple(
         EnteredSet(int(host), int(guest), int(tiebreak) if tiebreak else None)
         for host, guest, tiebreak in _SCORE.findall(text)
     )
+    for one in sets:
+        high, low = max(one.host, one.guest), min(one.host, one.guest)
+        # A match tiebreak is written in points: first to 10 (10-8, 10-3),
+        # or two clear beyond it (12-10).
+        match_tiebreak = one.tiebreak is None and (
+            (high == 10 and high - low >= 2) or (high > 10 and high - low == 2)
+        )
+        if high > 7 and not match_tiebreak:
+            raise ValueError(
+                f"cannot read the score {text.strip()!r}: no set has {one.host}-{one.guest} "
+                "games (a set ends by 7 games; a match tiebreak is written in points, "
+                "e.g. 10-8)."
+            )
+        if one.tiebreak is not None and (high, low) != (7, 6):
+            raise ValueError(
+                f"cannot read the score {text.strip()!r}: only a 7-6 set has a tiebreak score "
+                f"in brackets, not {one.host}-{one.guest}."
+            )
+    return sets
 
 
 # --------------------------------------------------------------------------
@@ -598,6 +618,29 @@ def _is_match_tiebreak(entered: EnteredSet, scoring: ScoringConfig) -> bool:
     return entered.games == 1 or max(entered.host, entered.guest) >= scoring.match_tiebreak_points
 
 
+def _spans(set_starts: Sequence[int], total: int, games: Sequence[Game]) -> list[SetSpan]:
+    """Turns the set starts found while reading the games into set spans.
+
+    Args:
+        set_starts: Game index where each set begins, first one 0.
+        total: Number of games.
+        games: The games, to tell a set ended by a tiebreak.
+
+    Returns:
+        One span per set; a span is complete when the next set's start is
+        known to follow it (or it ends in a tiebreak).
+    """
+    if total == 0:
+        return []
+    starts = sorted(set(start for start in set_starts if start < total)) or [0]
+    spans = []
+    for index, first in enumerate(starts):
+        stop = starts[index + 1] if index + 1 < len(starts) else total
+        complete = index + 1 < len(starts) or (stop > first and games[stop - 1].tiebreak)
+        spans.append(SetSpan(first, stop, complete))
+    return spans
+
+
 def _sets(games: Sequence[Game]) -> list[SetSpan]:
     """Splits the games into sets where a tiebreak ends one."""
     spans = []
@@ -697,6 +740,16 @@ def build_structure(
     servers: dict[int, tuple[str, str | None]] = {}
     set_games = sets_done = 0
     six_all = None if scoring.tiebreak_at is None else 2 * scoring.tiebreak_at
+    # Where each set begins (game index), and whether the start of the set
+    # being played now is known. It is known at the start of the match,
+    # after a tiebreak, and where the entered score ends a set; otherwise
+    # (no score entered, no tiebreak) the rules cannot say where a set
+    # ended - games carry no winners here - so the count of games in the
+    # current set is not known either.
+    set_starts = [0]
+    from_entered: set[int] = set()
+    start_known = True
+    unknown_ends = False
     at = 0
     while at < len(points):
         point = points[at]
@@ -713,13 +766,24 @@ def build_structure(
             games.append(Game((point.key,), None, point.end, trusted=False, problem="no server"))
             at += 1
             continue
-        deciding = scoring.match_tiebreak and sets_done == scoring.best_of - 1 and not set_games
+        deciding = (
+            scoring.match_tiebreak
+            and start_known
+            and sets_done == scoring.best_of - 1
+            and not set_games
+        )
+        # With the set's start unknown, a tiebreak can begin at any count
+        # that is twelve games after some possible set end: twelve itself,
+        # or eighteen and over (an earlier set takes six games at least).
+        plausible = six_all is not None and (
+            set_games == six_all or (not start_known and set_games >= six_all + 6)
+        )
         target = 0
         if deciding and _fits_tiebreak(points, at):
             target = scoring.match_tiebreak_points
-        elif set_games == six_all and _fits_tiebreak(points, at):
+        elif plausible and _fits_tiebreak(points, at):
             target = scoring.tiebreak_points
-        elif set_games == six_all:
+        elif set_games == six_all and start_known:
             findings.append(
                 Finding(
                     NOT_A_TIEBREAK,
@@ -732,13 +796,25 @@ def build_structure(
                 )
             )
         if target:
-            stated = entered[sets_done] if sets_done < len(entered) else None
+            if not start_known and target == scoring.tiebreak_points:
+                # Twelve games precede a set's tiebreak, so this set began
+                # twelve games ago - which is where the one before it ended.
+                begins = len(games) - six_all
+                if begins > set_starts[-1]:
+                    # Two sets take twelve games at least: a longer stretch
+                    # before this one holds a set end nothing here can place.
+                    unknown_ends = unknown_ends or begins - set_starts[-1] >= six_all
+                    set_starts.append(begins)
+                    sets_done += 1
+            stated = entered[sets_done] if start_known and sets_done < len(entered) else None
             at, keys, extra = _take_tiebreak(
                 points, at, target, tiebreak_length(stated, target)
             )
             dropped.update(extra)
             games.append(Game(tuple(keys), point.server, point.end, True, target))
             set_games, sets_done = 0, sets_done + 1
+            set_starts.append(len(games))
+            start_known = True
             continue
         run = [point]
         stop = at + 1
@@ -749,7 +825,23 @@ def build_structure(
                 stop += 1
                 continue
             twelfth = six_all is not None and set_games == six_all - 1
-            starts_tiebreak = twelfth and _fits_tiebreak(points, stop)
+            # This game ends the set by the entered score, and a match
+            # tiebreak is what comes next.
+            before_match_tiebreak = (
+                scoring.match_tiebreak
+                and start_known
+                and sets_done == scoring.best_of - 2
+                and sets_done < len(entered)
+                and set_games + 1 == entered[sets_done].games
+            )
+            # With the set's start unknown, the next game may be a late
+            # six-all too (see `plausible` above).
+            late = (
+                not start_known and six_all is not None and set_games + 1 >= six_all + 6
+            )
+            starts_tiebreak = (twelfth or before_match_tiebreak or late) and _fits_tiebreak(
+                points, stop
+            )
             if stop + 1 < len(points) and _same(points[stop + 1], point) and not starts_tiebreak:
                 kind, why = _stray(run[-1], nxt, points[stop + 1])
                 if kind == DROPPED:
@@ -790,6 +882,20 @@ def build_structure(
         findings.extend(found)
         set_games += 1
         at = stop
+        if start_known and sets_done < len(entered):
+            # The entered score says how many games this set had; a set
+            # that is not decided by a tiebreak ends on its last one.
+            one = entered[sets_done]
+            ends_in_tiebreak = six_all is not None and one.games == six_all + 1
+            if not _is_match_tiebreak(one, scoring) and not ends_in_tiebreak:
+                if set_games == one.games:
+                    set_games, sets_done = 0, sets_done + 1
+                    set_starts.append(len(games))
+                    from_entered.add(len(games))
+        elif start_known and set_games >= 6:
+            # Past six games with no score to say otherwise, the set may
+            # have ended on any of them: from here its count is unknown.
+            start_known = False
     spans = _fit_entered(games, entered, scoring) if entered else None
     used = spans is not None
     if entered and not used:
@@ -810,7 +916,29 @@ def build_structure(
                 "in review shows where a server served twice running or a game is short.",
             )
         )
-    spans = spans if used else _sets(games)
+    if not start_known and six_all is not None and len(games) - set_starts[-1] >= six_all:
+        unknown_ends = True
+    if not used:
+        # An entered score that does not fit the games found is not used,
+        # here either: only the set ends the serving pattern itself showed.
+        kept = [start for start in set_starts if start not in from_entered]
+        spans = _spans(kept, len(games), games)
+        if entered and any(
+            span.stop - span.first >= (six_all or 12) and not games[span.stop - 1].tiebreak
+            for span in spans
+        ):
+            unknown_ends = True
+    if unknown_ends:
+        findings.append(
+            Finding(
+                SET_ENDS,
+                (),
+                "UNDETERMINED - where the sets end: with no final score entered, a set "
+                "that is not decided by a tiebreak has nothing in the serving pattern to "
+                "mark its end (that needs who won each game). Sets were split only at "
+                "tiebreaks. What would resolve it: entering the final score.",
+            )
+        )
     for game in games:
         length = len(game.keys)
         if game.tiebreak or not game.trusted:

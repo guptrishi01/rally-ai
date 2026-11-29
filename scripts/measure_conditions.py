@@ -127,6 +127,9 @@ def build(args: argparse.Namespace) -> int:
         "width": info.width,
         "height": info.height,
     }
+    # Its frame rate, so footage recorded at a much lower one can be named.
+    if getattr(info, "nominal_fps", None):
+        identity["nominal_fps"] = info.nominal_fps
     tracking = None
     if args.tracking_baseline:
         tracking = json.loads(Path(args.tracking_baseline).read_text(encoding="utf-8"))

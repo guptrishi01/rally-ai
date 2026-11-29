@@ -112,15 +112,16 @@ def test_starting_saves_the_footage_and_launches_the_cli(client, launcher, webap
     assert _media_files(webapp_config) == ["2026-08-21_Alex/Match_Day.MP4"]
     argv, log_path = launcher.launches[0]
     video = webapp_config.media_dir / "2026-08-21_Alex" / "Match_Day.MP4"
+    # --flag=value throughout, so a value starting with "-" stays a value.
     assert argv == [
         str(video),
-        "--host", "Rishi", "--guest", "Alex B", "--host-starts", "far",
-        "--host-hand", "left", "--guest-hand", "right", "--result", "W",
-        "--date", "2026-08-21", "--opponent", "Alex",
-        "--pending-dir", str(import_config.pending_dir),
-        "--player-appearance", "grey shirt", "--energy-rating", "4",
-        "--reviewer-note", "cut at 3-2",
-        "--first-server", "1=me", "--first-server", "2=opponent",
+        "--host=Rishi", "--guest=Alex B", "--host-starts=far",
+        "--host-hand=left", "--guest-hand=right", "--result=W",
+        "--date=2026-08-21", "--opponent=Alex",
+        f"--pending-dir={import_config.pending_dir}",
+        "--player-appearance=grey shirt", "--energy-rating=4",
+        "--reviewer-note=cut at 3-2",
+        "--first-server=1=me", "--first-server=2=opponent",
     ]
     assert log_path == import_config.pending_dir / "tracking_work" / "2026-08-21_Alex.log"
     assert "tracking launch 1" in log_path.read_text("utf-8")
@@ -130,7 +131,7 @@ def test_starting_saves_the_footage_and_launches_the_cli(client, launcher, webap
 def test_the_final_score_and_the_scoring_format_reach_the_cli(client, launcher):
     assert _start(client, final_score=" 7-6(2), 6-2 ", no_ad="on").status_code == 202
     argv = launcher.launches[0][0]
-    assert argv[-3:] == ["--score", "7-6(2), 6-2", "--no-ad"]
+    assert argv[-2:] == ["--score=7-6(2), 6-2", "--no-ad"]
 
 
 def test_a_final_score_that_cannot_be_read_is_refused_before_anything_is_written(
@@ -145,7 +146,7 @@ def test_a_final_score_that_cannot_be_read_is_refused_before_anything_is_written
 def test_the_guest_defaults_to_the_opponent(client, launcher):
     assert _start(client, guest_name="").status_code == 202
     argv = launcher.launches[0][0]
-    assert argv[argv.index("--guest") + 1] == "Alex"
+    assert "--guest=Alex" in argv
 
 
 @pytest.mark.parametrize(
@@ -472,4 +473,4 @@ def test_a_point_with_no_winner_reaches_the_review_modal_with_its_suggestion(
             "point_number": point.point_number, "point_end_type": "winner",
             "point_won": True, "net_approach": False}
     confirmed = client.post(f"/api/pending/{STAGED}/confirm-point", json=body)
-    assert confirmed.get_json() == {"flags_remaining": 0}
+    assert confirmed.get_json() == {"flags_remaining": 0, "games_remaining": 0}

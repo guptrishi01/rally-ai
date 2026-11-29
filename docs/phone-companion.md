@@ -1,7 +1,11 @@
 # Phone companion — architecture
 
-Status: **design agreed, not yet built.** Written 2026-11-14. Tests come
-next, then code.
+Status (2026-11-27): **phase 1 built** (pairing store, token-gated
+submissions API with resumable chunked uploads, `--lan`, `_stage_match()`
+shared with the web form) and **the pairing + upload half of phase 2
+built** - see "What is built" at the end. Not built: the offline
+metadata-only queue as a separate step, transcode/overlay crop (phase 3),
+the progress dashboard and streak (phase 4). Written 2026-11-14.
 
 ## The problem
 
@@ -219,3 +223,69 @@ Each phase is useful on its own and testable before the next begins.
   submit offline, show queued, reconcile when reachable.
 - **Footage**: that the cropped frame excludes the label region, asserted on
   a real frame rather than by construction.
+
+## What is built (2026-11-27): pairing by QR, and the phone page
+
+**On the laptop** - Overview's *Add a match from your phone* panel
+(`frontend/src/components/PhoneCompanion.tsx`):
+
+- *Pair a phone* mints a single-use code and shows it as text (`4821 0937`),
+  with a live expiry countdown and a QR code. The QR is generated on the
+  server by `webapp/qr.py` - a small pure-Python encoder (byte mode, level M,
+  versions 1-10), so the code never goes to a third-party QR service and no
+  package is added. `tests/webapp/test_qr.py` checks it with OpenCV's
+  independent decoder, not against itself.
+- The QR holds `http://<LAN address>:<port>/mobile#code=<code>`. The code is
+  in the **fragment**, which browsers never send to a server, so it stays out
+  of logs and Referer headers. When the computer has several addresses
+  (Windows lists WSL/Hyper-V/VPN adapters), the default-route one is shown
+  first and the others can be picked.
+- It says plainly when `--lan` is off (with the command to run), and warns
+  who else on the Wi-Fi can reach the server.
+- *From your phone* lists submissions with byte progress and state
+  (awaiting files / uploading / ready to process / staged / could not
+  stage), with *Stage now* (the same function as `/complete`), *Review*
+  (opens the review modal), *Drop/Clear*, and the paired phones with
+  *Unpair*. Devices are listed by a hash of their token, never the token.
+
+New routes, all **loopback-only** (`webapp/companion.py`): `POST
+/api/companion/pairing`, `GET /api/companion`, `DELETE
+/api/companion/devices/<id>`, `POST /api/companion/submissions/<id>/stage`,
+`DELETE /api/companion/submissions/<id>`. A paired phone holds a token but
+still cannot mint codes, list or revoke devices, or stage. `WebAppConfig.lan`
+records whether the server was started with `--lan`.
+
+**On the phone** - `/mobile`, built separately by `vite.mobile.config.ts`
+into `frontend/dist/mobile/` (`npm run build` does both):
+
+- Opens from the QR, shows the code, and pairs on one tap (the token is kept
+  in localStorage). Without a camera, the 8-digit code can be typed.
+- The web form's intake fields plus pros/cons/notes, with 16px inputs (no
+  iOS zoom) and segmented controls. The server's `validate_metadata` is the
+  validator: a refusal comes back as its own sentence on the form. What has
+  been typed is kept as a draft across reloads.
+- Picks the SwingVision export from Files and the video from the camera
+  roll. A consent checkbox ("the other player agreed to being recorded")
+  must be ticked before *Upload* is enabled.
+- Uploads in 8 MB chunks. Before sending, it asks the server which byte
+  ranges are missing and sends only those - so a dropped chunk, a phone that
+  slept, and a page the browser discarded all resume the same way. Network
+  failures retry with backoff (1s to 30s) and wake early on `online` or when
+  the page is shown again. A discarded page asks for the same files again
+  (checked by name and size) and carries on; the done screen says how much
+  was already on the laptop. Then it calls `/complete` and shows how many
+  points need review.
+
+**Security, for merging with the LAN gate.** With an app-wide "non-loopback
+requests need a paired token" gate, exactly `companion.is_public_path()` must
+stay open: `/api/pair` and `/mobile`, `/mobile/...` (the page and its own
+assets, which hold no data). The dashboard bundle under `/assets/` is *not*
+needed by the phone and stays gated - that is why the phone page is a
+separate build under its own prefix.
+
+**Known limits, to check on a real phone:** iOS keeps a separate
+localStorage for a page added to the home screen, so pair from the
+home-screen icon if you use one. Screen wake lock needs HTTPS, so on the
+plain-HTTP LAN address the page asks you to keep the screen on. iOS may
+transcode a video picked from Photos (and change its size) before the page
+gets it, which a resumed upload would see as a different file.

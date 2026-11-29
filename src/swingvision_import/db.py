@@ -26,4 +26,25 @@ def get_connection(db_path: Path, schema_path: Path) -> sqlite3.Connection:
     if is_new:
         connection.executescript(schema_path.read_text(encoding="utf-8"))
         connection.commit()
+    else:
+        _add_missing_columns(connection)
     return connection
+
+
+def _add_missing_columns(connection: sqlite3.Connection) -> None:
+    """Brings a database made by an older schema up to date, in place.
+
+    Only additive changes with a safe default live here, so an existing
+    database keeps every row and reads exactly as before.
+
+    Args:
+        connection: An open connection to an existing database.
+    """
+    columns = {row[1] for row in connection.execute("PRAGMA table_info(match)")}
+    if columns and "ad_scoring" not in columns:
+        # Every match stored before the column existed was treated as
+        # advantage scoring; the default keeps it that way.
+        connection.execute(
+            "ALTER TABLE match ADD COLUMN ad_scoring BOOLEAN NOT NULL DEFAULT TRUE"
+        )
+        connection.commit()

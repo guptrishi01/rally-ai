@@ -1,0 +1,86 @@
+/**
+ * Shapes shared by the phone companion's two pages: the laptop's Overview
+ * panel and the phone page at /mobile. They mirror webapp/submissions.py's
+ * Submission.to_dict / SlotState.to_dict and webapp/companion.py's routes.
+ */
+
+export type SubmissionState = 'awaiting_files' | 'uploading' | 'staged' | 'failed'
+
+export interface SlotView {
+  slot: string
+  total_bytes: number
+  received_bytes: number
+  complete: boolean
+  next_offset: number
+  missing_ranges: [number, number][]
+}
+
+export interface SubmissionView {
+  submission_id: string
+  idempotency_key: string
+  metadata: Record<string, string | number>
+  state: SubmissionState
+  created_at: string
+  updated_at: string
+  files: SlotView[]
+  json_filename: string | null
+  error: string | null
+}
+
+/** What the laptop inbox adds on top (webapp/companion.py submission_view). */
+export interface InboxSubmission extends SubmissionView {
+  bytes_total: number
+  bytes_received: number
+  ready: boolean
+}
+
+export interface PairedDevice {
+  id: string
+  name: string
+  paired_at: string
+}
+
+export interface CompanionInbox {
+  lan_enabled: boolean
+  devices: PairedDevice[]
+  submissions: InboxSubmission[]
+}
+
+export interface PairingLink {
+  address: string
+  url: string
+  qr: { size: number; path: string }
+}
+
+export interface PairingCode {
+  code: string
+  expires_at: string
+  ttl_seconds: number
+  lan_enabled: boolean
+  links: PairingLink[]
+}
+
+/** POST /api/submissions/<id>/complete once staged: the record plus _stage_match's payload. */
+export interface StagedSubmission extends SubmissionView {
+  flags?: unknown[]
+  import_notes?: string[]
+  upload_notes?: string[]
+}
+
+/** "4821 0937" - an 8-digit code is easier to read off a screen in two halves. */
+export function spacedCode(code: string): string {
+  return code.length === 8 ? `${code.slice(0, 4)} ${code.slice(4)}` : code
+}
+
+/** 1.2 GB / 340 KB - for file sizes and progress, never for figures that are counted. */
+export function formatBytes(bytes: number): string {
+  if (bytes < 1024) return `${bytes} B`
+  const units = ['KB', 'MB', 'GB']
+  let value = bytes / 1024
+  let unit = 0
+  while (value >= 1024 && unit < units.length - 1) {
+    value /= 1024
+    unit += 1
+  }
+  return `${value >= 100 ? value.toFixed(0) : value.toFixed(1)} ${units[unit]}`
+}

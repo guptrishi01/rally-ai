@@ -14,6 +14,7 @@ any needs_review=True point, exactly as before.
 from __future__ import annotations
 
 import logging
+import sqlite3
 from dataclasses import asdict
 from datetime import date as dates
 from pathlib import Path
@@ -23,8 +24,15 @@ from werkzeug.utils import secure_filename
 
 from ai.config import AICoachConfig
 from ai.journal import generate_journal_feedback
-from scripts.client import get_anthropic_client, get_footage_client
+from scripts.client import footage_backend, get_anthropic_client, get_footage_client
 from shot_map.embeddings import build_shot_embeddings
+from shot_map.landscape import (
+    SIDES,
+    LandscapeConfig,
+    build_landscape,
+    collect,
+    source_fingerprint,
+)
 from shot_map.placement import match_placement
 from stats.queries import (
     all_match_ids,
@@ -33,16 +41,25 @@ from stats.queries import (
     match_stats,
     update_journal_fields,
 )
-from swingvision_import import footage
+from swingvision_import import corrections, footage, games_review
 from swingvision_import.config import ImportConfig
 from swingvision_import.db import get_connection
+from swingvision_import.parse import SwingVisionParser
 from swingvision_import.pipeline import SwingVisionImportPipeline
-from swingvision_import.records import parse_footage_rally_count
-from swingvision_import.review import ConfirmationError, load_pending, unresolved_flags
+from swingvision_import.records import MatchRecord, parse_footage_rally_count
+from swingvision_import.review import (
+    ReviewInProgressError,
+    find_loaded_pending,
+    load_pending,
+    slugify_filename,
+    unresolved_flags,
+)
 from tracking.rules import parse_score
 
+from .companion import register_companion_routes
 from .config import WebAppConfig
 from .jobs import JobRegistry
+from .output_routes import register_output_routes
 from .pairing import PairingStore
 from .submissions import (
     SubmissionConflict,
@@ -84,9 +101,6 @@ _FOOTAGE_OVERRIDES = frozenset(
     {"model", "workers", "frame_width", "end_frames", "source"}
 )
 
-# Footage checks run for minutes, so they run on a thread and the UI
-# polls. Process-local by design - see webapp/jobs.py.
-_footage_jobs = JobRegistry()
 
 
 def _parse_first_server_by_set(form) -> dict[int, str] | None:
@@ -141,8 +155,151 @@ def _parse_match_overrides(form) -> dict[str, object]:
         value = form.get(field)
         if value:
             overrides[field] = value
+    if str(form.get("no_ad") or "").lower() in ("on", "true", "1"):
+        # No-ad changes which points are break points; it has to be stated.
+        overrides["ad_scoring"] = False
     return overrides
 
+
+def _validate_match_fields(fields) -> tuple[str, str, str]:
+    """Checks the three fields every staged match needs, before any write.
+
+    The one rule for both upload front doors (the phone path's
+    validate_metadata applies the same one): a date that is a real ISO
+    date, a non-empty opponent, and a result of W or L. Anything else
+    used to stage - writing files under a path built from the date - and
+    then fail at finalize, after every point had been reviewed.
+
+    Args:
+        fields: Anything with .get() carrying the intake fields.
+
+    Returns:
+        (date, opponent, result), stripped.
+
+    Raises:
+        ValueError: With a sentence for the user, on any bad answer.
+    """
+    date = str(fields.get("date") or "").strip()
+    try:
+        dates.fromisoformat(date)
+    except ValueError as exc:
+        raise ValueError("Give the match date as a date (YYYY-MM-DD).") from exc
+    opponent = str(fields.get("opponent") or "").strip()
+    if not opponent:
+        raise ValueError("Give your opponent's name.")
+    result = str(fields.get("result") or "").strip().upper()
+    if result not in ("W", "L"):
+        raise ValueError("Say whether you won or lost the match (W or L).")
+    return date, opponent, result
+
+
+def _media_folder(record: MatchRecord) -> str:
+    """The media subdirectory a staged match's footage lives in.
+
+    Keyed on the staged file's stem, so a second match against the same
+    opponent on the same day ("..._2.json") keeps its own footage. For the
+    first match the stem equals the old "<date>_<opponent>" name, so
+    footage uploaded before this rule is still found.
+
+    Args:
+        record: The staged record.
+
+    Returns:
+        The folder name under media_dir.
+    """
+    if record.pending_name:
+        return slugify_filename(Path(record.pending_name).stem)
+    return match_slug(record.date, record.opponent)
+
+
+def _strict_int(body: dict, field: str) -> int:
+    """Reads a whole number from a JSON body, refusing anything else.
+
+    Args:
+        body: The request's JSON object.
+        field: The key to read.
+
+    Returns:
+        The integer.
+
+    Raises:
+        ValueError: If the field is missing or not an integer.
+    """
+    value = body.get(field)
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise ValueError(f"{field} must be a whole number.")
+    return value
+
+
+def _strict_bool(body: dict, field: str) -> bool:
+    """Reads a true/false from a JSON body; the text "false" is not True.
+
+    Args:
+        body: The request's JSON object.
+        field: The key to read.
+
+    Returns:
+        The boolean.
+
+    Raises:
+        ValueError: If the field is missing or not a JSON boolean.
+    """
+    value = body.get(field)
+    if not isinstance(value, bool):
+        raise ValueError(f"{field} must be true or false.")
+    return value
+
+
+def _footage_overrides(body: dict) -> dict:
+    """Validates the footage-check settings a request may override.
+
+    Args:
+        body: The request's JSON object.
+
+    Returns:
+        Only the allowed keys, each checked.
+
+    Raises:
+        ValueError: If a value has the wrong type or range.
+    """
+    overrides = {k: v for k, v in body.items() if k in _FOOTAGE_OVERRIDES}
+    for field in ("workers", "frame_width", "end_frames"):
+        if field in overrides:
+            value = overrides[field]
+            if isinstance(value, bool) or not isinstance(value, int) or value < 1:
+                raise ValueError(f"{field} must be a whole number of at least 1.")
+    if overrides.get("workers", 1) > 16:
+        raise ValueError("workers must be at most 16.")
+    if "model" in overrides and not (
+        isinstance(overrides["model"], str) and overrides["model"].strip()
+    ):
+        raise ValueError("model must be a model name.")
+    if "source" in overrides and overrides["source"] not in ("full", "condensed_rallies"):
+        raise ValueError("source must be full or condensed_rallies.")
+    return overrides
+
+
+# Measured per point (CLAUDE.md, 5.10.0): ~2 minutes through the Claude Code
+# CLI, seconds through the API (spread over its concurrent workers).
+_CLI_MINUTES_PER_POINT = 2.0
+_API_MINUTES_PER_POINT = 0.1
+
+
+def _backend_or_none() -> str | None:
+    """The footage backend the next run will use; None if misconfigured.
+
+    Returns:
+        "api", "claude-code", or None when RALLY_AI_FOOTAGE_BACKEND names
+        neither (the run itself would then say why).
+    """
+    try:
+        return footage_backend()
+    except ValueError:
+        return None
+
+
+# Requests from the laptop itself; everything else is the LAN (--lan).
+_LOOPBACK = frozenset({"127.0.0.1", "::1", "localhost", None})
 
 _ENDS = ("near", "far")
 _HANDS = ("right", "left")
@@ -236,6 +393,8 @@ def _track_argv(video: Path, fields: dict, pending_dir: Path) -> list[str]:
     Returns:
         The argument list, after the script's path.
     """
+    # Every value as --flag=value: a name or note starting with "-" must
+    # stay a value, not be read by argparse as another option.
     argv = [str(video)]
     for flag, key in (
         ("--host", "host"),
@@ -247,14 +406,14 @@ def _track_argv(video: Path, fields: dict, pending_dir: Path) -> list[str]:
         ("--date", "date"),
         ("--opponent", "opponent"),
     ):
-        argv += [flag, str(fields[key])]
-    argv += ["--pending-dir", str(pending_dir)]
+        argv.append(f"{flag}={fields[key]}")
+    argv.append(f"--pending-dir={pending_dir}")
     for field, value in fields["extra"].items():
-        argv += [f"--{field.replace('_', '-')}", str(value)]
+        argv.append(f"--{field.replace('_', '-')}={value}")
     for set_number, who in sorted((fields["first_server_by_set"] or {}).items()):
-        argv += ["--first-server", f"{set_number}={who}"]
+        argv.append(f"--first-server={set_number}={who}")
     if fields.get("score"):
-        argv += ["--score", fields["score"]]
+        argv.append(f"--score={fields['score']}")
     if fields.get("no_ad"):
         argv.append("--no-ad")
     return argv
@@ -281,10 +440,17 @@ def create_api_blueprint(
         The configured Blueprint, ready for app.register_blueprint.
     """
     api = Blueprint("api", __name__)
-    submissions = SubmissionStore(webapp_config.submissions_dir)
+    submissions = SubmissionStore(
+        webapp_config.submissions_dir,
+        max_submission_bytes=webapp_config.max_content_length,
+        max_chunk_bytes=webapp_config.max_chunk_bytes,
+    )
     pairings = PairingStore(
         webapp_config.pairing_path, code_ttl_seconds=webapp_config.pairing_code_ttl_seconds
     )
+    # Footage checks run for minutes, so they run on a thread and the UI
+    # polls. One registry per app - see webapp/jobs.py.
+    _footage_jobs = JobRegistry()
     tracking_jobs = (
         TrackingJobs(import_config.pending_dir, tracking_launcher)
         if tracking_launcher is not None
@@ -306,9 +472,31 @@ def create_api_blueprint(
         """
         pending_dir = import_config.pending_dir.resolve()
         json_path = (pending_dir / json_filename).resolve()
-        if pending_dir not in json_path.parents or not json_path.exists():
+        # Direct children only: pending_dir also holds the tracker's work
+        # folders, whose JSON files are not staged matches.
+        if json_path.parent != pending_dir or json_path.suffix != ".json":
+            return None
+        if not json_path.is_file():
             return None
         return json_path
+
+    def _load(json_path: Path):
+        """Loads a staged record for a route, or says why it can't.
+
+        Args:
+            json_path: A path from _resolve_pending_path.
+
+        Returns:
+            (record, None), or (None, an error response for the route).
+        """
+        try:
+            return load_pending(json_path), None
+        except (OSError, ValueError) as exc:
+            logger.warning("Unreadable staged match %s: %s", json_path.name, exc)
+            return None, (
+                jsonify({"error": f"{json_path.name} could not be read as a staged match."}),
+                422,
+            )
 
     @api.get("/overview")
     def overview():
@@ -394,7 +582,11 @@ def create_api_blueprint(
         finally:
             connection.close()
 
-        match_dir = webapp_config.media_dir / match_slug(stats.date, stats.opponent)
+        staged = find_loaded_pending(match_id, import_config.pending_dir)
+        folder = (
+            _media_folder(staged) if staged is not None else match_slug(stats.date, stats.opponent)
+        )
+        match_dir = webapp_config.media_dir / folder
         if not match_dir.is_dir():
             return jsonify({"videos": []})
         videos = sorted(
@@ -409,11 +601,14 @@ def create_api_blueprint(
         raw_ids = request.args.get("match_ids")
         connection = _connection()
         try:
-            match_ids = (
-                [int(x) for x in raw_ids.split(",") if x]
-                if raw_ids
-                else all_match_ids(connection)
-            )
+            try:
+                match_ids = (
+                    [int(x) for x in raw_ids.split(",") if x]
+                    if raw_ids
+                    else all_match_ids(connection)
+                )
+            except ValueError:
+                return jsonify({"error": "match_ids must be whole numbers, comma-separated."}), 400
         finally:
             connection.close()
 
@@ -421,6 +616,45 @@ def create_api_blueprint(
             import_config.db_path, import_config.pending_dir, match_ids
         )
         return jsonify([asdict(p) for p in points])
+
+    landscape_cache: dict[tuple, dict] = {}
+
+    @api.get("/landscape")
+    def landscape():
+        """The point landscape (shot_map.landscape), cached per data version.
+
+        Query: side=all|serve|return, match=<staged file stem>,
+        provisional=1 to also count staged, unconfirmed winners. The cache
+        key includes every staged file's and the database's mtime and size,
+        so new or edited data is never served stale.
+        """
+        side = request.args.get("side", "all")
+        if side not in SIDES:
+            return jsonify({"error": f"side must be one of {', '.join(SIDES)}."}), 400
+        match = request.args.get("match") or None
+        provisional = request.args.get("provisional") in ("1", "true", "yes")
+        key = (
+            source_fingerprint(import_config.pending_dir, import_config.db_path),
+            side,
+            match,
+            provisional,
+        )
+        if key not in landscape_cache:
+            config = LandscapeConfig()
+            found = collect(
+                import_config.pending_dir,
+                import_config.db_path,
+                SwingVisionParser(import_config),
+                config,
+            )
+            if match is not None and match not in {m.key for m in found.matches}:
+                return jsonify({"error": "No staged match with that key."}), 404
+            if len(landscape_cache) >= 16:
+                landscape_cache.clear()
+            landscape_cache[key] = build_landscape(
+                found, config, side=side, match=match, include_unconfirmed=provisional
+            ).to_dict()
+        return jsonify(landscape_cache[key])
 
     @api.get("/matches/<int:match_id>/placement")
     def placement(match_id: int):
@@ -455,18 +689,45 @@ def create_api_blueprint(
             routes return.
 
         Raises:
-            ValueError: If the export can't be parsed or reconstructed;
-                each caller decides what to answer.
+            ReviewInProgressError: If this would overwrite a match that is
+                under review or already loaded - checked before any write.
+            ValueError: If a field is invalid or the export can't be parsed
+                or reconstructed; each caller decides what to answer.
         """
-        date = fields["date"]
-        opponent = fields["opponent"]
-        result = fields["result"]
-        # Parsed before anything is written: a bad number is a form error,
+        # Parsed before anything is written: a bad answer is a form error,
         # and rejecting it after the uploads were saved would leave files
         # on disk belonging to a match that was never staged.
+        date, opponent, result = _validate_match_fields(fields)
         overrides = _parse_match_overrides(fields)
+        replace_reviewed = str(fields.get("replace_reviewed") or "").lower() in ("1", "true", "on")
+        final_score = (fields.get("final_score") or "").strip() or None
+        if final_score is not None:
+            try:
+                parse_score(final_score)
+            except ValueError as exc:
+                raise ValueError(f"Final score: {exc}") from exc
 
         pairing = pair_uploads(xlsx_files, video_files)
+        # Where this match will be staged, decided before any byte is
+        # written: re-uploading a match under review lands on its own file,
+        # and that must be refused rather than reset every confirmation.
+        slug = match_slug(date, opponent)
+        upload_names = [
+            f"{slug}_{secure_filename(part.xlsx.filename or '') or 'match.xlsx'}"
+            for part in pairing.parts
+        ]
+        probe = MatchRecord(
+            date=date,
+            opponent=opponent,
+            result=result,
+            source_file=upload_names[0] if len(upload_names) == 1 else None,
+            source_files=upload_names if len(upload_names) > 1 else None,
+        )
+        pending_name = pipeline.staged_name(probe)
+        probe.pending_name = pending_name
+        pipeline.guard_overwrite(probe, replace_reviewed)
+        folder = Path(pending_name).stem
+
         xlsx_paths = [
             save_uploaded_xlsx(
                 part.xlsx, date=date, opponent=opponent, uploads_dir=webapp_config.uploads_dir
@@ -474,15 +735,22 @@ def create_api_blueprint(
             for part in pairing.parts
         ]
         save_paired_videos(
-            pairing, date=date, opponent=opponent, media_dir=webapp_config.media_dir
+            pairing,
+            date=date,
+            opponent=opponent,
+            media_dir=webapp_config.media_dir,
+            folder=folder,
         )
 
         ingest_kwargs = dict(
             date=date,
             opponent=opponent,
             result=result,
+            pending_name=pending_name,
+            replace_reviewed=replace_reviewed,
             first_server_by_set=_parse_first_server_by_set(fields),
             tracked_identity=fields.get("tracked_identity") or None,
+            final_score=final_score,
             **overrides,
         )
         # Two or more exports are one interrupted recording, not two
@@ -513,6 +781,7 @@ def create_api_blueprint(
             "date": record.date,
             "opponent": record.opponent,
             "flags": unresolved_flags(record),
+            "games_remaining": len(games_review.unresolved(record)),
             "import_notes": record.import_notes,
             "parts": [
                 {
@@ -541,6 +810,8 @@ def create_api_blueprint(
         video_files = [f for f in request.files.getlist("video_files") if f and f.filename]
         try:
             _, payload = _stage_match(xlsx_files, video_files, request.form)
+        except ReviewInProgressError as exc:
+            return jsonify({"error": str(exc), "review_in_progress": True}), 409
         except ValueError as exc:
             return jsonify({"error": str(exc)}), 400
         return jsonify(payload)
@@ -608,6 +879,9 @@ def create_api_blueprint(
                 video=saved[0].name,
             )
         except TrackingJobConflict as exc:  # another request started one meanwhile
+            # Not left behind: nothing will ever track this copy.
+            for path in saved:
+                path.unlink(missing_ok=True)
             return jsonify({"error": str(exc)}), 409
         return jsonify(status), 202
 
@@ -682,6 +956,23 @@ def create_api_blueprint(
             {"token": device.token, "device_name": device.name, "paired_at": device.paired_at}
         )
 
+    @api.delete("/pair")
+    def unpair():
+        """Revokes a paired device's token.
+
+        A device may revoke its own token (the one it sends). From the
+        laptop itself (loopback), any device's token may be revoked by
+        giving it in the body - the way to cut off a lost phone.
+        """
+        body = request.get_json(force=True, silent=True)
+        body = body if isinstance(body, dict) else {}
+        token = _bearer_token()
+        if body.get("token") and request.remote_addr in _LOOPBACK:
+            token = str(body["token"])
+        if not token or not pairings.revoke(token):
+            return jsonify({"error": "No paired device has that token."}), 404
+        return jsonify({"revoked": True})
+
     @api.get("/submissions")
     def list_submissions():
         return jsonify([submission.to_dict() for submission in submissions.list()])
@@ -702,8 +993,13 @@ def create_api_blueprint(
             return jsonify({"error": "Unknown submission."}), 404
         try:
             start, end, total = parse_content_range(request.headers.get("Content-Range"))
+            if (request.content_length or 0) > webapp_config.max_chunk_bytes:
+                raise SubmissionError(
+                    f"A chunk may carry at most {webapp_config.max_chunk_bytes} bytes."
+                )
+            # Streamed to disk as it arrives, never read into memory whole.
             result = submissions.write_chunk(
-                submission_id, slot, start, end, total, request.get_data()
+                submission_id, slot, start, end, total, request.stream
             )
         except SubmissionConflict as exc:
             return jsonify({"error": str(exc)}), 409
@@ -756,6 +1052,15 @@ def create_api_blueprint(
             return jsonify({"error": "Unknown submission."}), 404
         return jsonify({"deleted": submission_id})
 
+    # The laptop's side of the same stores: pairing QR, inbox, stage.
+    register_companion_routes(
+        api,
+        pairings=pairings,
+        submissions=submissions,
+        complete=complete_submission,
+        webapp_config=webapp_config,
+    )
+
     @api.get("/pending")
     def pending_matches():
         """Lists staged matches still waiting on review.
@@ -774,6 +1079,8 @@ def create_api_blueprint(
                 record = load_pending(json_path)
             except (OSError, ValueError):
                 continue  # a half-written or hand-edited file isn't fatal here
+            if record.loaded_match_id is not None:
+                continue  # finalized: it is in the stats now, not waiting on review
             points = [p for set_record in record.sets for p in set_record.points]
             staged.append(
                 {
@@ -781,7 +1088,13 @@ def create_api_blueprint(
                     "date": record.date,
                     "opponent": record.opponent,
                     "total_points": len(points),
-                    "flags_remaining": sum(1 for p in points if p.needs_review),
+                    # The same count finalize() gates on, so "0 left" really
+                    # means it can be finalized.
+                    "flags_remaining": len(unresolved_flags(record)),
+                    # Open "Games & sets" discrepancies: finalize gates on
+                    # these too.
+                    "games_remaining": len(games_review.unresolved(record)),
+                    "loaded": False,
                     "confirmed_by_footage": sum(1 for p in points if p.confirmed_by == "footage"),
                     # Tracked from video rather than imported from an export.
                     "source": "tracker" if record.tracking else "export",
@@ -795,7 +1108,9 @@ def create_api_blueprint(
         if json_path is None:
             return jsonify({"error": "Pending match not found."}), 404
 
-        record = load_pending(json_path)
+        record, failure = _load(json_path)
+        if failure:
+            return failure
         shots_by_point = pipeline.shots_by_point(record) or {}
         match_tracking = None
         point_view = None
@@ -817,6 +1132,19 @@ def create_api_blueprint(
                     if point.source_point_number is not None
                     else []
                 )
+                # A tracked point's shots carry their correction state, so
+                # the review modal can show and fix events (benchmark_api).
+                edits = (
+                    {
+                        s.row["shot_number"]: s
+                        for s in corrections.current_shots(
+                            record.tracking, point.source_point_number
+                        )
+                        if s.status != "deleted"
+                    }
+                    if record.tracking and point.source_point_number is not None
+                    else {}
+                )
                 points.append(
                     {
                         "set_number": set_record.set_number,
@@ -825,12 +1153,23 @@ def create_api_blueprint(
                         "point_end_type": point.point_end_type,
                         "point_won": point.point_won,
                         "net_approach": point.net_approach,
+                        # Serve facts, shown read-only: they reach SQL with
+                        # the point, so the reviewer sees what they say.
+                        "is_serving": point.is_serving,
+                        "first_serve_in": point.first_serve_in,
+                        "second_serve_in": point.second_serve_in,
                         "ai_suggested_point_end_type": point.ai_suggested_point_end_type,
                         "ai_suggestion_reasoning": point.ai_suggestion_reasoning,
                         "footage_check": point.footage_check,
                         # How each tracked value was obtained. Informational
                         # only: it never clears the flag.
                         "tracking": point_view(point.tracking) if point_view else None,
+                        "source_point_number": point.source_point_number,
+                        "corrections": len(
+                            corrections.history(record.tracking, point.source_point_number)
+                        )
+                        if record.tracking and point.source_point_number is not None
+                        else 0,
                         "shots": [
                             {
                                 "shot_number": s.shot_number,
@@ -838,6 +1177,21 @@ def create_api_blueprint(
                                 "type": s.shot_type,
                                 "stroke": s.stroke,
                                 "result": s.result,
+                                "video_time": s.video_time,
+                                **(
+                                    {
+                                        "id": edits[s.shot_number].id,
+                                        "status": edits[s.shot_number].status,
+                                        "changed": list(edits[s.shot_number].changed),
+                                        # The tracker's own number, which its
+                                        # provenance traces are keyed by.
+                                        "trace_shot_number": (
+                                            edits[s.shot_number].original or {}
+                                        ).get("shot_number"),
+                                    }
+                                    if s.shot_number in edits
+                                    else {}
+                                ),
                             }
                             for s in shots
                         ],
@@ -857,7 +1211,10 @@ def create_api_blueprint(
                 "footage_rally_count": record.footage_rally_count,
                 "source": "tracker" if record.tracking else "export",
                 "tracking": match_tracking,
+                "loaded_match_id": record.loaded_match_id,
                 "points": points,
+                "games_remaining": len(games_review.unresolved(record)),
+                "games_review_applies": games_review.applies(record),
             }
         )
 
@@ -876,7 +1233,7 @@ def create_api_blueprint(
             (videos, reason). `videos` is empty when a check isn't possible,
             and `reason` then says why in one sentence.
         """
-        match_dir = webapp_config.media_dir / match_slug(record.date, record.opponent)
+        match_dir = webapp_config.media_dir / _media_folder(record)
         if not match_dir.is_dir():
             return [], "No footage has been uploaded for this match."
         clips = sorted(p for p in match_dir.iterdir() if p.is_file())
@@ -954,6 +1311,11 @@ def create_api_blueprint(
             "footage_rally_count": record.footage_rally_count,
             "not_in_footage": not_in_footage,
             "estimate_usd": None,
+            # The API's price for the same work, for reference only on the
+            # subscription backend, where nothing is billed per token.
+            "list_price_usd": None,
+            "estimate_minutes": None,
+            "backend": _backend_or_none(),
             "model": footage.FootageConfig().model,
         }
         videos, reason = _match_videos(record)
@@ -987,9 +1349,16 @@ def create_api_blueprint(
 
         remaining = max(0, eligible - already)
         status["available"] = remaining > 0
-        status["estimate_usd"] = footage.estimate_cost(
-            remaining, footage.FootageConfig()
-        ).usd
+        list_price = footage.estimate_cost(remaining, footage.FootageConfig()).usd
+        status["list_price_usd"] = list_price
+        if status["backend"] == "claude-code":
+            # Drawn from the signed-in subscription: no per-token bill, and
+            # measured at about two minutes a reading.
+            status["estimate_usd"] = 0.0
+            status["estimate_minutes"] = round(remaining * _CLI_MINUTES_PER_POINT)
+        else:
+            status["estimate_usd"] = list_price
+            status["estimate_minutes"] = round(remaining * _API_MINUTES_PER_POINT, 1)
         if remaining == 0:
             status["reason"] = "Every eligible point has already been checked against footage."
         return status
@@ -999,7 +1368,10 @@ def create_api_blueprint(
         json_path = _resolve_pending_path(json_filename)
         if json_path is None:
             return jsonify({"error": "Pending match not found."}), 404
-        status = _footage_status(load_pending(json_path), json_path)
+        record, failure = _load(json_path)
+        if failure:
+            return failure
+        status = _footage_status(record, json_path)
         status["job"] = _footage_jobs.snapshot(json_path.name)
         return jsonify(status)
 
@@ -1008,19 +1380,35 @@ def create_api_blueprint(
         json_path = _resolve_pending_path(json_filename)
         if json_path is None:
             return jsonify({"error": "Pending match not found."}), 404
-        record = load_pending(json_path)
+        record, failure = _load(json_path)
+        if failure:
+            return failure
         videos, reason = _match_videos(record)
         if reason:
             return jsonify({"error": reason}), 400
 
-        body = request.get_json(force=True, silent=True) or {}
-        config = footage.FootageConfig(
-            **{k: v for k, v in body.items() if k in _FOOTAGE_OVERRIDES}
-        )
+        body = request.get_json(force=True, silent=True)
+        if body is None:
+            body = {}
+        if not isinstance(body, dict):
+            return jsonify({"error": "The request body must be a JSON object."}), 400
+        try:
+            config = footage.FootageConfig(**_footage_overrides(body))
+        except ValueError as exc:
+            return jsonify({"error": str(exc)}), 400
         # The signed-in Claude Code subscription by default, so no API
         # credit is spent; RALLY_AI_FOOTAGE_BACKEND=api opts back into the
         # per-token API path.
         client = get_footage_client()
+        clock_offset = None
+        if record.tracking:
+            # A tracked match's shot times are the video's own clock: there
+            # is no offset to measure from the audio (and measuring one
+            # could only add an error). Imported here: it brings in the
+            # tracker, which the server otherwise never loads.
+            from tracking.assemble import video_clock_offset
+
+            clock_offset = video_clock_offset
 
         def run():
             return pipeline.verify_footage(
@@ -1029,6 +1417,7 @@ def create_api_blueprint(
                 videos,
                 footage_config=config,
                 progress=lambda s: _footage_jobs.update(json_path.name, s),
+                clock_offset=clock_offset,
             )
 
         if not _footage_jobs.start(json_path.name, run):
@@ -1051,23 +1440,114 @@ def create_api_blueprint(
         if json_path is None:
             return jsonify({"error": "Pending match not found."}), 404
 
-        body = request.get_json(force=True, silent=True) or {}
+        body = request.get_json(force=True, silent=True)
+        if not isinstance(body, dict):
+            return jsonify({"error": "The request body must be a JSON object."}), 400
         try:
+            point_end_type = body.get("point_end_type")
+            if not isinstance(point_end_type, str):
+                raise ValueError("point_end_type must be text.")
             record = pipeline.confirm_point(
                 json_path,
-                set_number=int(body["set_number"]),
-                game_number=int(body["game_number"]),
-                point_number=int(body["point_number"]),
-                point_end_type=body["point_end_type"],
-                point_won=bool(body["point_won"]),
-                net_approach=bool(body["net_approach"]),
+                set_number=_strict_int(body, "set_number"),
+                game_number=_strict_int(body, "game_number"),
+                point_number=_strict_int(body, "point_number"),
+                point_end_type=point_end_type,
+                point_won=_strict_bool(body, "point_won"),
+                net_approach=_strict_bool(body, "net_approach"),
             )
-        except ConfirmationError as exc:
+        except ValueError as exc:
+            # ConfirmationError, a bad field, or an unreadable staged file.
             return jsonify({"error": str(exc)}), 400
-        except KeyError as exc:
-            return jsonify({"error": f"Missing field: {exc}"}), 400
 
-        return jsonify({"flags_remaining": len(unresolved_flags(record))})
+        return jsonify(
+            {
+                "flags_remaining": len(unresolved_flags(record)),
+                "games_remaining": len(games_review.unresolved(record)),
+            }
+        )
+
+    def _game_footage(record) -> dict:
+        """Where the review step can show each game: one video per part.
+
+        Full-length recordings only. `Video Time` indexes the whole
+        recording, so a rallies-only (condensed) export cannot be seeked
+        by it - `footage.check_alignment` refuses a video too short to
+        hold the recorded times, and that refusal is passed on as the
+        reason, never papered over.
+
+        Args:
+            record: The staged match.
+
+        Returns:
+            `{"available", "reason", "videos"}` - `videos` the media URLs
+            in part order when available.
+        """
+        videos, reason = _match_videos(record)
+        if reason:
+            return {"available": False, "reason": reason, "videos": []}
+        try:
+            exe = footage.ffmpeg_exe()
+            durations = [footage.probe_duration(video, exe) for video in videos]
+            latest: dict[int, float] = {}
+            for shots in (pipeline.shots_by_point(record) or {}).values():
+                for shot in shots:
+                    if shot.video_time is not None:
+                        latest[shot.source_part] = max(
+                            latest.get(shot.source_part, 0.0), shot.video_time
+                        )
+            if not latest:
+                return {
+                    "available": False,
+                    "reason": "This export has no per-shot video times, so games cannot be "
+                    "found in the footage.",
+                    "videos": [],
+                }
+            footage.check_alignment(latest, durations)
+        except footage.FootageError as exc:
+            return {"available": False, "reason": str(exc), "videos": []}
+        folder = _media_folder(record)
+        return {
+            "available": True,
+            "reason": None,
+            "videos": [f"/media/{folder}/{video.name}" for video in videos],
+        }
+
+    def _games_response(record) -> dict:
+        """The "Games & sets" payload for a staged match, with its footage."""
+        body = games_review.payload(record, pipeline.shots_by_point(record) or {})
+        body["footage"] = (
+            _game_footage(record)
+            if body["applies"]
+            else {"available": False, "reason": None, "videos": []}
+        )
+        body["flags_remaining"] = len(unresolved_flags(record))
+        return body
+
+    @api.get("/pending/<path:json_filename>/games")
+    def games_status(json_filename: str):
+        json_path = _resolve_pending_path(json_filename)
+        if json_path is None:
+            return jsonify({"error": "Pending match not found."}), 404
+        record, failure = _load(json_path)
+        if failure:
+            return failure
+        return jsonify(_games_response(record))
+
+    @api.post("/pending/<path:json_filename>/games")
+    def games_decide(json_filename: str):
+        json_path = _resolve_pending_path(json_filename)
+        if json_path is None:
+            return jsonify({"error": "Pending match not found."}), 404
+        body = request.get_json(force=True, silent=True)
+        if not isinstance(body, dict):
+            return jsonify({"error": "The request body must be a JSON object."}), 400
+        try:
+            record = pipeline.decide_games(json_path, body)
+        except ValueError as exc:
+            # GamesReviewError, or an unreadable staged file.
+            return jsonify({"error": str(exc)}), 400
+        return jsonify(_games_response(record))
 
     @api.post("/pending/<path:json_filename>/finalize")
     def finalize(json_filename: str):
@@ -1075,18 +1555,36 @@ def create_api_blueprint(
         if json_path is None:
             return jsonify({"error": "Pending match not found."}), 404
 
-        record = load_pending(json_path)
+        record, failure = _load(json_path)
+        if failure:
+            return failure
         flags = unresolved_flags(record)
         if flags:
             return jsonify({"error": "Unresolved review flags remain.", "flags": flags}), 409
+        open_games = games_review.unresolved(record)
+        if open_games:
+            return jsonify(
+                {
+                    "error": "The games and sets do not add up yet - resolve them in the "
+                    '"Games & sets" review step.',
+                    "flags": open_games,
+                }
+            ), 409
 
         try:
             match_id = pipeline.finalize(json_path)
+        except sqlite3.IntegrityError as exc:
+            # The schema refused a value the review gate let through; nothing
+            # was written (the load is one transaction). Say so, don't 500.
+            logger.warning("Finalize of %s refused by the schema: %s", json_path.name, exc)
+            return jsonify({"error": f"The database refused this match: {exc}"}), 400
         except ValueError as exc:
             return jsonify({"error": str(exc)}), 409
 
         return jsonify({"match_id": match_id})
 
+    # Raw data export and highlight reels (webapp/output_routes.py).
+    register_output_routes(api, pipeline, import_config, webapp_config, _resolve_pending_path)
     return api
 
 

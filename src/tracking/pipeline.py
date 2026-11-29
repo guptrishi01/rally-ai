@@ -80,6 +80,7 @@ from . import conditions as conditions_stage
 from . import deadtime as deadtime_stage
 from . import ends as ends_stage
 from . import events as events_stage
+from . import landing as landing_stage
 from . import players as players_stage
 from . import rules as rules_stage
 from . import segment as segment_stage
@@ -373,6 +374,8 @@ def retraining_advice(
     scene: SceneStats | None,
     config: RetrainingConfig | None = None,
     reference: ConditionsReference | None = None,
+    image_size: tuple[int, int] | None = None,
+    fps: float | None = None,
 ) -> RetrainingAdvice:
     """Decides whether to recommend retraining the ball model on this footage.
 
@@ -391,6 +394,9 @@ def retraining_advice(
         reference: The conditions the detector was tuned on; None when
             there is no reference (conditions are then not compared, and
             the note says so).
+        image_size: The run's frame (width, height), compared with the
+            reference's resolution.
+        fps: The run's nominal frame rate, compared with the reference's.
 
     Returns:
         The advice, with the numbers it rests on.
@@ -417,7 +423,7 @@ def retraining_advice(
         reasons.append(f"weak on {weak_points} of {len(stretches)} points")
     if events.shots and events.abstention_rate > config.max_abstention:
         reasons.append(f"no result for {events.abstention_rate:.0%} of shots")
-    check = conditions_stage.compare(scene, reference, config)
+    check = conditions_stage.compare(scene, reference, config, image_size, fps)
     measures = dict(check.measures)
     measures.update(
         {
@@ -449,6 +455,15 @@ def retraining_advice(
         lead = f"Retraining the ball model is suggested: {'; '.join(found)}."
         if weak:
             lead += f" Ball tracking was also weak here ({'; '.join(reasons)})."
+        elif not frames:
+            # Nothing was found to measure, which is not the same as holding up:
+            # on the robustness bench a clay-coloured copy of the reference
+            # footage gave no hit at all and was reported as having held up.
+            lead += (
+                " Whether ball tracking held up could not be checked: no rally was found in "
+                "the tracked footage, which on match footage usually means the ball was not "
+                "seen at all."
+            )
         else:
             lead += (
                 " Ball tracking held up on this match, but the detector has not been tried in "
@@ -666,6 +681,7 @@ class _Run:
     notes: list[str] = field(default_factory=list)
     resumed: set[int] = field(default_factory=set)
     dead_time: DeadTimePlan | None = None
+    landings: dict = field(default_factory=dict)
 
 
 @dataclass(frozen=True)
@@ -960,12 +976,13 @@ class TrackerPipeline:
 
     def _kept(
         self, store: CheckpointStore, windows: Sequence[ChunkWindow]
-    ) -> tuple[Calibration, _Named, None, list[str]]:
+    ) -> tuple[Calibration, _Named, None, list[str], str]:
         """What a re-stage takes from the checkpoints instead of making afresh.
 
         Returns:
             (the stored calibration, a stand-in carrying the person
-            detector's name, no pose estimator, no notes).
+            detector's name, no pose estimator, no notes, the name of the
+            ball detector the checkpoints were tracked with).
 
         Raises:
             TrackingError: When the calibration or any chunk is missing.
@@ -979,7 +996,7 @@ class TrackerPipeline:
                 + (f"chunk(s) {missing} have no checkpoint" if missing else "it is unreadable")
                 + ". Run without restage to track what is missing."
             )
-        return calibration, _Named(first.detector_name), None, []
+        return calibration, _Named(first.detector_name), None, [], first.ball.source
 
     def _fingerprint(self, run: _Run) -> str:
         """Identifies the settings a chunk's output depends on."""
@@ -987,6 +1004,8 @@ class TrackerPipeline:
         strokes = config.strokes
         parts = {
             "video": repr(config.video),
+            "court": repr(config.court),
+            "calibration": repr(config.calibration),
             "players": repr(config.players),
             "ball": repr(config.ball),
             "events": repr(config.events),
@@ -1153,8 +1172,9 @@ class TrackerPipeline:
         calibration = None
         if stored is not None and stored.get("calibration_source") == calibration_source:
             calibration = store.load_calibration()
+        kept_ball = None
         if restage:
-            calibration, person, pose, notes = self._kept(store, windows)
+            calibration, person, pose, notes, kept_ball = self._kept(store, windows)
         else:
             if calibration is None:
                 calibration = self._calibration(video, source, at, keypoints)
@@ -1180,6 +1200,22 @@ class TrackerPipeline:
         )
         if restage:
             calibration_source = (stored or {}).get("calibration_source", calibration_source)
+            # A re-stage finds no ball, so it never builds a detector (which
+            # could mean loading a model): the staged match records the one
+            # the checkpoints were tracked with, and says so if another was
+            # asked for.
+            asked = (
+                ball_stage.MotionBallDetector.name
+                if self.stages.ball_detector is None
+                else getattr(self.stages.ball_detector, "detector_name", None)
+            )
+            if asked is not None and asked != kept_ball:
+                notes.append(
+                    f"Staged again from checkpoints whose ball was found by {kept_ball}; "
+                    f"{asked} was asked for. Staging again cannot change which detector found "
+                    f"the ball, so this match records {kept_ball}. Track again (--force) to use "
+                    f"{asked}."
+                )
         run = _Run(
             video=video,
             source=source,
@@ -1192,7 +1228,9 @@ class TrackerPipeline:
             person=person,
             pose=pose,
             ball_factory=ball_factory,
-            ball_name=ball_factory(calibration, source.info.nominal_fps).name,
+            ball_name=(
+                kept_ball if restage else ball_factory(calibration, source.info.nominal_fps).name
+            ),
             notes=notes,
             dead_time=plan,
         )
@@ -1409,7 +1447,13 @@ class TrackerPipeline:
             swaps=swaps,
             poses=poses,
             scene=sampler.result(),
-            discarded_kinks=events.discarded_kinks,
+            # Counted over this chunk's own stretch, as `discards` is, so
+            # the overlap is not counted twice across chunks.
+            discarded_kinks=(
+                sum(1 for d in events.discards if window.owns(d.pts))
+                if events.discards and len(events.discards) == events.discarded_kinks
+                else events.discarded_kinks
+            ),
             discards=tuple(d for d in events.discards if window.owns(d.pts)),
             drift_px=check.drift_px,
             drift_checked=check.checked,
@@ -1540,7 +1584,7 @@ class TrackerPipeline:
             stitched.players.swaps,
             chunks[-1].swap_candidates,
             [
-                ends_stage.ServedPoint(a.start, a.end, a.server_side)
+                ends_stage.ServedPoint(a.start, a.end, a.server_side, a.server, a.fault)
                 for a in tracked.segmentation.attempts
                 if a.kind != EXCLUDED
             ],
@@ -1590,6 +1634,8 @@ class TrackerPipeline:
             stitched.scene,
             config.retraining,
             conditions_stage.load_reference(config.retraining.reference_path),
+            (run.source.info.width, run.source.info.height),
+            run.source.info.nominal_fps,
         )
         record.tracking = self._block(run, chunks, setup, tracked, stitched, advice)
         record.tracking["ends"] = ends.to_dict()
@@ -1606,6 +1652,15 @@ class TrackerPipeline:
             tracked_identity,
         )
         notes = self._notes(run, chunks, tracked, stitched, advice)
+        notes.extend(no_point_notes(len(playing), len(stitched.events.hits)))
+        if audio is None:
+            # Silent otherwise: the robustness bench's muted clip staged with
+            # no word that the sound the hit timing leans on was missing.
+            notes.append(
+                f"{run.video.name} has no sound the tracker could read, so hits were timed from "
+                "the picture alone and no ball strike or serve could be heard: expect more hits "
+                "mistimed or missed, and more play taken for warm-up."
+            )
         record.tracking["score"] = score
         record.tracking["scoring"] = asdict(config.scoring)
         score = score_notes(setup.score, score, tracked.review.structure)
@@ -1639,6 +1694,11 @@ class TrackerPipeline:
             stroke_config,
         )
         events = strokes_stage.apply_strokes(stitched.events, labels, stroke_config)
+        # Unseen landings, from the ball's flight; kept on the run, since a
+        # change of ends re-assembles the same shots.
+        landings = landing_stage.estimate_shots(
+            events, run.calibration, config.landing, run.landings
+        )
         tracked = assemble_stage.assemble(
             events,
             labels,
@@ -1648,6 +1708,7 @@ class TrackerPipeline:
             config=config,
             tracking_start=run.start,
             audio=audio,
+            landings=landings,
         )
         return events, tracked
 
@@ -1778,6 +1839,29 @@ class TrackerPipeline:
             }
         )
         return block
+
+
+def no_point_notes(points: int, hits: int) -> list[str]:
+    """Says so when hits were seen but not one point was found among them.
+
+    On the robustness bench a blurred and a 540p copy of a 12-shot rally
+    each lost the serve, so the whole rally was set aside as warm-up and
+    staged with no warning beyond a count of excluded hits.
+
+    Args:
+        points: Serve attempts kept as play.
+        hits: Hits found in the run.
+
+    Returns:
+        One note, or none.
+    """
+    if points or not hits:
+        return []
+    return [
+        f"No point was found although {hits} hit(s) were: every serve was missed, so the play "
+        "was set aside as warm-up and ball tracking could not be checked. If this stretch is "
+        "match play, the footage is too hard for the tracker here - check it by eye."
+    ]
 
 
 def first_serve_unknown(block: Mapping | None) -> bool:

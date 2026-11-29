@@ -27,7 +27,7 @@ _REPO_ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(_REPO_ROOT / "src"))
 sys.path.insert(0, str(_REPO_ROOT))
 
-from flask import Flask, jsonify, send_from_directory  # noqa: E402
+from flask import Flask, jsonify, request, send_from_directory  # noqa: E402
 from werkzeug.exceptions import RequestEntityTooLarge  # noqa: E402
 
 from ai.config import AICoachConfig  # noqa: E402
@@ -38,12 +38,16 @@ from stats.queries import match_stats  # noqa: E402
 from swingvision_import.config import ImportConfig  # noqa: E402
 from swingvision_import.db import get_connection  # noqa: E402
 from swingvision_import.pipeline import SwingVisionImportPipeline  # noqa: E402
+from webapp import companion  # noqa: E402
 from webapp.api import create_api_blueprint, register_media_route  # noqa: E402
+from webapp.benchmark_api import create_benchmark_blueprint  # noqa: E402
 from webapp.config import WebAppConfig  # noqa: E402
 from webapp.pairing import PairingStore  # noqa: E402
+from webapp.setup_check import create_setup_check_blueprint  # noqa: E402
 from webapp.tracking_jobs import Launcher  # noqa: E402
 
 _FRONTEND_DIST = _REPO_ROOT / "frontend" / "dist"
+_LOOPBACK = frozenset({"127.0.0.1", "::1", "localhost", None})
 
 
 def _load_cached_coaching_report(match_id: int) -> CoachingReport | None:
@@ -72,6 +76,9 @@ def create_app(
     import_config: ImportConfig | None = None,
     webapp_config: WebAppConfig | None = None,
     tracking_launcher: Launcher | None = None,
+    benchmark_config=None,
+    frame_reader=None,
+    view_builder=None,
 ) -> Flask:
     """Builds the Flask app.
 
@@ -82,6 +89,12 @@ def create_app(
             WebAppConfig() if not given.
         tracking_launcher: Starts video-tracking processes; the real
             subprocess launcher when omitted. Tests inject a fake.
+        benchmark_config: `tracking.benchmark.BenchmarkConfig` for the
+            labelling tool; label files go outside the repo by default.
+        frame_reader: Decodes video frames for the labelling tool and the
+            correction UI; tests inject one so no video is read.
+        view_builder: record -> `tracking.benchmark.TrackerView`; tests
+            inject one so no checkpoints are read.
 
     Returns:
         A configured, ready-to-run Flask app.
@@ -118,11 +131,56 @@ def create_app(
             413,
         )
 
+    pairings = PairingStore(
+        webapp_config.pairing_path, code_ttl_seconds=webapp_config.pairing_code_ttl_seconds
+    )
+
+    @app.before_request
+    def only_the_laptop_or_a_paired_device():
+        """Refuses any request from another machine without a paired token.
+
+        Bound to loopback (the default) nothing else can reach the server.
+        With --lan the whole home network can, and every route here - the
+        staged matches, the footage, the review - is personal: a request
+        not from this machine needs a paired device's token, on every
+        route, not only /api/submissions. Pairing itself is the exception,
+        since it is how a device gets a token.
+        """
+        if request.remote_addr in _LOOPBACK or companion.is_public_path(request.path):
+            return None
+        header = request.headers.get("Authorization", "")
+        scheme, _, token = header.partition(" ")
+        if scheme.lower() == "bearer" and pairings.is_paired(token.strip()):
+            return None
+        return jsonify({"error": "This device isn't paired. Pair it with a code first."}), 401
+
     app.register_blueprint(
         create_api_blueprint(pipeline, import_config, webapp_config, tracking_launcher),
         url_prefix="/api",
     )
+    from tracking.benchmark import BenchmarkConfig
+
+    def resolve_pending(json_filename: str) -> Path | None:
+        """A pending file name inside the pending folder, or None (no traversal)."""
+        pending_dir = import_config.pending_dir.resolve()
+        json_path = (pending_dir / json_filename).resolve()
+        if pending_dir not in json_path.parents or not json_path.exists():
+            return None
+        return json_path
+
+    app.register_blueprint(
+        create_benchmark_blueprint(
+            pipeline,
+            resolve_pending,
+            benchmark_config or BenchmarkConfig(),
+            frame_reader=frame_reader,
+            view_builder=view_builder,
+        ),
+        url_prefix="/api",
+    )
+    app.register_blueprint(create_setup_check_blueprint(), url_prefix="/api")
     register_media_route(app, webapp_config.media_dir)
+    companion.register_mobile_route(app, _FRONTEND_DIST)
 
     @app.get("/report/<int:match_id>")
     def view_report(match_id: int):
@@ -181,4 +239,8 @@ if __name__ == "__main__":
             code_ttl_seconds=WebAppConfig().pairing_code_ttl_seconds,
         )
         print(f"Pairing code (valid {store.code_ttl_seconds}s): {store.new_code()}")
-    create_app().run(debug=True, host=host)
+    # The interactive debugger runs code for whoever triggers it: never on
+    # an interface other machines can reach.
+    create_app(webapp_config=WebAppConfig(lan=host != "127.0.0.1")).run(
+        debug=host == "127.0.0.1", host=host
+    )

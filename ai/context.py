@@ -86,8 +86,21 @@ def build_context(
         "NS%": match_stats.net.net_success_pct,
         "DC%": match_stats.clutch.deuce_conversion_pct,
     }
+    # A figure with nothing to divide by is left out, not passed as 0: the
+    # coach would read 0% (or a W/UE of 0 with no errors) as the worst case.
+    stats = {key: value for key, value in stats.items() if value is not None}
     if shot_pattern_summary:
-        stats.update(shot_pattern_summary)
+        # Computed once at staging, before review. Rally length does not
+        # depend on who won, so it is kept - labelled as staged data; the
+        # rally win rates were counted from the guessed winners that review
+        # exists to correct, so they are left out.
+        stats.update(
+            {
+                f"{key} (from staging, before review)": value
+                for key, value in shot_pattern_summary.items()
+                if "win" not in key
+            }
+        )
     return CoachContext(
         match_id=match_stats.match_id,
         opponent=match_stats.opponent,

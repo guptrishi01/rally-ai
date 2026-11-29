@@ -260,14 +260,38 @@ def test_an_event_only_the_owner_saw_is_kept_and_only_the_other_saw_is_dropped()
     assert report.matched == 0 and report.dropped_unowned == 2
 
 
-def test_hits_at_different_ends_are_never_the_same_hit():
+def test_one_moment_read_at_different_ends_is_one_hit_not_two():
+    # Nobody hits from both ends 0.02s apart: it is one hit each chunk gave
+    # a different side (2026-11-27 audit, T9) - kept once, the owner's.
     chunks = [
         _chunk(WINDOWS[0], hits=[P.hit(9.99, NEAR)]),
         _chunk(WINDOWS[1], hits=[P.hit(10.01, FAR)]),
     ]
     hits, _, _, report = stitch.stitch_events(chunks)
-    assert [(h.side, round(h.pts, 2)) for h in hits] == [(NEAR, 9.99), (FAR, 10.01)]
-    assert report.matched == 0
+    assert [(h.side, round(h.pts, 2)) for h in hits] == [(FAR, 10.01)]
+    assert report.matched == 1
+
+
+def test_hits_at_the_same_end_close_together_are_still_two_hits():
+    chunks = [
+        _chunk(WINDOWS[0], hits=[P.hit(9.99, NEAR), P.hit(9.0, FAR)]),
+        _chunk(WINDOWS[1], hits=[P.hit(10.01, NEAR), P.hit(9.0, FAR)]),
+    ]
+    hits, _, _, report = stitch.stitch_events(chunks)
+    assert _times(hits) == [9.0, 10.01]
+
+
+@pytest.mark.parametrize("left, right", [(10.11, 9.89), (9.89, 10.11)])
+def test_an_event_each_chunk_timed_across_the_edge_is_kept_once(left, right):
+    # Further apart than the tolerance, one copy each side of the edge: one
+    # event. Unpaired it was lost (each copy in the other's stretch) or
+    # counted twice (each in its own).
+    chunks = [
+        _chunk(WINDOWS[0], hits=[P.hit(left, NEAR)]),
+        _chunk(WINDOWS[1], hits=[P.hit(right, NEAR)]),
+    ]
+    hits, _, _, report = stitch.stitch_events(chunks)
+    assert len(hits) == 1 and report.matched == 1
 
 
 def test_bounces_and_net_contacts_are_stitched_the_same_way():

@@ -64,7 +64,7 @@ def test_points_are_grouped_into_the_correct_set_not_flattened():
         points=[
             RawPointRow(1, 1, 1, "host", "host", "ace"),
             RawPointRow(1, 1, 2, "host", "host", "winner"),
-            RawPointRow(2, 1, 1, "guest", "guest", "double_fault"),
+            RawPointRow(2, 1, 1, "host", "guest", "double_fault"),
         ],
     )
     record = transform(raw, date="2026-08-06", opponent="Alex", result="L", config=ImportConfig())
@@ -120,3 +120,50 @@ def test_match_overrides_are_passed_through_to_the_record():
     assert record.pros == "Served big on break points"
     assert record.cons == "Too many unforced errors off the backhand"
     assert record.location == "Club Court 3"
+
+
+def _one(server, winner, end_type):
+    raw = RawMatchExport(
+        sets=[RawSetRow(set_number=1, winner="host", games_won=6, games_lost=4)],
+        points=[
+            RawPointRow(
+                set_number=1,
+                game_number=1,
+                point_number=1,
+                server=server,
+                winner=winner,
+                end_type=end_type,
+            )
+        ],
+    )
+    record = transform(raw, date="2026-08-06", opponent="Alex", result="W", config=ImportConfig())
+    return record.sets[0].points[0]
+
+
+def test_an_opponents_ace_is_a_return_error_from_the_tracked_side():
+    point = _one("guest", "guest", "Ace")
+
+    assert (point.point_end_type, point.point_won, point.is_serving) == (
+        "return_error",
+        False,
+        False,
+    )
+
+
+def test_an_opponents_double_fault_is_a_return_winner():
+    point = _one("guest", "host", "Double Fault")
+
+    assert (point.point_end_type, point.point_won) == ("return_winner", True)
+
+
+def test_a_label_that_contradicts_the_winner_is_flagged_for_a_person():
+    point = _one("host", "guest", "Winner")
+
+    assert point.point_won is False
+    assert point.point_end_type == "forced_error"
+    assert point.needs_review is True
+
+
+def test_a_server_token_that_is_not_host_or_guest_is_refused():
+    with pytest.raises(ValueError, match="server"):
+        _one("Rishi", "host", "Winner")

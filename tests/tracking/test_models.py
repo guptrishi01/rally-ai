@@ -295,3 +295,125 @@ def test_ball_weights_are_looked_for_in_the_per_user_folder_by_default(monkeypat
     monkeypatch.setattr(models, "default_weights_dir", lambda: tmp_path / "cache")
     with pytest.raises(models.WeightsMissingError, match="cache"):
         models.load_ball_heatmap(ModelConfig(ball_model=name))
+
+
+def test_the_trained_ball_model_is_registered_with_its_weights_pinned():
+    spec = models.model_spec("ball-heatmap-v1")
+    assert spec is models.BALL_HEATMAP_V1 and spec.task == "ball_heatmap"
+    assert spec.weights == "ball-heatmap-v1.pt" and len(spec.sha256) == 64
+
+
+class _ArrayTensor:
+    """Just enough of a torch tensor, over numpy, for the region path."""
+
+    def __init__(self, array):
+        import numpy as np
+
+        self.array = np.asarray(array)
+        self.shape = self.array.shape
+
+    def permute(self, *order):
+        return _ArrayTensor(self.array.transpose(order))
+
+    def float(self):
+        return _ArrayTensor(self.array.astype("float32"))
+
+    def __truediv__(self, other):
+        return _ArrayTensor(self.array / other)
+
+    def reshape(self, *shape):
+        return _ArrayTensor(self.array.reshape(shape))
+
+    def __getitem__(self, key):
+        return _ArrayTensor(self.array[key])
+
+    def detach(self):
+        return self
+
+    def cpu(self):
+        return self
+
+    def numpy(self):
+        return self.array
+
+
+def _region_torch(loaded: list, honest: bool = True):
+    """A stand-in torch whose module has a `net`; the wrapper is the net plus a sigmoid.
+
+    The "network" returns the red channel of the middle frame (as logits)
+    when `honest`, and of the first frame otherwise - so a wrapper and a
+    region path that disagree can be told apart.
+    """
+    import numpy as np
+
+    def sigmoid(tensor):
+        return _ArrayTensor(1 / (1 + np.exp(-tensor.array)))
+
+    def net(planes):
+        channel = 3 if honest else 0
+        return _ArrayTensor(planes.array[:, channel : channel + 1] * 4.0 - 2.0)
+
+    class Module:
+        def __init__(self):
+            self.net = net
+
+        def eval(self):
+            pass
+
+        def __call__(self, tensor):
+            frames = tensor.array.transpose(0, 3, 1, 2).astype("float32") / 255.0
+            logits = frames[1, 0] * 4.0 - 2.0
+            return _ArrayTensor(1 / (1 + np.exp(-logits)))
+
+    def load(path, map_location=None):
+        loaded.append(path)
+        return Module()
+
+    threads = []
+    torch = types.SimpleNamespace(
+        jit=types.SimpleNamespace(load=load),
+        no_grad=_fake_torch([]).no_grad,
+        from_numpy=_ArrayTensor,
+        sigmoid=sigmoid,
+        set_num_threads=threads.append,
+    )
+    torch.threads = threads
+    return torch
+
+
+def test_a_region_runs_through_the_network_exactly_as_the_wrapper_would(monkeypatch, tmp_path):
+    import numpy as np
+
+    name = _ball_spec(monkeypatch, b"scripted")
+    (tmp_path / "ball.pt").write_bytes(b"scripted")
+    torch = _region_torch([])
+    monkeypatch.setattr(models, "import_backend", lambda backend: torch)
+
+    loaded = models.load_ball_heatmap(
+        ModelConfig(ball_model=name, weights_dir=tmp_path), threads=2, input_size=(16, 8)
+    )
+
+    assert torch.threads == [2] and loaded.model.can_crop
+    frames = np.random.default_rng(1).integers(0, 256, (3, 8, 16, 3), np.uint8)
+    region = loaded.model.predict_region(frames[:, :, 8:])
+    assert region.shape == (8, 8)
+    assert np.allclose(region, loaded.model.predict(frames)[:, 8:])
+
+
+def test_a_network_that_does_not_reproduce_the_wrapper_is_refused(monkeypatch, tmp_path):
+    name = _ball_spec(monkeypatch, b"scripted")
+    (tmp_path / "ball.pt").write_bytes(b"scripted")
+    monkeypatch.setattr(models, "import_backend", lambda backend: _region_torch([], honest=False))
+
+    with pytest.raises(models.ModelError, match="region crops cannot be trusted"):
+        models.load_ball_heatmap(ModelConfig(ball_model=name, weights_dir=tmp_path))
+
+
+def test_a_module_without_a_network_cannot_crop(monkeypatch, tmp_path):
+    name = _ball_spec(monkeypatch, b"scripted")
+    (tmp_path / "ball.pt").write_bytes(b"scripted")
+    monkeypatch.setattr(models, "import_backend", lambda backend: _fake_torch([]))
+
+    loaded = models.load_ball_heatmap(ModelConfig(ball_model=name, weights_dir=tmp_path))
+
+    assert not loaded.model.can_crop

@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+from dataclasses import replace
+
 import pytest
 
 from swingvision_import.raw import RawShotRow
@@ -740,3 +742,108 @@ def test_reconstruct_all_takes_boundaries_from_serves_when_asked():
     assert [(s.games_won, s.games_lost) for s in served.sets] == [(1, 1)]
     with pytest.raises(ValueError, match="'score' or 'serve'"):
         reconstruct_all(shots, HOST, boundaries="guess")
+
+
+# --- 2026-11-27 audit, C10 --------------------------------------------------
+
+
+def test_a_first_serve_followed_by_a_second_serve_in_one_group_was_a_fault():
+    point = reconstruct_point(
+        1,
+        [
+            _shot(1, 1, HOST, "first_serve", "Serve", "In"),
+            _shot(1, 2, HOST, "second_serve", "Serve", "In"),
+            _shot(1, 3, GUEST, "second_return", "Forehand", "Out"),
+        ],
+        HOST,
+    )
+
+    assert (point.first_serve_in, point.second_serve_in) == (False, True)
+
+
+@pytest.mark.parametrize("result", [None, "", "Unknown"])
+def test_a_last_shot_with_no_result_leaves_the_winner_unknown(result):
+    point = reconstruct_point(
+        1,
+        [
+            _shot(1, 1, GUEST, "first_serve", "Serve", "In"),
+            _shot(1, 2, HOST, "first_return", "Forehand", result),
+        ],
+        HOST,
+    )
+
+    assert point.point_won is None
+    assert point.point_end_type is None
+
+
+def test_a_fault_is_not_folded_across_a_recording_gap():
+    shots = [
+        RawShotRow(1, 1, HOST, "first_serve", "Serve", "Out", hit_zone="deuce"),
+        # point 2 is a gap: no shots at all
+        RawShotRow(3, 1, HOST, "second_serve", "Serve", "In", hit_zone="deuce"),
+        RawShotRow(3, 2, GUEST, "second_return", "Forehand", "Out"),
+    ]
+
+    result = reconstruct_all(shots, HOST)
+
+    assert result.skipped_points == [2]
+    assert result.merged_fault_points == []
+    assert [p.point_number for p in result.points] == [1, 3]
+
+
+# --- 2026-11-27 owner decision: fold across a skipped number ---------------
+
+
+def _gap_pair(second_time: float, second_zone: str = "deuce") -> list[RawShotRow]:
+    return [
+        RawShotRow(1, 1, HOST, "first_serve", "Serve", "Out", 100.0, hit_zone="deuce"),
+        # point 2 is empty: no shots at all
+        RawShotRow(3, 1, HOST, "second_serve", "Serve", "In", second_time, hit_zone=second_zone),
+        RawShotRow(3, 2, GUEST, "second_return", "Forehand", "Out", second_time + 1),
+    ]
+
+
+def test_a_fault_folds_across_an_empty_number_when_close_and_from_the_same_side():
+    # The 2026-08-21 case (#91 -> #93, #128 -> #130): 16.6 s apart, same side.
+    result = reconstruct_all(_gap_pair(116.6), HOST)
+
+    assert result.skipped_points == [2]
+    assert result.merged_fault_points == [1]
+    assert result.folded_across_gaps == [2]
+    assert [p.point_number for p in result.points] == [3]
+    assert (result.points[0].first_serve_in, result.points[0].second_serve_in) == (False, True)
+
+
+def test_a_fault_is_not_folded_across_a_long_gap():
+    result = reconstruct_all(_gap_pair(100.0 + 60), HOST)
+
+    assert result.merged_fault_points == []
+    assert result.folded_across_gaps == []
+    assert [p.point_number for p in result.points] == [1, 3]
+    # The limit is a parameter, and a gap within it folds.
+    assert reconstruct_all(_gap_pair(160.0), HOST, gap_fold_seconds=61).folded_across_gaps == [2]
+
+
+def test_a_fault_is_not_folded_across_a_gap_to_the_other_side():
+    result = reconstruct_all(_gap_pair(110.0, second_zone="ad"), HOST)
+
+    assert result.merged_fault_points == []
+    assert [p.point_number for p in result.points] == [1, 3]
+
+
+def test_a_fault_is_not_folded_across_a_gap_without_times():
+    shots = [replace(s, video_time=None) for s in _gap_pair(110.0)]
+    assert reconstruct_all(shots, HOST).merged_fault_points == []
+    # Next to each other (no empty number), the time is not needed.
+    adjacent = [replace(s, point_number=2) if s.point_number == 3 else s for s in shots]
+    assert reconstruct_all(adjacent, HOST).merged_fault_points == [1]
+
+
+def test_a_fold_across_a_gap_needs_a_serve_and_a_side_on_both_attempts():
+    from swingvision_import.reconstruct import _folds_across_gap
+
+    serve = RawShotRow(1, 1, HOST, "first_serve", "Serve", "Out", 100.0, hit_zone="deuce")
+    rally = RawShotRow(3, 1, GUEST, "in_play", "Forehand", "In", 110.0, hit_zone="deuce")
+    unzoned = replace(serve, point_number=3, video_time=110.0, hit_zone=None)
+    assert not _folds_across_gap([serve], [rally], 25.0)
+    assert not _folds_across_gap([serve], [unzoned], 25.0)

@@ -194,7 +194,12 @@ def resolve_point_answer(
         point_end_type = data["point_end_type"]
         if point_end_type not in VALID_END_TYPES:
             raise ValueError(f"not a valid point_end_type: {point_end_type!r}")
-        point_won = bool(data["point_won"])
+        point_won = data["point_won"]
+        net_approach = data["net_approach"]
+        # Real JSON booleans only: bool("false") is True, which once stored
+        # a net approach the answer said had not happened.
+        if not isinstance(point_won, bool) or not isinstance(net_approach, bool):
+            raise ValueError("point_won and net_approach must be JSON booleans")
         # Must match data/schema.sql's CHECK constraint, or apply_resolutions()
         # would stage a point that blows up finalize() with a confusing
         # IntegrityError far removed from this point - confirmed against
@@ -208,7 +213,7 @@ def resolve_point_answer(
         return PointResolution(
             point_end_type=point_end_type,
             point_won=point_won,
-            net_approach=bool(data["net_approach"]),
+            net_approach=net_approach,
             reasoning=data["reasoning"],
         )
     except (ValueError, json.JSONDecodeError, KeyError, TypeError) as exc:

@@ -339,8 +339,11 @@ Keep at least one whole match, ideally at another venue or time of day, as `test
 4. `models.load_ball_heatmap(config)` checks that the file exists and that its
    SHA-256 matches. It refuses an unpinned or different file, loads it with
    `torch.jit.load(map_location="cpu")`, and returns a `ball.HeatmapModel` whose
-   provenance source is `name@release`. Give it to the pipeline:
-   `TrackerStages(ball_detector=lambda cal, fps: ball.HeatmapBallDetector(loaded.model, config.ball, loaded.source))`.
+   provenance source is `name@release`. It also checks, once, that running a
+   region through the module's own network (`TorchScriptHeatmap.predict_region`,
+   needed for crops) reproduces the pinned wrapper; a module that does not is
+   refused. The CLI wires it up: `scripts/track_match.py ... --ball-detector
+   learned|hybrid [--ball-region frame|far] [--ball-stride N]` (section 9).
 5. Re-measure the conditions reference over the new training recordings, with
    `--detector ball-heatmap-v1` (section 2), and record the new tracking baseline.
 
@@ -355,3 +358,124 @@ Keep at least one whole match, ideally at another venue or time of day, as `test
   training run, as a held-out `test` match first.
 * After the retrain, update the reference (section 2), so the next note is judged
   against the conditions the new model has actually seen.
+
+## 9. Running it on a CPU, and what it measured (ball-heatmap-v1, 2026-11-27)
+
+`ball-heatmap-v1` is pinned and loads. It is **opt-in**, and so is everything
+below: on the held-out stretch it did not beat the classic detector at the shot
+level, and on this laptop it cannot run a whole match in the time the classic
+detector does.
+
+### How it can be run (`HeatmapConfig`, `scripts/track_match.py`)
+
+* `--ball-detector learned`: the model alone. Frames are first reduced to 512x288
+  with area averaging - which is what the training frames went through; the
+  exported wrapper's own resize is bilinear without antialiasing, so feeding it
+  full-size frames also differed from training - and the pinned module's resize
+  is then the identity.
+* `--ball-detector hybrid`: the classic detector on every frame, plus the model
+  where `--ball-region` says (`far` by default). A learned and a classic candidate
+  closer than `merge_px` are one candidate: the learned position, the higher score
+  and the classic blob's size.
+* `--ball-region far`: the model runs only on the part of the reduced frame where a
+  ball over the far half, up to `region_height_m` (6 m), can be - 136x288 of the
+  288x512 frame on the reference camera. The region is run through the module's
+  own network (`predict_region`); the loader checks once that this reproduces
+  the pinned wrapper.
+* `--ball-stride N`: with nothing found recently the model runs on every Nth frame;
+  each probe looks `N - 1` frames ahead, so once it finds something the frames
+  since the last probe are still scored, and every frame is scored for
+  `dense_seconds` after any find.
+* **Learned candidates claim no size.** A heatmap's spread is not the ball's blob,
+  and the events stage rejects a hit whose ball "looks the wrong size" for the
+  player's distance. The first hybrid run passed the heatmap spread as the size
+  and found 15 hits instead of 38; it is now `extent = 0` (observation `extent`
+  None), and only a classic blob's size is ever used.
+* Every setting is written into the detector's provenance name, e.g.
+  `motion-ball-v1+ball-heatmap-v1@... [512x288 far(6m) stride 4 dense 0.5s]`, so the
+  checkpoint fingerprint changes with it and resuming under other settings is
+  refused (`tests/tracking/test_pipeline.py`).
+
+### Speed (i7-1165G7, 4 threads; the machine was shared and loaded throughout)
+
+| Variant | s/frame |
+|---|---|
+| Pinned wrapper, full 1080p frames in (before) | 0.38-0.55 quiet, ~1.0-1.2 loaded |
+| Reduced to 512x288 first, whole frame | about the same: the network, not the resize, is the cost |
+| Far region 6 m (136x288) | 0.33-0.45 loaded (0.43 averaged over 10,079 frames) |
+| Far region 3 m (80x288) | 0.29-0.35 loaded |
+| onnxruntime, same network, 288x512 / 136x288 / 80x288 | 0.22-0.53 / 0.08-0.16 / 0.05-0.09 |
+| torch dynamic int8 | no effect: it quantises Linear layers, and this network is all Conv2d |
+| onnxruntime static int8 (random calibration, speed only) | no faster than fp32 |
+| torch bf16 autocast | 2-3x slower (no bf16 hardware) |
+| torch `optimize_for_inference`, channels-last | within the noise |
+
+The stride schedule, replayed on the model's real answers over 5241-5409 s: it
+finds something in 27% of frames, so it runs on 100% / 69% / 55% / 47% of frames
+at stride 1 / 2 / 4 / 8, keeping 98-99% of the frames with a find. The finds
+cluster where play is, so a stride saves about half during rallies, not more.
+
+**Projection.** The classic run of the whole match took 5.3 h (220 s per video
+minute, dead-time pre-pass on, pose on). Adding the far-region model at stride 4
+costs about 289,000 tracked frames x 0.55 x 0.33-0.43 s = **15-19 h more** in
+torch, or about 5 h more with onnxruntime at the 6 m region. **No variant measured
+brings a whole match well under 8 h**; the closest (onnxruntime, 3 m region,
+stride 4, about 3-4 h more) would still be 8-9 h, and it is not built because
+the model did not earn it (below). onnxruntime is therefore **not** added as a
+dependency.
+
+### Quality, 5250-5400 s (held out from training), `--no-pose`
+
+Against the SwingVision export (a weak reference, 29 shots: 14 far, 15 near),
+clock offset 1.99 s. The learned answers were computed once per frame by the
+production detector and replayed into otherwise identical runs; the region is
+applied by peak centre.
+
+| Run | recall | far recall | near recall | far precision | near precision |
+|---|---|---|---|---|---|
+| Classic | 24/29 | 9/14 | 15/15 | 9/17 | 15/21 |
+| Classic + backward growth (no stop at players) | 21/29 | 8/14 | 13/15 | 8/17 | 13/21 |
+| Classic + backward growth, stopping at players | 23/29 | 8/14 | 15/15 | 8/17 | 15/22 |
+| Hybrid, far region 6 m, stride 1 | 21/29 | 8/14 | 13/15 | 8/19 | 13/20 |
+
+* At the track level the hybrid is better: frames with a measured ball position
+  in the far region rose from 1,805 to 2,676 (+48%), and where both detectors had
+  the ball they agree to a median 1.9 px. The events stage, tuned on classic
+  tracks, did not turn that into more far shots.
+* The footage labels overlap this stretch at one point (5316.8 s); every run found
+  it as one point with the right server.
+* So **classic stays the default**: the hybrid does not improve far-end shots and
+  costs two near-end shots.
+
+### Two-direction linking (`BallConfig.extend_backward`, off)
+
+`link_candidates` already smoothed each chosen path in both directions (a Kalman
+filter forward, an RTS smoother back) and bridged silences up to `max_gap_seconds`
+inside it; it grew paths forward only. `extend_backward` adds the backward half:
+after paths are chosen, each grows backward from its own later motion, under the
+same gate, speed limit and gap reach, over the frames since the previous chosen
+path. It adds only detections (measured), never fills a silence longer than
+`max_gap_seconds`, and is refused when the longer path fails `judge`. Measured
+without a stop it cost three shots (table above): growing back past a hit joins
+the shot before to the shot after and removes the break the events stage looks
+for. `extend_stops_at_players` (default on) stops it at the first detection
+inside a player's box. That recovered the near end (15/15) but still lost one far
+shot and added one near false shot against plain classic, with far-region measured
+frames barely changed (1,805 -> 1,821). So `extend_backward` stays **off**: it is
+there to measure again once the events stage or the detector changes, not a win
+today.
+
+### What would change the answer
+
+* **A cheaper network**: WASB-SBDT's small HRNet (~1.5M parameters, three frames in,
+  three heatmaps out, MIT code; weights licence unchecked) would cost a fraction of
+  this U-Net per frame and covers three frames a pass. Retraining is a Colab run of
+  section 6 on the same exported data, about the same few GPU hours.
+* **Labels that are not the classic tracker's**: v1 imitates the tracker it was
+  meant to beat (2976/3129 within 10 px of tracker-made labels). Human-corrected far
+  frames (section 5, Corrections) are what would let it beat it.
+* **Events tuned on learned tracks**: the hybrid's extra far positions are there;
+  hit and bounce thresholds were set on classic tracks.
+* A finer far crop (the far ball is under a pixel at 512x288) would need a model
+  trained at that scale; running v1 at 2x is outside what it was trained on, and was
+  not measured.

@@ -343,6 +343,9 @@ def test_stopping_early_ends_the_decode_cleanly(steady_video):
     next(frames)
     frames.close()  # must not hang or leak the ffmpeg process
 
+    # A closed generator is finished: it yields nothing more.
+    assert next(frames, None) is None
+
 
 def test_frame_at_returns_the_first_frame_at_or_after_a_moment(vfr_video):
     index = video.build_pts_index(vfr_video)

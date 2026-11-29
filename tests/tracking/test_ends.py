@@ -80,19 +80,19 @@ def test_a_match_whose_changes_fit_the_serving_pattern_is_left_alone():
 
 def test_a_run_with_no_change_and_a_lean_in_its_break_gets_one():
     recorded = [swap(212.5, 150.0)]
-    logged = [candidate(741.0, 0.10), candidate(60.0, -0.6), candidate(222.0, 0.4, accepted=True)]
+    logged = [candidate(741.0, 0.12), candidate(60.0, -0.6), candidate(222.0, 0.4, accepted=True)]
     review = review_ends(recorded, logged, match())
 
     assert [round(s.pts, 1) for s in review.swaps] == [212.5, 652.5]
     added = review.swaps[1]
-    assert added.provenance is Provenance.INFERRED and added.confidence == pytest.approx(0.10)
+    assert added.provenance is Provenance.INFERRED and added.confidence == pytest.approx(0.12)
     assert "serving pattern requires" in added.reason
     (finding,) = review.findings
     assert finding["action"] == "change of ends added" and finding["points"] == 10
     assert finding["break"] == [555.0, 750.0]
     assert review.changed and "concluded from the rules" in review.notes[0]
     # What was judged across a long break, or accepted, is carried; mid-game is not.
-    assert [entry["margin"] for entry in review.candidates] == [0.1, 0.4]
+    assert [entry["margin"] for entry in review.candidates] == [0.12, 0.4]
     assert review.candidates[0]["break"] == [555.0, 750.0]
     assert review.to_dict()["findings"] == [finding]
 
@@ -137,3 +137,52 @@ def test_the_thresholds_are_settings():
     strict = EndsConfig(lean_margin=0.2)
     review = review_ends(recorded, [candidate(741.0, 0.10)], match(), strict)
     assert len(review.swaps) == 1
+
+
+# --- 2026-11-27 audit, T2 ---------------------------------------------------
+
+
+def _one_long_game(start=100.0):
+    """One deuce game served by A from the near end: 8 points plus 2 faults,
+    with a 40s ball-retrieval break in it; then B's game from the far end."""
+    points, t = [], start
+    for k in range(10):
+        points.append(ServedPoint(t, t + 6.0, "near", "A", fault=k in (2, 6)))
+        t += 46.0 if k == 4 else 20.0
+    for _ in range(4):
+        points.append(ServedPoint(t, t + 6.0, "far", "B"))
+        t += 20.0
+    return points
+
+
+def test_one_long_game_is_not_taken_for_two_games_from_one_end():
+    points = _one_long_game()
+    gap = (points[4].end, points[5].start)
+
+    review = review_ends([], [candidate(gap[0] + 5.0, 0.12, judged=gap[0] + 20.0)], points)
+
+    assert review.changed is False
+    assert review.findings == ()
+
+
+def test_faults_do_not_count_toward_a_run():
+    # Two servers, 9 attempts of which 2 are faults: 7 points, under 8.
+    points = [ServedPoint(k * 20.0, k * 20.0 + 5, "near", "A", fault=k in (1, 3)) for k in range(5)]
+    points += [ServedPoint(200 + k * 20.0, 205 + k * 20.0, "near", "B") for k in range(4)]
+    points += [ServedPoint(400.0, 405.0, "far", "A")]
+
+    assert review_ends([], [], points).findings == ()
+
+
+def test_a_faint_lean_is_not_enough_to_add_a_change_of_ends():
+    points = game(20.0, "near", 4) + game(300.0, "near", 4) + game(450.0, "far", 4)
+    points = [
+        ServedPoint(p.start, p.end, p.server_side, "A" if i < 4 or i >= 8 else "B")
+        for i, p in enumerate(points)
+    ]
+
+    faint = review_ends([], [candidate(150.0, 0.02, judged=290.0)], points)
+    clear = review_ends([], [candidate(150.0, 0.12, judged=290.0)], points)
+
+    assert faint.changed is False
+    assert clear.changed is True

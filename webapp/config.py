@@ -55,6 +55,13 @@ class WebAppConfig:
             doubles it. Override with RALLYAI_MAX_UPLOAD_MB when even this
             isn't enough; the cap exists at all so a runaway request
             fails fast instead of filling the disk.
+        max_chunk_bytes: The most one phone upload chunk may carry. Each
+            chunk is written to disk as it streams in, but a cap keeps a
+            single request from being unbounded.
+        lan: Whether the server was started with `--lan`, i.e. bound to
+            every interface so a phone on the same Wi-Fi can reach it.
+            Only describes the bind - it opens nothing by itself - so the
+            pairing panel can say plainly when a phone cannot connect yet.
     """
 
     uploads_dir: Path = _REPO_ROOT / "data" / "uploads"
@@ -62,6 +69,8 @@ class WebAppConfig:
     submissions_dir: Path = _REPO_ROOT / "data" / "submissions"
     pairing_code_ttl_seconds: int = 300
     max_content_length: int = field(default_factory=_max_upload_bytes)
+    max_chunk_bytes: int = 64 * 1024 * 1024
+    lan: bool = False
 
     @property
     def pairing_path(self) -> Path:

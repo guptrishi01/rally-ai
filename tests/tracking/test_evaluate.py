@@ -230,9 +230,9 @@ def test_confirmations_are_scored_apart_for_calls_suggestions_and_unknowns():
     assert "suggestions      0/1 (0%)" in text and "no winner given  1 point(s)" in text
     assert result.to_dict()["unknown"] == 1
     assert evaluate.winner_calls(record) == {
-        1: {"call": "confident", "host_won": points[0].point_won},
-        2: {"call": "suggestion", "host_won": not points[1].point_won},
-        3: {"call": "unknown", "host_won": None},
+        1: {"call": "confident", "host_won": points[0].point_won, "basis": None},
+        2: {"call": "suggestion", "host_won": not points[1].point_won, "basis": None},
+        3: {"call": "unknown", "host_won": None, "basis": None},
     }
     plain, _ = _staged()
     assert evaluate.winner_calls(plain) == {}
@@ -250,8 +250,8 @@ def test_who_won_is_scored_in_three_rows_when_the_calls_are_given():
         (3, 70.0, "host", 2, "Net"),
     )
     calls = {
-        1: {"call": "confident", "host_won": True},
-        2: {"call": "suggestion", "host_won": False},
+        1: {"call": "confident", "host_won": True, "basis": "estimated"},
+        2: {"call": "suggestion", "host_won": False, "basis": "rules"},
     }  # point 3 has no call at all: unknown
     result = evaluate.compare_points(
         reference, tracker, reference_host="Me", tracker_host="Me", clock_offset=OFFSET,
@@ -266,6 +266,14 @@ def test_who_won_is_scored_in_three_rows_when_the_calls_are_given():
     text = "\n".join(result.lines())
     assert "tracker 0-0 (as staged)." in text and "no winner given  1 point(s)" in text
     assert result.to_dict()["suggested"] == {"hits": 0, "total": 1, "value": 0.0}
+    # The rules' only possible winner is a suggestion too, scored on its own line.
+    assert str(result.suggested_by_rules) == "0/1 (0%)" and "by the rules   0/1 (0%)" in text
+    assert result.to_dict()["suggested_by_rules"]["total"] == 1
+    # Confident calls are split by what they rest on; a landing estimated with
+    # room to spare is its own line, and bases with no calls are left out.
+    assert result.called_by_basis == {"estimated": evaluate.Ratio(1, 1)}
+    assert "    estimated    1/1 (100%)  (called: landing estimated" in text
+    assert result.to_dict()["called_by_basis"]["estimated"]["total"] == 1
     shots = evaluate.compare_shots(
         reference, tracker, reference_host="Me", tracker_host="Me", clock_offset=OFFSET,
         calls=calls,

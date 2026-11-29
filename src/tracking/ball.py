@@ -27,9 +27,13 @@ Detectors
   ball. This grew out of the three-frame difference in
   `swingvision_import.footage.compose_ball_path`.
 * `HeatmapBallDetector` (Track B, learned). The slot for a TrackNet-style
-  model: it turns a model's heatmap into the same candidates. **No such
-  model has been trained**; `models.load_ball_heatmap` raises
-  `WeightsMissingError`.
+  model: it turns a model's heatmap into the same candidates. One model
+  is pinned (`ball-heatmap-v1`, trained to imitate the classic tracker);
+  on a CPU it is run on reduced frames, optionally on the far end only
+  and at a stride (`HeatmapConfig`). It claims no blob size.
+* `HybridBallDetector`: both of the above, the learned model only where
+  it is told to run. Opt-in: docs/ball-model-training.md, section 9,
+  has what it measured.
 
 What the track does and does not claim
 --------------------------------------
@@ -72,7 +76,7 @@ import cv2
 import numpy as np
 
 from .calibrate import Calibration
-from .config import BallConfig
+from .config import BallConfig, HeatmapConfig
 from .court import COURT_LENGTH_M, DOUBLES_WIDTH_M, NET_Y_M, Point, camera_from_homography
 from .players import PlayerTracks
 from .provenance import Provenance, provenance_counts
@@ -105,7 +109,8 @@ class BallCandidate:
     Attributes:
         xy: Its centre, (x, y) pixels.
         score: How ball-like it looks on its own, 0 to 1.
-        extent: Its longest side in pixels.
+        extent: Its longest side in pixels; 0 when the detector does not
+            measure size (a learned heatmap's spread is not the ball's).
     """
 
     xy: Point
@@ -319,6 +324,50 @@ class FlightVolume:
         room = max(config.size_tolerance - 1.0, 1e-6)
         fit = np.clip((config.size_tolerance - off) / room, 0.0, 1.0)
         return np.where(np.isnan(near), 0.0, fit)
+
+    def far_box(self, height_m: float, margin_px: int = 0) -> tuple[int, int, int, int] | None:
+        """Bounds the part of the picture a ball over the far half can be in.
+
+        The box is from the net to `court_margin_m` behind the far
+        baseline, `side_margin_m` beside the sidelines, and from the
+        ground up to `height_m`; its eight corners are projected through
+        the recovered camera.
+
+        Args:
+            height_m: How high above the court the box reaches.
+            margin_px: Pixels added on every side.
+
+        Returns:
+            (top, bottom, left, right) in image pixels, clipped to the
+            frame, or None when there is no camera or the box is not in
+            front of it.
+        """
+        if not self.ok:
+            return None
+        across = DOUBLES_WIDTH_M / 2 + self._config.side_margin_m
+        far = COURT_LENGTH_M + self._config.court_margin_m
+        corners = np.array(
+            [
+                [x, y, z, 1.0]
+                for x in (-across, across)
+                for y in (NET_Y_M, far)
+                for z in (0.0, height_m)
+            ]
+        )
+        mapped = corners @ self._camera.T
+        if not (mapped[:, 2] > 0).all():
+            return None
+        points = mapped[:, :2] / mapped[:, 2:]
+        wide, tall = self._size
+        left, top = np.floor(points.min(axis=0)) - margin_px
+        right, bottom = np.ceil(points.max(axis=0)) + margin_px
+        box = (
+            int(np.clip(top, 0, tall)),
+            int(np.clip(bottom, 0, tall)),
+            int(np.clip(left, 0, wide)),
+            int(np.clip(right, 0, wide)),
+        )
+        return box if box[1] > box[0] and box[3] > box[2] else None
 
     def region(self, step: int = 8) -> np.ndarray:
         """Marks the pixels whose line of sight enters the box at all.
@@ -552,15 +601,70 @@ class HeatmapModel(Protocol):
         ...
 
 
+def heatmap_peaks(
+    heat: np.ndarray, threshold: float, limit: int
+) -> list[tuple[float, float, float, float]]:
+    """Finds the peaks of a heatmap.
+
+    Args:
+        heat: (h, w) array in 0..1.
+        threshold: Smallest value a peak's pixels need.
+        limit: Most peaks returned.
+
+    Returns:
+        (x, y, height, extent) per peak, highest first: the value-weighted
+        centre of each connected area above `threshold` in heatmap pixels,
+        its highest value, and its longer side.
+    """
+    hot = (heat >= threshold).astype(np.uint8)
+    count, labels, stats, _ = cv2.connectedComponentsWithStats(hot, connectivity=8)
+    found = []
+    for label in range(1, count):
+        x0, y0 = stats[label, cv2.CC_STAT_LEFT], stats[label, cv2.CC_STAT_TOP]
+        wide, tall = stats[label, cv2.CC_STAT_WIDTH], stats[label, cv2.CC_STAT_HEIGHT]
+        inside = labels[y0 : y0 + tall, x0 : x0 + wide] == label
+        rows, columns = np.nonzero(inside)
+        weights = heat[y0 : y0 + tall, x0 : x0 + wide][rows, columns]
+        found.append(
+            (
+                float((columns * weights).sum() / weights.sum()) + x0,
+                float((rows * weights).sum() / weights.sum()) + y0,
+                float(np.clip(weights.max(), 0.0, 1.0)),
+                float(max(wide, tall)),
+            )
+        )
+    found.sort(key=lambda peak: -peak[2])
+    return found[:limit]
+
+
+def _aligned(low: int, high: int, limit: int, multiple: int) -> tuple[int, int]:
+    """Widens [low, high) to a multiple of `multiple` long, kept inside [0, limit)."""
+    length = min(limit - limit % multiple, -(-(high - low) // multiple) * multiple)
+    low = int(np.clip(low, 0, limit - length))
+    return low, low + length
+
+
 class HeatmapBallDetector:
     """Track B: candidates from a learned temporal heatmap model.
 
-    The plumbing only. It needs a trained model, and none exists yet -
-    `tracking.models.load_ball_heatmap` raises `WeightsMissingError`.
+    Two ways to run it:
+
+    * Without `heatmap` settings (the original slot) every frame goes to
+      `model.predict` as it is, and the model resizes it itself.
+    * With `heatmap` settings (`HeatmapConfig`) frames are first reduced
+      to the model's training size with area averaging - what the
+      training frames went through. The model then runs on a region of
+      them (`region`), and optionally only on every `stride`-th frame
+      until it finds something. Candidates come back in full-frame pixels.
 
     Attributes:
-        name: The model's provenance name.
-        span: Frames between the judged frame and each comparison frame.
+        name: Provenance name: the model's, plus the settings it was run
+            with when `heatmap` is given.
+        span: Frames either side of the judged frame the stream must hold:
+            the model's own frame spacing, plus the look-ahead a stride
+            needs.
+        frames_run: Frames the model was actually run on.
+        frames_skipped: Judged frames it was not run on (stride).
     """
 
     def __init__(
@@ -569,61 +673,286 @@ class HeatmapBallDetector:
         config: BallConfig | None = None,
         name: str = "ball-heatmap",
         span: int = 1,
+        heatmap: HeatmapConfig | None = None,
+        calibration: Calibration | None = None,
+        frame_rate: float | None = None,
     ) -> None:
         """Initializes the detector.
 
         Args:
-            model: The loaded model.
-            config: Supplies the peak threshold and the candidate limit.
+            model: The loaded model. A region is run on its own only when
+                it has `predict_region` (and `can_crop`, when it says);
+                otherwise the whole reduced frame is scored.
+            config: Supplies the peak threshold, the candidate limit and
+                the flight volume's margins.
             name: Provenance name, e.g. `LoadedModel.source`.
             span: Frame spacing the model was trained with.
+            heatmap: How to run it; None for frames as they are, every
+                frame, whole picture.
+            calibration: Places the "far" region; without it the whole
+                picture is used.
+            frame_rate: Frames per second, for `dense_seconds` (60 assumed
+                when unknown).
+
+        Raises:
+            ValueError: If `heatmap.region` or `heatmap.stride` is not valid.
         """
         self._model = model
         self._config = config or BallConfig()
-        self.name = name
-        self.span = span
+        self._gap = max(1, int(span))
+        self._settings = heatmap
+        self._calibration = calibration
+        self.frames_run = 0
+        self.frames_skipped = 0
+        if heatmap is None:
+            self.name, self.span = name, self._gap
+            return
+        if heatmap.region not in ("frame", "far"):
+            raise ValueError(f"Unknown heatmap region {heatmap.region!r}; use 'frame' or 'far'.")
+        if heatmap.stride < 1:
+            raise ValueError("heatmap.stride must be at least 1.")
+        self.name = f"{name} [{heatmap.tag()}]"
+        self._ahead = heatmap.stride - 1
+        self.span = self._gap + self._ahead
+        rate = frame_rate if frame_rate and frame_rate > 0 else 60.0
+        self._dense_frames = max(0, round(heatmap.dense_seconds * rate))
+        self._dense_until = -1
+        self._frames: dict[int, np.ndarray] = {}
+        self._results: dict[int, list[BallCandidate]] = {}
+        self._seq = 0
+        self._box: tuple[int, int, int, int] | None = None
+        self._scale = (1.0, 1.0)
+        self._whole = True
 
-    def prepare(self, image: np.ndarray) -> np.ndarray:
-        """Passes the frame through; the model takes raw frames.
+    def _setup(self, shape: tuple[int, int]) -> None:
+        """Works out the reduction and the region for this frame size."""
+        settings = self._settings
+        wide, tall = settings.input_size
+        self._scale = (wide / shape[1], tall / shape[0])
+        box = (0, tall, 0, wide)
+        calibration = self._calibration
+        fits = calibration is not None and calibration.image_size == (shape[1], shape[0])
+        found = None
+        crops = hasattr(self._model, "predict_region") and getattr(self._model, "can_crop", True)
+        if settings.region == "far" and not crops:
+            logger.warning("This ball model cannot score a region alone; scoring the whole frame.")
+        elif settings.region == "far" and fits:
+            volume = FlightVolume(calibration, self._config)
+            found = volume.far_box(settings.region_height_m, settings.region_margin_px)
+        if found is not None:
+            top, bottom, left, right = found
+            sx, sy = self._scale
+            rows = _aligned(int(top * sy), int(np.ceil(bottom * sy)), tall, 8)
+            columns = _aligned(int(left * sx), int(np.ceil(right * sx)), wide, 8)
+            box = (*rows, *columns)
+        elif settings.region == "far" and crops:
+            logger.warning("No usable calibration for the far region; scoring the whole frame.")
+        self._box = box
+        self._whole = box == (0, tall, 0, wide)
+        logger.info(
+            "Learned ball model runs on rows %d-%d, columns %d-%d of the %dx%d reduced frame.",
+            *box,
+            wide,
+            tall,
+        )
+
+    def prepare(self, image: np.ndarray) -> Any:
+        """Reduces one frame to what the model needs.
 
         Args:
             image: (H, W, 3) uint8 RGB frame.
 
         Returns:
-            The same frame.
+            The frame itself without `heatmap` settings; otherwise a
+            sequence number for the reduced region it keeps.
         """
-        return image
+        if self._settings is None:
+            return image
+        if self._box is None:
+            self._setup(image.shape[:2])
+        top, bottom, left, right = self._box
+        small = cv2.resize(image, self._settings.input_size, interpolation=cv2.INTER_AREA)
+        number = self._seq
+        self._seq += 1
+        self._frames[number] = np.ascontiguousarray(small[top:bottom, left:right])
+        return number
 
-    def detect(
-        self, before: np.ndarray, current: np.ndarray, after: np.ndarray
-    ) -> list[BallCandidate]:
+    def _score(self, frames: np.ndarray) -> list[BallCandidate]:
+        """Runs the model on three frames and returns full-frame candidates.
+
+        Raises:
+            ValueError: If the heatmap is not the size of the frames it was
+                given (the whole frame, the reduced frame or the region).
+        """
+        config = self._config
+        self.frames_run += 1
+        if self._settings is None:
+            heat = self._checked(self._model.predict(frames), frames)
+            peaks = heatmap_peaks(heat, config.heatmap_threshold, config.max_candidates)
+            return [BallCandidate((x, y), score) for x, y, score, _ in peaks]
+        top, _, left, _ = self._box
+        if self._whole:
+            heat = self._checked(self._model.predict(frames), frames)
+        else:
+            heat = self._checked(self._model.predict_region(frames), frames)
+        peaks = heatmap_peaks(heat, config.heatmap_threshold, config.max_candidates)
+        sx, sy = self._scale
+        return [
+            BallCandidate(((x + left + 0.5) / sx - 0.5, (y + top + 0.5) / sy - 0.5), score)
+            for x, y, score, _ in peaks
+        ]
+
+    def _checked(self, heat: Any, frames: np.ndarray) -> np.ndarray:
+        """Refuses a heatmap that is not the size of the frames it scored.
+
+        Peaks are read as pixel positions in those frames (and then scaled
+        and offset back to the full frame), so a heatmap of another size
+        would put every candidate somewhere it is not.
+        """
+        heat = np.asarray(heat, dtype=float)
+        if heat.shape != frames.shape[1:3]:
+            raise ValueError(
+                f"{self.name}: the model's heatmap is {heat.shape}, the frames it scored are "
+                f"{frames.shape[1:3]}; they must match to place the ball."
+            )
+        return heat
+
+    def _run(self, number: int) -> list[BallCandidate]:
+        """Scores one held frame, with its neighbours, once; remembers the answer."""
+        if number not in self._results:
+            gap, held = self._gap, self._frames
+            trio = np.stack([held[number - gap], held[number], held[number + gap]])
+            self._results[number] = self._score(trio)
+            if self._results[number]:
+                self._dense_until = max(self._dense_until, number + self._dense_frames)
+        return self._results[number]
+
+    def detect(self, before: Any, current: Any, after: Any) -> list[BallCandidate]:
         """Turns the model's heatmap for the middle frame into candidates.
 
         Args:
-            before: The frame `span` earlier.
-            current: The frame being judged.
-            after: The frame `span` later.
+            before: `prepare`'s result for the frame `span` earlier.
+            current: The same for the frame being judged.
+            after: The same for the frame `span` later.
 
         Returns:
             One candidate per heatmap peak above `heatmap_threshold`, at
-            the peak's weighted centre, scored by its height.
+            the peak's weighted centre, scored by its height, in full-frame
+            pixels. Empty for a frame the stride left out.
         """
-        config = self._config
-        heat = np.asarray(self._model.predict(np.stack([before, current, after])), dtype=float)
-        hot = (heat >= config.heatmap_threshold).astype(np.uint8)
-        count, labels, stats, _ = cv2.connectedComponentsWithStats(hot, connectivity=8)
-        found = []
-        for label in range(1, count):
-            rows, columns = np.nonzero(labels == label)
-            weights = heat[rows, columns]
-            centre = (
-                float((columns * weights).sum() / weights.sum()),
-                float((rows * weights).sum() / weights.sum()),
+        if self._settings is None:
+            return self._score(np.stack([before, current, after]))
+        number = int(current)
+        stride = self._settings.stride
+        probe = number + self._ahead
+        if stride > 1 and probe % stride == 0 and probe + self._gap in self._frames:
+            # A look ahead: a find there makes every frame from this one on dense.
+            self._run(probe)
+        if number in self._results or stride == 1 or number <= self._dense_until:
+            found = self._run(number)
+        else:
+            self.frames_skipped += 1
+            found = []
+        for old in [key for key in self._frames if key < number - self._gap]:
+            del self._frames[old]
+        for old in [key for key in self._results if key <= number]:
+            del self._results[old]
+        return found
+
+
+class HybridBallDetector:
+    """The classic detector everywhere, plus the learned model where it runs.
+
+    Each frame gets the classic detector's candidates and the learned
+    model's; a pair closer than `merge_px` is kept once, at the learned
+    position, with the higher score. The linker then picks the path, as
+    it always does - the two detectors are evidence, not votes.
+
+    Attributes:
+        name: "<classic>+<learned>" provenance.
+        span: The larger of the two detectors' spans.
+    """
+
+    def __init__(
+        self,
+        classic: BallDetector,
+        learned: BallDetector,
+        config: BallConfig | None = None,
+        merge_px: float = 8.0,
+    ) -> None:
+        """Initializes the detector.
+
+        Args:
+            classic: Usually a `MotionBallDetector`.
+            learned: Usually a `HeatmapBallDetector` with `heatmap` settings.
+            config: Supplies the candidate limit.
+            merge_px: Distance, full-frame pixels, under which two
+                candidates are one.
+        """
+        self._classic, self._learned = classic, learned
+        self._config = config or BallConfig()
+        self._merge = merge_px
+        self.name = f"{classic.name}+{learned.name}"
+        self.span = max(int(classic.span), int(learned.span))
+        self._held: dict[int, tuple[Any, Any]] = {}
+        self._seq = 0
+
+    def prepare(self, image: np.ndarray) -> int:
+        """Prepares the frame for both detectors.
+
+        Args:
+            image: (H, W, 3) uint8 RGB frame.
+
+        Returns:
+            A sequence number for what both prepared.
+        """
+        number = self._seq
+        self._seq += 1
+        self._held[number] = (self._classic.prepare(image), self._learned.prepare(image))
+        return number
+
+    def detect(self, before: int, current: int, after: int) -> list[BallCandidate]:
+        """Proposes both detectors' candidates for the middle frame.
+
+        Args:
+            before: Sequence number of the frame `span` earlier.
+            current: That of the frame being judged.
+            after: That of the frame `span` later.
+
+        Returns:
+            The merged candidates, best first.
+        """
+        held = self._held
+        one, two = int(self._classic.span), int(self._learned.span)
+        classic = self._classic.detect(
+            held[current - one][0], held[current][0], held[current + one][0]
+        )
+        learned = self._learned.detect(
+            held[current - two][1], held[current][1], held[current + two][1]
+        )
+        merged = list(learned)
+        for candidate in classic:
+            close = next(
+                (
+                    index
+                    for index, other in enumerate(merged[: len(learned)])
+                    if np.hypot(other.xy[0] - candidate.xy[0], other.xy[1] - candidate.xy[1])
+                    < self._merge
+                ),
+                None,
             )
-            extent = float(max(stats[label, cv2.CC_STAT_WIDTH], stats[label, cv2.CC_STAT_HEIGHT]))
-            found.append(BallCandidate(centre, float(np.clip(weights.max(), 0.0, 1.0)), extent))
-        found.sort(key=lambda candidate: -candidate.score)
-        return found[: config.max_candidates]
+            if close is None:
+                merged.append(candidate)
+            else:
+                # The learned position, the better score, and the classic
+                # blob's size - the only measured size there is.
+                kept = merged[close]
+                size = kept.extent or candidate.extent
+                merged[close] = BallCandidate(kept.xy, max(kept.score, candidate.score), size)
+        for old in [key for key in held if key <= current - self.span]:
+            del held[old]
+        merged.sort(key=lambda candidate: -candidate.score)
+        return merged[: self._config.max_candidates]
 
 
 class CandidateStream:
@@ -839,7 +1168,8 @@ class BallObservation:
         provenance: `MEASURED` or `INTERPOLATED`, matching `visibility`.
         segment: Index into `BallTrack.segments`.
         extent: The detected blob's longest side in pixels; None when
-            bridged.
+            bridged, or when the detector does not measure size (a
+            heatmap's spread is not the ball's size).
         in_player_box: True when a measured detection lay inside a
             player's (padded) box - where a hand, a racket or a shoe is
             as likely as the ball. Always False without player tracks,
@@ -1439,6 +1769,70 @@ class _Linker:
         path.value = evidence * float(np.exp(-config.smoothness_weight * path.roughness))
         return path.value >= config.min_segment_score
 
+    def extend_back(self, path: _Path, floor: int) -> _Path:
+        """Grows a chosen path backward in time, using what came after.
+
+        Paths are grown forward from a seed, so a flight's start is lost
+        when its first detections were too sparse to seed, or when they
+        belonged to a shorter path that lost to this one in `_choose`.
+        Here the path's own later motion predicts backward instead, under
+        the same gate, speed limit and gap reach as `grow`. Nothing is
+        invented: only detections are added, and frames between them are
+        bridged later exactly as inside any segment.
+
+        Args:
+            path: A chosen path (at least two nodes).
+            floor: Last frame position of the chosen path before it; the
+                extension never reaches it.
+
+        Returns:
+            The extended path, or `path` unchanged when nothing was added
+            or the result fails `judge`.
+        """
+        config = self.config
+        (first, a), (second, b) = path.nodes[0], path.nodes[1]
+        spot = self.points[first][a]
+        velocity = (self.points[second][b] - spot) / (self.pts[second] - self.pts[first])
+        added: list[tuple[int, int]] = []
+        errors: list[float] = []
+        last, position = first, first - 1
+        base = config.gate * self.width
+        while position > floor:
+            waited = self.pts[last] - self.pts[position]
+            if waited > self.reach:
+                break
+            points = self.points[position]
+            if not len(points) or waited <= 0:
+                position -= 1
+                continue
+            guess = spot - velocity * waited
+            radius = base + config.gate_speed_factor * float(np.hypot(*velocity)) * waited
+            offset = points - guess
+            miss = np.hypot(offset[:, 0], offset[:, 1])
+            hop = points - self.points[last][(added[-1] if added else path.nodes[0])[1]]
+            fits = (miss <= radius) & (
+                np.hypot(hop[:, 0], hop[:, 1]) <= self.limits[position] * waited
+            )
+            if not fits.any():
+                position -= 1
+                continue
+            cost = np.where(fits, miss / radius - 0.5 * self.scores[position], np.inf)
+            choice = int(np.argmin(cost))
+            if config.extend_stops_at_players and self.boxed[position][choice]:
+                # At a player the flight most likely began (a hit): earlier
+                # detections there belong to the shot before.
+                break
+            spot = guess + config.follow_gain * offset[choice]
+            velocity = velocity - config.velocity_gain * offset[choice] / waited
+            errors.append(float(min(miss[choice] / radius, 2.0)))
+            added.append((position, choice))
+            last = position
+            position -= 1
+        if not added:
+            return path
+        longer = _Path(nodes=added[::-1] + path.nodes, errors=errors[::-1] + path.errors)
+        return longer if self.judge(longer) else path
+
     def paths(self) -> list[_Path]:
         """Builds every acceptable candidate path."""
         kept = []
@@ -1576,6 +1970,11 @@ def link_candidates(
     numbers = np.array([frame.frame for frame in frames], dtype=np.int64)
     linker = _Linker(frames, image_size, calibration, players, config)
     chosen = _choose(linker.paths()) if len(frames) else []
+    if config.extend_backward:
+        floor = -1
+        for index, path in enumerate(chosen):
+            chosen[index] = linker.extend_back(path, floor)
+            floor = chosen[index].nodes[-1][0]
     observations: list[BallObservation] = []
     segments: list[BallSegment] = []
     known = np.zeros(len(frames), dtype=bool)
@@ -1592,7 +1991,7 @@ def link_candidates(
                 xy = linker.points[position][seen[position]]
                 confidence = float(np.clip(scores[position] * quality, 0.0, 1.0))
                 visible, origin = Visibility.VISIBLE, Provenance.MEASURED
-                extent = float(linker.extents[position][seen[position]])
+                extent = float(linker.extents[position][seen[position]]) or None
                 boxed = bool(linker.boxed[position][seen[position]])
             else:
                 xy = state[:2]
