@@ -332,3 +332,95 @@ def test_a_stride_that_is_not_a_positive_whole_number_is_refused(stride):
     with pytest.raises(SystemExit) as caught:
         track_match.build_parser().parse_args(["v.mp4", *BASE, "--ball-stride", stride])
     assert caught.value.code == 2
+
+
+class _LoadedV2:
+    model = object()
+    source = "ball-heatmap-v2@test"
+
+
+def _learned_v2(monkeypatch, *extra):
+    """Builds the pipeline for `extra` with the v2 loader replaced; returns (pipeline, asks)."""
+    from tracking import models
+
+    asked = []
+    monkeypatch.setattr(
+        models,
+        "load_ball_peaks",
+        lambda config, threads: asked.append((config.ball_model, threads)) or _LoadedV2(),
+    )
+    monkeypatch.setattr(models, "load_ball_heatmap", lambda *a: pytest.fail("v1 loader used"))
+    args = track_match.build_parser().parse_args(
+        ["v.mp4", *BASE, "--ball-model", "ball-heatmap-v2", *extra]
+    )
+    return track_match.build_pipeline(args), asked
+
+
+def test_ball_heatmap_v2_is_opt_in_and_builds_the_two_stage_detector(monkeypatch):
+    from tracking import ball
+
+    pipeline, asked = _learned_v2(monkeypatch, "--ball-detector", "learned")
+    detector = pipeline.stages.ball_detector(None, 60.0)
+    pipeline.stages.ball_detector(None, 60.0)
+    assert asked == [("ball-heatmap-v2", None)]
+    assert pipeline.config.models.ball_model == "ball-heatmap-v2"
+    assert pipeline.config.heatmap.contract == "v2"
+    assert isinstance(detector, ball.HeatmapV2Detector) and detector.span == 2
+    assert detector.name == "ball-heatmap-v2@test [v2 512x288+fine(6m x0.75) bg 15x1s]"
+    assert detector.name == pipeline.stages.ball_detector.detector_name
+
+
+def test_the_v2_hybrid_runs_the_far_court_stage_alone_by_default(monkeypatch):
+    from tracking import ball
+
+    pipeline, _ = _learned_v2(monkeypatch, "--ball-detector", "hybrid")
+    detector = pipeline.stages.ball_detector(None, 60.0)
+    assert isinstance(detector, ball.HybridBallDetector)
+    assert detector.name == "motion-ball-v1+ball-heatmap-v2@test [v2 fine(6m x0.75) bg 15x1s]"
+
+
+def test_changing_the_ball_model_changes_what_the_checkpoints_are_fingerprinted_by(monkeypatch):
+    v1, _ = _learned(monkeypatch, "--ball-detector", "learned")
+    v2, _ = _learned_v2(monkeypatch, "--ball-detector", "learned")
+    # Both feed TrackerPipeline._fingerprint: the models entry and the detector's name.
+    assert repr(v1.config.models) != repr(v2.config.models)
+    assert v1.stages.ball_detector.detector_name != v2.stages.ball_detector.detector_name
+
+
+def test_restaging_with_v2_loads_nothing_until_a_detector_is_built(monkeypatch):
+    from tracking import models
+
+    pipeline, asked = _learned_v2(monkeypatch, "--ball-detector", "learned", "--restage")
+    spec = models.model_spec("ball-heatmap-v2")
+    assert asked == [] and pipeline.stages.ball_detector.detector_name == (
+        f"{spec.name}@{spec.release} [v2 512x288+fine(6m x0.75) bg 15x1s]"
+    )
+
+
+def test_a_stride_with_v2_is_a_problem_the_user_can_fix(video, capsys, tmp_path):
+    with pytest.raises(SystemExit) as caught:
+        track_match.main(
+            [str(video), *BASE, "--ball-detector", "learned", "--ball-model", "ball-heatmap-v2",
+             "--ball-stride", "3", "--pending-dir", str(tmp_path)]
+        )
+    assert caught.value.code == 2
+    assert "--ball-stride must be 1 with ball-heatmap-v2" in capsys.readouterr().err
+
+
+def test_the_v2_compat_file_runs_through_the_v1_path(monkeypatch):
+    from tracking import ball
+
+    asked = []
+    from tracking import models
+
+    monkeypatch.setattr(
+        models,
+        "load_ball_heatmap",
+        lambda config, threads, size: asked.append(config.ball_model) or _Loaded(),
+    )
+    args = track_match.build_parser().parse_args(
+        ["v.mp4", *BASE, "--ball-detector", "learned", "--ball-model", "ball-heatmap-v2-compat"]
+    )
+    pipeline = track_match.build_pipeline(args)
+    assert asked == ["ball-heatmap-v2-compat"] and pipeline.config.heatmap.contract == "v1"
+    assert isinstance(pipeline.stages.ball_detector(None, 60.0), ball.HeatmapBallDetector)

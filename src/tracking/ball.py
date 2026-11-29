@@ -31,9 +31,12 @@ Detectors
   is pinned (`ball-heatmap-v1`, trained to imitate the classic tracker);
   on a CPU it is run on reduced frames, optionally on the far end only
   and at a stride (`HeatmapConfig`). It claims no blob size.
-* `HybridBallDetector`: both of the above, the learned model only where
-  it is told to run. Opt-in: docs/ball-model-training.md, section 9,
-  has what it measured.
+* `HeatmapV2Detector` (Track B, `ball-heatmap-v2`): one pass answers three
+  frames with peaks, from a whole-picture stage and a far-court stage cut
+  from the full frame, with a running median background. Opt-in.
+* `HybridBallDetector`: the classic detector plus a learned one, the
+  learned model only where it is told to run. Opt-in:
+  docs/ball-model-training.md, sections 9 and 10, have what was measured.
 
 What the track does and does not claim
 --------------------------------------
@@ -66,6 +69,7 @@ from __future__ import annotations
 
 import bisect
 import logging
+import math
 from collections import deque
 from collections.abc import Iterable, Iterator, Sequence
 from dataclasses import dataclass, field
@@ -856,6 +860,289 @@ class HeatmapBallDetector:
         for old in [key for key in self._frames if key < number - self._gap]:
             del self._frames[old]
         for old in [key for key in self._results if key <= number]:
+            del self._results[old]
+        return found
+
+
+@runtime_checkable
+class PeakModel(Protocol):
+    """One stage of a v2 ball model: three frames in, peaks out."""
+
+    def peaks(self, frames: np.ndarray, background: np.ndarray) -> np.ndarray:
+        """Finds ball candidates in three consecutive frames.
+
+        Args:
+            frames: (3, H, W, 3) uint8 RGB, in play order.
+            background: (H, W, 3) uint8 RGB, the same size.
+
+        Returns:
+            (3, k, 3) floats: per frame, (x, y, score) best first, in the
+            input's own pixels.
+        """
+        ...
+
+
+def aligned_box(
+    box: tuple[int, int, int, int],
+    image_size: tuple[int, int],
+    scale: float = 1.0,
+    multiple: int = 16,
+) -> tuple[int, int, int, int]:
+    """Widens a full-frame box so that, at `scale`, both sides divide by `multiple`.
+
+    The same rule the v2 training kit cut its far-court crops with
+    (`far_box.aligned_box`): each side is grown about its centre to a
+    multiple of `multiple / scale` pixels and kept inside the frame.
+
+    Args:
+        box: (top, bottom, left, right) full-frame pixels.
+        image_size: (width, height) of the full frame.
+        scale: The scale the crop is reduced to.
+        multiple: What the reduced sides must divide by.
+
+    Returns:
+        (top, bottom, left, right) full-frame pixels.
+    """
+    width, height = image_size
+    step = multiple / scale
+
+    def widen(low: int, high: int, limit: int) -> tuple[int, int]:
+        """Grows [low, high) about its centre to a multiple of `step`."""
+        length = math.ceil((high - low) / step) * step
+        length = min(length, math.floor(limit / step) * step)
+        centre = (low + high) / 2
+        start = int(round(min(max(centre - length / 2, 0), limit - length)))
+        return start, start + int(round(length))
+
+    top, bottom = widen(box[0], box[1], height)
+    left, right = widen(box[2], box[3], width)
+    return top, bottom, left, right
+
+
+class HeatmapV2Detector:
+    """Track B, `ball-heatmap-v2`: three frames per pass, two stages, peaks only.
+
+    Frames are taken in non-overlapping windows (3k, 3k+1, 3k+2), and one
+    pass of each stage answers all three, so every frame still gets its own
+    answer for a third of the passes. The stages:
+
+    * coarse: the whole frame reduced to `input_size` (512x288) with area
+      averaging;
+    * fine: the far-court box (`FlightVolume.far_box`, widened by
+      `aligned_box` so the reduced crop divides by 16) cut from the full
+      frame and reduced by `fine_scale` - where the far ball is about two
+      pixels instead of under one.
+
+    Each stage is also given a background picture: the per-pixel median of
+    the last `background_frames` frames stored every `background_every_s`
+    seconds, at the stage's own size; until that many are stored, the
+    median of the window's own three frames (which training also used).
+
+    Peaks of at least `BallConfig.heatmap_threshold` become candidates with
+    no size. The fine stage's are used inside its box; a coarse peak inside
+    the box is dropped whenever the fine stage ran. `region` "far" runs the
+    fine stage alone; without a usable calibration there is no box and the
+    coarse stage covers the whole frame.
+
+    Attributes:
+        name: Provenance name: the model's plus `HeatmapConfig.tag()`.
+        span: 2 - any frame of a window is at most two frames from its ends.
+        frames_run: Windows (passes) run.
+        box: The fine stage's full-frame box (top, bottom, left, right), or
+            None before the first frame or when there is none.
+    """
+
+    span = 2
+
+    def __init__(
+        self,
+        model: Any,
+        config: BallConfig | None = None,
+        name: str = "ball-heatmap-v2",
+        heatmap: HeatmapConfig | None = None,
+        calibration: Calibration | None = None,
+        frame_rate: float | None = None,
+    ) -> None:
+        """Initializes the detector.
+
+        Args:
+            model: Has `coarse` and `fine` `PeakModel`s (`models.TwoStagePeaks`).
+            config: Supplies the peak threshold, the candidate limit and the
+                flight volume's margins.
+            name: Provenance name, e.g. `LoadedModel.source`.
+            heatmap: How to run it; `contract` must be "v2".
+            calibration: Places the fine stage's box.
+            frame_rate: Frames per second, for the background's spacing (60
+                assumed when unknown).
+
+        Raises:
+            ValueError: If the settings are not v2, the region is unknown,
+                or a stride is asked for.
+        """
+        settings = heatmap or HeatmapConfig(contract="v2")
+        if settings.contract != "v2":
+            raise ValueError("HeatmapV2Detector needs HeatmapConfig(contract='v2').")
+        if settings.region not in ("frame", "far"):
+            raise ValueError(f"Unknown heatmap region {settings.region!r}; use 'frame' or 'far'.")
+        if settings.stride != 1:
+            raise ValueError(
+                "ball-heatmap-v2 runs no stride: one pass already answers three frames."
+            )
+        self._model = model
+        self._config = config or BallConfig()
+        self._settings = settings
+        self._calibration = calibration
+        self.name = f"{name} [{settings.tag()}]"
+        rate = frame_rate if frame_rate and frame_rate > 0 else 60.0
+        self._every = max(1, round(settings.background_every_s * rate))
+        self._stored: dict[str, deque] = {
+            "coarse": deque(maxlen=max(1, settings.background_frames)),
+            "fine": deque(maxlen=max(1, settings.background_frames)),
+        }
+        self._medians: dict[str, np.ndarray | None] = {"coarse": None, "fine": None}
+        self._frames: dict[int, tuple[np.ndarray | None, np.ndarray | None]] = {}
+        self._results: dict[int, list[list[BallCandidate]]] = {}
+        self._seq = 0
+        self._ready = False
+        self._shape: tuple[int, int] = (0, 0)
+        self._coarse = True
+        self.box: tuple[int, int, int, int] | None = None
+        self.frames_run = 0
+
+    def _setup(self, shape: tuple[int, int]) -> None:
+        """Places the fine stage's box for this frame size."""
+        self._ready = True
+        self._shape = shape
+        settings = self._settings
+        calibration = self._calibration
+        if calibration is not None and calibration.image_size == (shape[1], shape[0]):
+            found = FlightVolume(calibration, self._config).far_box(
+                settings.region_height_m, settings.region_margin_px
+            )
+            if found is not None:
+                self.box = aligned_box(found, (shape[1], shape[0]), settings.fine_scale, 16)
+        if self.box is None:
+            logger.warning(
+                "No usable calibration for the far-court stage; the whole-picture stage "
+                "covers the whole frame."
+            )
+        self._coarse = settings.region == "frame" or self.box is None
+        logger.info(
+            "ball-heatmap-v2: whole-picture stage %s, far-court box %s.",
+            "on" if self._coarse else "off",
+            self.box,
+        )
+
+    def _fine_crop(self, image: np.ndarray) -> np.ndarray:
+        """Cuts and reduces the far-court crop."""
+        top, bottom, left, right = self.box
+        crop = image[top:bottom, left:right]
+        scale = self._settings.fine_scale
+        if scale != 1:
+            size = (round((right - left) * scale), round((bottom - top) * scale))
+            crop = cv2.resize(crop, size, interpolation=cv2.INTER_AREA)
+        return np.ascontiguousarray(crop)
+
+    def prepare(self, image: np.ndarray) -> int:
+        """Reduces one frame for both stages and updates the backgrounds.
+
+        Args:
+            image: (H, W, 3) uint8 RGB frame.
+
+        Returns:
+            A sequence number for what it keeps.
+        """
+        if not self._ready:
+            self._setup(image.shape[:2])
+        coarse = fine = None
+        if self._coarse:
+            coarse = cv2.resize(image, self._settings.input_size, interpolation=cv2.INTER_AREA)
+        if self.box is not None:
+            fine = self._fine_crop(image)
+        number = self._seq
+        self._seq += 1
+        self._frames[number] = (coarse, fine)
+        if number % self._every == 0:
+            for stage, picture in (("coarse", coarse), ("fine", fine)):
+                if picture is not None:
+                    stored = self._stored[stage]
+                    stored.append(picture)
+                    if len(stored) == stored.maxlen:
+                        # Truncated to uint8, as the training backgrounds were.
+                        self._medians[stage] = np.median(np.stack(stored), axis=0).astype(
+                            np.uint8
+                        )
+        return number
+
+    def _background(self, stage: str, trio: np.ndarray) -> np.ndarray:
+        """The stage's running median, or the window's own while it warms up."""
+        median = self._medians[stage]
+        if median is None:
+            return np.median(trio, axis=0).astype(np.uint8)
+        return median
+
+    def _accept(self, found: np.ndarray) -> list[tuple[float, float, float]]:
+        """Keeps peaks at or above the threshold, as (x, y, score)."""
+        threshold = self._config.heatmap_threshold
+        return [
+            (float(x), float(y), float(score))
+            for x, y, score in np.asarray(found, dtype=float).reshape(-1, 3)
+            if score >= threshold
+        ]
+
+    def _window(self, first: int) -> list[list[BallCandidate]]:
+        """Runs both stages on the window starting at `first`; full-frame candidates."""
+        self.frames_run += 1
+        held = [self._frames[first + offset] for offset in range(3)]
+        per_frame: list[list[BallCandidate]] = [[], [], []]
+        box = self.box
+        if self._coarse:
+            trio = np.stack([coarse for coarse, _ in held])
+            found = self._model.coarse.peaks(trio, self._background("coarse", trio))
+            tall, wide = self._shape
+            small_w, small_h = self._settings.input_size
+            for index in range(3):
+                for x, y, score in self._accept(found[index]):
+                    native = ((x + 0.5) * wide / small_w - 0.5, (y + 0.5) * tall / small_h - 0.5)
+                    if box is not None and (
+                        box[0] <= native[1] < box[1] and box[2] <= native[0] < box[3]
+                    ):
+                        continue
+                    per_frame[index].append(BallCandidate(native, score))
+        if box is not None:
+            trio = np.stack([fine for _, fine in held])
+            found = self._model.fine.peaks(trio, self._background("fine", trio))
+            scale = self._settings.fine_scale
+            top, _, left, _ = box
+            for index in range(3):
+                for x, y, score in self._accept(found[index]):
+                    native = (left + (x + 0.5) / scale - 0.5, top + (y + 0.5) / scale - 0.5)
+                    per_frame[index].append(BallCandidate(native, score))
+        limit = self._config.max_candidates
+        return [
+            sorted(found, key=lambda candidate: -candidate.score)[:limit] for found in per_frame
+        ]
+
+    def detect(self, before: Any, current: Any, after: Any) -> list[BallCandidate]:
+        """Returns the candidates for the middle frame, running its window once.
+
+        Args:
+            before: `prepare`'s result for the frame two earlier (unused:
+                the window is fixed by the frame's own number).
+            current: The same for the frame being judged.
+            after: The same for the frame two later.
+
+        Returns:
+            Candidates in full-frame pixels, best first; none has a size.
+        """
+        number = int(current)
+        first = number - number % 3
+        if first not in self._results:
+            self._results[first] = self._window(first)
+        found = self._results[first][number - first]
+        for old in [key for key in self._frames if key < first]:
+            del self._frames[old]
+        for old in [key for key in self._results if key < first]:
             del self._results[old]
         return found
 

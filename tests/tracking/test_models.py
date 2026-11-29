@@ -51,6 +51,7 @@ def test_importing_the_tracker_loads_no_ml_library():
 
     assert "torch" not in sys.modules
     assert "ultralytics" not in sys.modules
+    assert "onnxruntime" not in sys.modules
 
 
 def test_the_registry_pins_the_person_model_and_its_licence():
@@ -417,3 +418,152 @@ def test_a_module_without_a_network_cannot_crop(monkeypatch, tmp_path):
     loaded = models.load_ball_heatmap(ModelConfig(ball_model=name, weights_dir=tmp_path))
 
     assert not loaded.model.can_crop
+
+
+# --- ball-heatmap-v2: two pinned ONNX stages, loaded through onnxruntime -----------
+
+
+class _Node:
+    def __init__(self, name):
+        self.name = name
+
+
+class _FakeSession:
+    def __init__(self, path, options, providers, inputs=("frames", "background"), shape=(3, 4, 3)):
+        self.path, self.options, self.providers = path, options, providers
+        self._inputs, self._shape = inputs, shape
+        self.fed = []
+
+    def get_inputs(self):
+        return [_Node(name) for name in self._inputs]
+
+    def run(self, outputs, feed):
+        import numpy as np
+
+        self.fed.append((outputs, {k: (v.dtype, v.shape) for k, v in feed.items()}))
+        return [np.full(self._shape, 0.5, dtype=np.float32)]
+
+
+def _fake_onnxruntime(opened: list, **session):
+    class Options:
+        intra_op_num_threads = 0
+        graph_optimization_level = None
+
+    def open_session(path, options, providers):
+        made = _FakeSession(path, options, providers, **session)
+        opened.append(made)
+        return made
+
+    return types.SimpleNamespace(
+        SessionOptions=Options,
+        GraphOptimizationLevel=types.SimpleNamespace(ORT_ENABLE_ALL="all"),
+        InferenceSession=open_session,
+        __version__="9.9",
+    )
+
+
+def _v2_specs(monkeypatch, coarse=b"coarse", fine=b"fine"):
+    """Registers a two-stage ball model pinned to the two payloads."""
+    fine_spec = models.ModelSpec(
+        name="v2-fine",
+        task="ball_peaks_fine",
+        backend="onnxruntime",
+        weights="f.onnx",
+        release="r",
+        licence="first-party",
+        sha256=hashlib.sha256(fine).hexdigest(),
+    )
+    spec = models.ModelSpec(
+        name="v2-test",
+        task="ball_peaks",
+        backend="onnxruntime",
+        weights="c.onnx",
+        release="r",
+        licence="first-party",
+        sha256=hashlib.sha256(coarse).hexdigest(),
+        companion="v2-fine",
+    )
+    monkeypatch.setitem(models.REGISTRY, fine_spec.name, fine_spec)
+    monkeypatch.setitem(models.REGISTRY, spec.name, spec)
+    return spec.name
+
+
+def _v2_files(folder):
+    (folder / "c.onnx").write_bytes(b"coarse")
+    (folder / "f.onnx").write_bytes(b"fine")
+
+
+def test_v2_loads_both_pinned_stages_on_the_cpu(monkeypatch, tmp_path):
+    import numpy as np
+
+    name = _v2_specs(monkeypatch)
+    _v2_files(tmp_path)
+    opened = []
+    monkeypatch.setattr(models, "import_backend", lambda backend: _fake_onnxruntime(opened))
+
+    loaded = models.load_ball_peaks(ModelConfig(ball_model=name, weights_dir=tmp_path), threads=4)
+
+    assert loaded.source == "v2-test@r" and isinstance(loaded.model, models.TwoStagePeaks)
+    assert [Path(s.path).name for s in opened] == ["c.onnx", "f.onnx"]
+    assert opened[0].providers == ["CPUExecutionProvider"]
+    assert opened[0].options.intra_op_num_threads == 4
+    assert opened[0].options.graph_optimization_level == "all"
+    frames = np.zeros((3, 8, 16, 3), np.uint8)
+    peaks = loaded.model.fine.peaks(frames, frames[0])
+    assert peaks.shape == (3, 4, 3) and peaks.dtype == float
+    assert opened[1].fed[0] == (
+        ["peaks"],
+        {"frames": (np.uint8, (3, 8, 16, 3)), "background": (np.uint8, (8, 16, 3))},
+    )
+
+
+def test_v2_refuses_a_missing_or_unpinned_stage_before_importing_onnxruntime(
+    monkeypatch, tmp_path
+):
+    name = _v2_specs(monkeypatch)
+    monkeypatch.setattr(models, "import_backend", lambda backend: pytest.fail("imported"))
+    config = ModelConfig(ball_model=name, weights_dir=tmp_path)
+    (tmp_path / "c.onnx").write_bytes(b"coarse")
+    with pytest.raises(models.WeightsMissingError, match="f.onnx"):
+        models.load_ball_peaks(config)
+    (tmp_path / "f.onnx").write_bytes(b"tampered")
+    with pytest.raises(models.WeightsChecksumError, match="v2-fine"):
+        models.load_ball_peaks(config)
+
+
+def test_v2_threads_are_left_alone_unless_asked(monkeypatch, tmp_path):
+    name = _v2_specs(monkeypatch)
+    _v2_files(tmp_path)
+    opened = []
+    monkeypatch.setattr(models, "import_backend", lambda backend: _fake_onnxruntime(opened))
+    models.load_ball_peaks(ModelConfig(ball_model=name, weights_dir=tmp_path))
+    assert opened[0].options.intra_op_num_threads == 0
+
+
+def test_a_stage_with_the_wrong_inputs_or_outputs_is_refused():
+    import numpy as np
+
+    with pytest.raises(models.ModelError, match="'frames' and 'background'"):
+        models.OnnxPeaks(_FakeSession("x", None, None, inputs=("images",)))
+    stage = models.OnnxPeaks(_FakeSession("x", None, None, shape=(4, 4)))
+    with pytest.raises(models.ModelError, match="shape"):
+        stage.peaks(np.zeros((3, 2, 2, 3)), np.zeros((2, 2, 3)))
+
+
+def test_v1_and_v2_loaders_refuse_each_others_models(tmp_path):
+    with pytest.raises(models.ModelError, match="load_ball_peaks"):
+        models.load_ball_heatmap(ModelConfig(ball_model="ball-heatmap-v2", weights_dir=tmp_path))
+    with pytest.raises(models.ModelError, match="not a two-stage"):
+        models.load_ball_peaks(ModelConfig(ball_model="ball-heatmap-v1", weights_dir=tmp_path))
+
+
+def test_v2_is_registered_pinned_fp32_only():
+    spec = models.model_spec("ball-heatmap-v2")
+    fine = models.model_spec(spec.companion)
+    assert spec is models.BALL_HEATMAP_V2 and fine is models.BALL_HEATMAP_V2_FINE
+    assert spec.weights == "ball-heatmap-v2-coarse.onnx"
+    assert fine.weights == "ball-heatmap-v2-fine.onnx"
+    assert len(spec.sha256) == 64 and len(fine.sha256) == 64
+    assert not any("int8" in (s.weights or "") for s in models.REGISTRY.values())
+    compat = models.model_spec("ball-heatmap-v2-compat")
+    assert compat.task == "ball_heatmap" and compat.backend == "torch"

@@ -546,7 +546,21 @@ class HeatmapConfig:
             candidate closer than this (full-frame pixels) are taken to be
             the same thing and kept once, at the learned position, with
             the higher score.
-        threads: CPU threads torch may use, or None to leave its default.
+        threads: CPU threads the model's library (torch, onnxruntime) may
+            use, or None to leave its default.
+        contract: "v1" for a model that maps three frames to one heatmap
+            (`ball-heatmap-v1`, `ball-heatmap-v2-compat`); "v2" for
+            `ball-heatmap-v2`, which answers all three frames of a window in
+            one pass with peaks, from a whole-picture "coarse" stage and a
+            far-court "fine" stage (`ball.HeatmapV2Detector`). Under "v2",
+            `region` "frame" runs both stages and "far" the fine stage
+            alone, and `stride` must be 1.
+        fine_scale: v2 only: the far-court crop is cut from the full frame
+            and reduced by this factor - the scale the fine stage was
+            trained at.
+        background_frames: v2 only: how many stored frames the running
+            median background picture is made from.
+        background_every_s: v2 only: seconds between stored frames.
     """
 
     input_size: tuple[int, int] = (512, 288)
@@ -557,14 +571,24 @@ class HeatmapConfig:
     dense_seconds: float = 0.5
     merge_px: float = 8.0
     threads: int | None = None
+    contract: str = "v1"
+    fine_scale: float = 0.75
+    background_frames: int = 15
+    background_every_s: float = 1.0
 
     def tag(self) -> str:
         """A short description of the settings, for provenance names.
 
         Returns:
-            e.g. "512x288 far(6m) stride 4 dense 0.5s".
+            e.g. "512x288 far(6m) stride 4 dense 0.5s", or under the v2
+            contract "v2 512x288+fine(6m x0.75) bg 15x1s".
         """
         width, height = self.input_size
+        if self.contract == "v2":
+            fine = f"fine({self.region_height_m:g}m x{self.fine_scale:g})"
+            stages = fine if self.region == "far" else f"{width}x{height}+{fine}"
+            background = f"bg {self.background_frames}x{self.background_every_s:g}s"
+            return f"v2 {stages} {background}"
         where = "frame" if self.region == "frame" else f"{self.region}({self.region_height_m:g}m)"
         text = f"{width}x{height} {where}"
         if self.stride > 1:
