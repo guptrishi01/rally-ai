@@ -286,6 +286,18 @@ def test_lan_opts_into_binding_every_interface():
     assert resolve_host(["--lan"]) == "0.0.0.0"
 
 
+def test_the_dashboard_can_be_pointed_at_folders_outside_the_repo(tmp_path):
+    from webapp.app import configs_from_args
+
+    assert configs_from_args([]) == {"import_config": None, "benchmark_config": None}
+    chosen = configs_from_args(
+        ["--pending-dir", str(tmp_path / "p"), "--labels-dir", str(tmp_path / "l")]
+    )
+    assert chosen["import_config"].pending_dir == tmp_path / "p"
+    assert chosen["benchmark_config"].labels_dir == tmp_path / "l"
+    assert resolve_host(["--labels-dir", str(tmp_path)]) == "127.0.0.1"
+
+
 def test_validate_metadata_keeps_the_footage_fields():
     """The phone is where the footage comes from, so the two fields that
     describe it must survive the trip - player_appearance used to be

@@ -202,6 +202,36 @@ def create_app(
     return app
 
 
+def build_arg_parser() -> argparse.ArgumentParser:
+    """The dashboard's command line.
+
+    Returns:
+        The parser: `--lan`, and `--pending-dir` / `--labels-dir` for
+        pointing the dashboard (and its labelling tool) at staged matches
+        and label files kept outside the repository.
+    """
+    parser = argparse.ArgumentParser(description="Run the Rally AI dashboard.")
+    parser.add_argument(
+        "--lan",
+        action="store_true",
+        help=(
+            "Bind every interface so a phone on the same Wi-Fi can reach it. "
+            "Off by default; /api/submissions always requires a paired token."
+        ),
+    )
+    parser.add_argument(
+        "--pending-dir",
+        type=Path,
+        help="Read and write staged matches here instead of the repo's pending folder.",
+    )
+    parser.add_argument(
+        "--labels-dir",
+        type=Path,
+        help="Keep the labelling tool's label files here (default: %%LOCALAPPDATA%%).",
+    )
+    return parser
+
+
 def resolve_host(argv: list[str] | None = None) -> str:
     """Decides which interface to bind, from the command line.
 
@@ -216,16 +246,28 @@ def resolve_host(argv: list[str] | None = None) -> str:
     Returns:
         The host to bind, "127.0.0.1" or "0.0.0.0".
     """
-    parser = argparse.ArgumentParser(description="Run the Rally AI dashboard.")
-    parser.add_argument(
-        "--lan",
-        action="store_true",
-        help=(
-            "Bind every interface so a phone on the same Wi-Fi can reach it. "
-            "Off by default; /api/submissions always requires a paired token."
+    return "0.0.0.0" if build_arg_parser().parse_args(argv).lan else "127.0.0.1"  # noqa: S104
+
+
+def configs_from_args(argv: list[str] | None = None) -> dict:
+    """The `create_app` settings the command line asks for.
+
+    Args:
+        argv: Arguments to parse; defaults to the real command line.
+
+    Returns:
+        `{"import_config": ..., "benchmark_config": ...}`, each None when
+        its folder was not given (so `create_app` uses its default).
+    """
+    from tracking.benchmark import BenchmarkConfig
+
+    args = build_arg_parser().parse_args(argv)
+    return {
+        "import_config": ImportConfig(pending_dir=args.pending_dir) if args.pending_dir else None,
+        "benchmark_config": (
+            BenchmarkConfig(labels_dir=args.labels_dir) if args.labels_dir else None
         ),
-    )
-    return "0.0.0.0" if parser.parse_args(argv).lan else "127.0.0.1"  # noqa: S104
+    }
 
 
 if __name__ == "__main__":
@@ -241,6 +283,6 @@ if __name__ == "__main__":
         print(f"Pairing code (valid {store.code_ttl_seconds}s): {store.new_code()}")
     # The interactive debugger runs code for whoever triggers it: never on
     # an interface other machines can reach.
-    create_app(webapp_config=WebAppConfig(lan=host != "127.0.0.1")).run(
+    create_app(webapp_config=WebAppConfig(lan=host != "127.0.0.1"), **configs_from_args()).run(
         debug=host == "127.0.0.1", host=host
     )

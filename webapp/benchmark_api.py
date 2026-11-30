@@ -6,7 +6,9 @@ Thin wrappers, like the rest of `webapp/api.py`:
   start a match's label file (`tracking.benchmark.sample_match`), read the
   samples with the tracker's prefill, save ball and window labels, step
   through frames decoded from the video by timestamp, and score the
-  tracker against what is labelled so far.
+  tracker against what is labelled so far. A *blind* label file (made by
+  `scripts/ball_label_task.py`) is served with no prefill and no strata,
+  and its scoring route is refused - it is scored offline afterwards.
 * `/api/pending/<file>/shots/<point>` - event corrections from the review
   modal (`swingvision_import.corrections`). Every correction is also
   written into the match's label file as benchmark labels.
@@ -256,13 +258,26 @@ def create_benchmark_blueprint(
         }
 
     def _state(record, view, data) -> dict:
-        """Everything the labelling tool shows for a match."""
+        """Everything the labelling tool shows for a match.
+
+        A blind label file (`tracking.ball_task`) sends no tracker answer
+        and no stratum, so nothing on the page can anchor the labeller.
+        """
+        blind = bool(data.get("blind"))
         labelled_ball = {b["sample"]: b for b in data["ball"]}
         windows = {w["sample"]: w for w in data["windows"]}
         samples = []
         for sample in data["samples"]:
             entry = dict(sample)
-            entry["prefill"] = benchmark.prefill(view, sample)
+            if blind:
+                entry["stratum"] = {}
+                entry["prefill"] = (
+                    {"ball": None}
+                    if sample["kind"] == "ball_frame"
+                    else {"events": [], "point": None}
+                )
+            else:
+                entry["prefill"] = benchmark.prefill(view, sample)
             if sample["kind"] == "ball_frame":
                 entry["label"] = labelled_ball.get(sample["id"])
             else:
@@ -284,7 +299,8 @@ def create_benchmark_blueprint(
             "updated": data["updated"],
             "label_file": str(benchmark.label_path(benchmark_config, record)),
             "progress": benchmark.progress(data),
-            "strata": data["sampling"]["strata"],
+            "blind": blind,
+            "strata": {} if blind else data["sampling"]["strata"],
             "samples": samples,
             "video": _video(record),
             "host_name": view.host,
@@ -481,6 +497,17 @@ def create_benchmark_blueprint(
         data = _load_or_none(record)
         if data is None:
             return jsonify({"error": "Nothing is labelled for this match yet."}), 404
+        if data.get("blind"):
+            return (
+                jsonify(
+                    {
+                        "error": "This is a blind labelling task: it is scored afterwards "
+                        "(scripts/ball_label_task.py score), so no score can steer the "
+                        "labelling."
+                    }
+                ),
+                409,
+            )
         view = views.get(json_path, record, build)
         report = benchmark_eval.score(data, view, tolerance_s=benchmark_config.event_tolerance_s)
         return jsonify({"lines": report.lines(), "report": report.to_dict()})

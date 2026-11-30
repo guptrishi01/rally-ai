@@ -239,6 +239,9 @@ class TrackerStages:
             loading a pose model.
         ball_detector: (calibration, frame rate) -> a fresh detector for
             one chunk. Detectors keep state, so each chunk gets its own.
+        ball_detector_named: False when `ball_detector` is only a default
+            nobody asked for by name: a re-stage then records the
+            checkpoints' detector without a note that another was asked for.
         stroke_classifier: Names each hit's stroke.
         event_detector: (ball, players, calibration, audio, config) ->
             `EventTrack`; `events.detect_events` by default.
@@ -259,6 +262,7 @@ class TrackerStages:
     pose_estimator: PoseEstimator | None = None
     use_pose: bool = True
     ball_detector: Callable[[Calibration, float | None], BallDetector] | None = None
+    ball_detector_named: bool = True
     stroke_classifier: StrokeClassifier | None = None
     event_detector: Callable[..., EventTrack] | None = None
     audio_reader: Callable[[Path, float, float], AudioOnsets | None] | None = None
@@ -1209,7 +1213,7 @@ class TrackerPipeline:
                 if self.stages.ball_detector is None
                 else getattr(self.stages.ball_detector, "detector_name", None)
             )
-            if asked is not None and asked != kept_ball:
+            if self.stages.ball_detector_named and asked is not None and asked != kept_ball:
                 notes.append(
                     f"Staged again from checkpoints whose ball was found by {kept_ball}; "
                     f"{asked} was asked for. Staging again cannot change which detector found "

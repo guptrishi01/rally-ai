@@ -21,3 +21,6 @@ torch>=2.5
 # to a per-user cache outside the repo (tracking.models.default_weights_dir)
 # and are never committed.
 ultralytics>=8.3
+# The default ball detector (6.4.0: ball-heatmap-v2 with classic) runs on onnxruntime.
+# Without it, the tracker falls back to the classic detector and says so.
+onnxruntime>=1.18

@@ -295,6 +295,8 @@ export interface LabelState {
   match?: { key: string }
   split?: string
   progress?: Record<string, { samples: number; labelled: number } | number>
+  /** A blind task: no tracker answer or stratum is sent, nothing to score here. */
+  blind?: boolean
   host_name?: string
   guest_name?: string
   fps?: number

@@ -159,10 +159,13 @@ function BallPanel({
   file,
   samples,
   onSaved,
+  blind = false,
 }: {
   file: string
   samples: LabelSample[]
   onSaved: () => Promise<void>
+  /** A blind task: no tracker answer, no stratum - only the frame. */
+  blind?: boolean
 }) {
   const firstOpen = Math.max(0, samples.findIndex((s) => !s.label))
   const [index, setIndex] = useState(firstOpen)
@@ -253,7 +256,7 @@ function BallPanel({
         )}
         <p className="mt-3 text-[12px] leading-loose text-[var(--color-dim)]">
           <Key k="click">place the ball</Key>
-          <Key k="Enter">save (the tracker&rsquo;s ring if you did not click)</Key>
+          <Key k="Enter">{blind ? 'save your click' : <>save (the tracker&rsquo;s ring if you did not click)</>}</Key>
           <Key k="N">not visible</Key>
           <Key k="U">unsure</Key>
           <Key k="← →">frame (Shift: 10)</Key>
@@ -268,18 +271,29 @@ function BallPanel({
         <p className="num mt-3">
           {frame ? `${frame.pts.toFixed(3)} s · frame ${frame.index}${frame.exact ? '' : ' (approx.)'}` : '…'}
         </p>
-        <p className="mt-2 text-[var(--color-dim)]">
-          {Object.entries(sample.stratum)
-            .map(([k, v]) => `${k}: ${v}`)
-            .join(' · ')}
-        </p>
-        <p className="mt-3">
-          Tracker:{' '}
-          {!prefill || prefill.state === 'none'
-            ? 'no ball'
-            : `${prefill.state} at ${prefill.x?.toFixed(0)}, ${prefill.y?.toFixed(0)} (conf ${prefill.confidence?.toFixed(2)})`}
-          {prefill && !onTrackerFrame && frame ? ' - on another frame' : ''}
-        </p>
+        {blind ? (
+          <p className="mt-2 text-[var(--color-dim)]" data-testid="blind-note">
+            Blind task: no model&rsquo;s answer is shown. Click the centre of this court&rsquo;s
+            match ball wherever you can see it - in the air, bouncing, or in a hand - or press N
+            if you cannot (hidden behind a player or the net, out of shot). Press U as well if
+            you are guessing.
+          </p>
+        ) : (
+          <>
+            <p className="mt-2 text-[var(--color-dim)]">
+              {Object.entries(sample.stratum)
+                .map(([k, v]) => `${k}: ${v}`)
+                .join(' · ')}
+            </p>
+            <p className="mt-3">
+              Tracker:{' '}
+              {!prefill || prefill.state === 'none'
+                ? 'no ball'
+                : `${prefill.state} at ${prefill.x?.toFixed(0)}, ${prefill.y?.toFixed(0)} (conf ${prefill.confidence?.toFixed(2)})`}
+              {prefill && !onTrackerFrame && frame ? ' - on another frame' : ''}
+            </p>
+          </>
+        )}
         <p className="mt-2">
           Yours: {place ? `${place.x.toFixed(0)}, ${place.y.toFixed(0)}` : '—'}
           {uncertain && <span className="eyebrow ml-2" style={{ color: 'var(--color-accent)' }}>unsure</span>}
@@ -287,7 +301,7 @@ function BallPanel({
         {sample.label && (
           <p className="mt-2 text-[var(--color-dim)]">
             Saved: {sample.label.visibility}
-            {sample.label.changed ? ' (changed the tracker)' : ' (confirmed)'}
+            {blind ? '' : sample.label.changed ? ' (changed the tracker)' : ' (confirmed)'}
           </p>
         )}
         <div className="mt-4 flex flex-wrap gap-2">
@@ -678,7 +692,10 @@ export default function LabelTool({ file }: { file: string | null }) {
                   ['window', `Events & points (${windows.filter((s) => s.label).length}/${windows.length})`],
                   ['report', 'Score the tracker'],
                 ] as const
-              ).map(([id, text]) => (
+              )
+                // A blind task is scored offline afterwards, and has no windows.
+                .filter(([id]) => !state.blind || (id === 'ball' || (id === 'window' && windows.length > 0)))
+                .map(([id, text]) => (
                 <button
                   key={id}
                   role="tab"
@@ -696,9 +713,9 @@ export default function LabelTool({ file }: { file: string | null }) {
             {!state.video.available && (
               <p className="mb-4 text-[13px]" style={{ color: 'var(--color-loss)' }}>{state.video.reason}</p>
             )}
-            {mode === 'ball' && <BallPanel file={file} samples={ball} onSaved={refresh} />}
+            {mode === 'ball' && <BallPanel file={file} samples={ball} onSaved={refresh} blind={!!state.blind} />}
             {mode === 'window' && <WindowPanel file={file} state={state} samples={windows} onSaved={refresh} />}
-            {mode === 'report' && (
+            {mode === 'report' && !state.blind && (
               <pre className="panel-sunk overflow-x-auto p-4 text-[12px] leading-relaxed" data-testid="label-report">
                 {(report ?? ['Scoring…']).join('\n')}
               </pre>
