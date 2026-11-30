@@ -1635,6 +1635,13 @@ def test_staging_again_records_the_checkpoints_ball_detector_and_builds_none(
     record = review.load_pending(ingest(same, tmp_path, restage=True))
     assert not any("whose ball was found by" in n for n in record.import_notes)
 
+    # A detector nobody named (the CLI's default) is not worth the note.
+    never.detector_name = "ball-heatmap-v1@test [512x288 frame]"
+    unnamed, _ = make_pipeline(calibration, scripted, import_config, ball_detector=never)
+    unnamed.stages.ball_detector_named = False
+    record = review.load_pending(ingest(unnamed, tmp_path, restage=True))
+    assert not any("whose ball was found by" in n for n in record.import_notes)
+
 
 def test_the_runs_sounds_reach_segmentation_each_once(
     calibration, scripted, import_config, tmp_path, monkeypatch

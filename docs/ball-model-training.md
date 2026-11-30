@@ -608,3 +608,72 @@ and no more far shots. What would change this, in order:
    cannot separate ball detectors at all.
 3. **Retuning the events stage on v2 tracks** on a separate stretch, then scoring
    here again.
+
+## 11. Judging ball detectors on human labels: the blind task (`scripts/ball_label_task.py`)
+
+Every figure above is agreement with a tracker, not accuracy. The labelling tool
+(`#/label/<staged match>`) can also open a **blind** task: frames chosen from stretches
+no learned model trained on, labelled with **no model's answer on screen**, then scored
+offline for any number of detectors - including one trained later.
+
+- **Which stretches.** v2 held out three blocks of rallies (`notebook_source.py`: 20
+  equal blocks of clips by start time, blocks 5, 10 and 14): 1371-1586 s, 2828-3200 s
+  and 4226-4361 s. v1 held out a *different* set (the last 31 clips by name,
+  4916-5689 s) and **trained on all three v2 blocks**, so no stretch is held out from
+  both; classic has no training. A v3 must keep these clips out of its training for its
+  score to mean anything.
+- **What is chosen** (`tracking.ball_task`): short runs of nearby frames (4 frames, 2
+  apart), in weighted rounds so every prefix is a mix - detectors disagree (one has a
+  ball and the other not, or more than 10 px apart), a ball in the far half, +/-3
+  frames of a hit (SwingVision export, +1.99 s) or a bounce, a bridged ball, a fast ball
+  in the near half, and a uniform random control.
+- **Hidden.** The label file (`<match>.labels.json`, `"blind": true`) carries no stratum,
+  and the tool shows no prefill and refuses to score; why each frame was chosen and what
+  every detector said there are in `<match>.task.json` beside it.
+- **Make:** `python scripts/ball_label_task.py make <staged.json> --labels-dir <dir>
+  --stretches stretches.json --source NAME=<run work folder> ... --pair A,B ...
+  [--export x.xlsx --clock-offset 1.99] [--frames 1100] [--block-weight BLOCK=N]`.
+- **Label:** `python webapp/app.py --pending-dir <dir holding the staged match>
+  --labels-dir <dir>`, then open `http://127.0.0.1:5000/#/label/<staged>.json`.
+- **Score:** `python scripts/ball_label_task.py score <labels.json> --pending <staged.json>
+  [--source v3=<run work folder>] [--json out.json]`. Per detector: recall and
+  precision within 5 and 10 px, misses, false balls on frames a person said had none,
+  and pixel error - overall, by stratum (`stratum:random` is the unbiased one), by
+  block, by the image half the person clicked (a high near-court ball can sit above
+  the net line and count as far), and by tag. Each detector is read on exactly the
+  frame labelled, never a neighbour; a frame its track lacks is `not_covered` and
+  outside its denominators. Unsure labels are set aside and counted.
+
+## 12. First human-label result, and the 6.4.0 default (2026-11-29)
+
+400 frames of the blind task were labelled by the owner: 369 with a visible ball, 31 with none, and 1 marked unsure (set aside). 74 were labelled on a neighbouring frame and are scored on that frame. A detection counts as right only if it is within 10 px of the click. `classic` is the current code and exists only for 4226-4361 s. `classic_fullrun` is the older full-match classic run, covering all three blocks. No v2 run covers 2828-3200 s.
+
+| Detector | Recall (ball found) | Precision (a reported ball is right) | False ball on no-ball frames |
+|---|---|---|---|
+| classic (4226-4361 s) | 100/154 (65%) | 100/122 (82%) | 9/9 |
+| ball-heatmap-v2 alone | 228/309 (74%) | 228/231 (99%) | 2/26 |
+| **ball-heatmap-v2 + classic** | **274/309 (89%)** | 274/307 (89%) | 17/26 |
+| classic_fullrun | 236/368 (64%) | 236/296 (80%) | 17/31 |
+
+The fair comparison is on the same frames. Discordant pairs are frames where exactly one of the two is right.
+
+| Pair | Frames | Only the first right | Only the second right | z |
+|---|---|---|---|---|
+| v2 + classic vs classic (4226-4361 s) | 139 | 32 | 0 | 5.7 |
+| v2 + classic vs classic_fullrun | 278 | 64 | 1 | 7.8 |
+| v2 + classic vs v2 alone | 278 | 52 | 28 | 2.7 |
+
+By stratum, the hybrid's recall was far 98%, random 100%, near_fast 88% and event 91%. Classic's on the same stratum, 4226-4361 s only, was 75%, 86%, 82% and 93%.
+
+What this settles and what it does not:
+- **Ball positions: settled.** v2 + classic finds the ball far more often than classic, on frames neither trained on. That is enough to change the default.
+- **Phantom balls are not settled.** There are only 26-31 no-ball frames. The hybrid reported a ball on 17 of 26 and v2 alone on 2 of 26; classic reported one on all 9 of its no-ball frames.
+- **Shots are not settled.** Better positions have not yet turned into more shots: agreement with the export across the two judged stretches is 38/49 for the hybrid against 37/49 for classic. That is the events stage (`ball-v3-ideation.md`, D1).
+- **Cost.** A v2 chunk took about 41% longer than classic (section 10).
+
+**6.4.0 default.** `track_match.py` without `--ball-detector` now uses `hybrid` with `ball-heatmap-v2` (far-court stage, background 15x1 s), matching the run judged here.
+- **Weights or onnxruntime missing:** it falls back to classic and prints a line saying so.
+- **Any ball option named** (`--ball-detector`, `--ball-model`, `--ball-region` or `--ball-stride`): a missing model is an error instead. Learned-only options with `--ball-detector classic` are refused.
+- **Resuming checkpoints from an earlier default (classic):** the run carries on with classic, with a printed line, rather than being refused. `--force` tracks again with the new default.
+- **Re-staging with the default:** records the checkpoints' detector without a note.
+- `--ball-model` defaults to `ball-heatmap-v2`; v1 is available by name.

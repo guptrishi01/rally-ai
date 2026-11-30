@@ -259,16 +259,14 @@ def _learned(monkeypatch, *extra):
         "load_ball_heatmap",
         lambda config, threads, size: asked.append((config.ball_model, threads, size)) or _Loaded(),
     )
-    args = track_match.build_parser().parse_args(["v.mp4", *BASE, *extra])
+    args = track_match.build_parser().parse_args(
+        ["v.mp4", *BASE, "--ball-model", "ball-heatmap-v1", *extra]
+    )
     return track_match.build_pipeline(args), asked
 
 
-def test_the_learned_ball_detector_is_opt_in_and_loads_the_pinned_model_once(monkeypatch):
+def test_the_v1_model_loads_the_pinned_model_once(monkeypatch):
     from tracking import ball
-
-    assert track_match.build_pipeline(
-        track_match.build_parser().parse_args(["v.mp4", *BASE])
-    ).stages.ball_detector is None
 
     pipeline, asked = _learned(monkeypatch, "--ball-detector", "learned")
     first = pipeline.stages.ball_detector(None, 60.0)
@@ -356,7 +354,7 @@ def _learned_v2(monkeypatch, *extra):
     return track_match.build_pipeline(args), asked
 
 
-def test_ball_heatmap_v2_is_opt_in_and_builds_the_two_stage_detector(monkeypatch):
+def test_ball_heatmap_v2_builds_the_two_stage_detector(monkeypatch):
     from tracking import ball
 
     pipeline, asked = _learned_v2(monkeypatch, "--ball-detector", "learned")
@@ -424,3 +422,146 @@ def test_the_v2_compat_file_runs_through_the_v1_path(monkeypatch):
     pipeline = track_match.build_pipeline(args)
     assert asked == ["ball-heatmap-v2-compat"] and pipeline.config.heatmap.contract == "v1"
     assert isinstance(pipeline.stages.ball_detector(None, 60.0), ball.HeatmapBallDetector)
+
+
+# The default ball detector (6.4.0): v2 with classic, falling back to classic.
+
+
+def test_by_default_the_ball_is_found_by_v2_with_classic(monkeypatch):
+    from tracking import ball, models
+
+    asked = []
+    monkeypatch.setattr(
+        models, "load_ball_peaks",
+        lambda config, threads: asked.append(config.ball_model) or _LoadedV2(),
+    )
+    pipeline = track_match.build_pipeline(track_match.build_parser().parse_args(["v.mp4", *BASE]))
+    detector = pipeline.stages.ball_detector(None, 60.0)
+    assert asked == ["ball-heatmap-v2"] and isinstance(detector, ball.HybridBallDetector)
+    assert pipeline.config.heatmap.region == "far" and pipeline.config.heatmap.contract == "v2"
+    assert detector.name == "motion-ball-v1+ball-heatmap-v2@test [v2 fine(6m x0.75) bg 15x1s]"
+
+
+def test_a_detector_named_without_a_model_uses_v2(monkeypatch):
+    pipeline, asked = _learned_v2(monkeypatch, "--ball-detector", "learned")
+    args = track_match.build_parser().parse_args(["v.mp4", *BASE, "--ball-detector", "learned"])
+    assert args.ball_model is None
+    assert track_match.build_pipeline(args).config.models.ball_model == "ball-heatmap-v2"
+
+
+def test_the_default_falls_back_to_classic_with_a_line_when_v2_cannot_load(capsys):
+    # conftest points the weights folder at an empty one.
+    pipeline = track_match.build_pipeline(track_match.build_parser().parse_args(["v.mp4", *BASE]))
+    assert pipeline.stages.ball_detector is None
+    assert repr(pipeline.config.models) == repr(track_match.TrackerConfig().models)
+    assert repr(pipeline.config.heatmap) == repr(track_match.HeatmapConfig())
+    out = capsys.readouterr().out
+    assert "default detector (ball-heatmap-v2 with classic) could not be loaded" in out
+    assert "classic detector is used" in out
+
+
+def test_a_named_detector_that_cannot_load_is_an_error():
+    from tracking import models
+
+    args = track_match.build_parser().parse_args(["v.mp4", *BASE, "--ball-detector", "hybrid"])
+    with pytest.raises(models.ModelError):
+        track_match.build_pipeline(args)
+
+
+
+@pytest.mark.parametrize(
+    "extra",
+    [["--ball-model", "ball-heatmap-v1"], ["--ball-model", "ball-heatmap-v2"],
+     ["--ball-region", "frame"], ["--ball-stride", "1"]],
+)
+def test_naming_a_model_option_without_a_detector_makes_a_load_failure_an_error(extra, capsys):
+    # conftest points the weights folder at an empty one: a request that cannot be met
+    # is refused, never quietly swapped for classic.
+    from tracking import models
+
+    args = track_match.build_parser().parse_args(["v.mp4", *BASE, *extra])
+    with pytest.raises(models.ModelError):
+        track_match.build_pipeline(args)
+    assert "classic detector is used" not in capsys.readouterr().out
+
+
+@pytest.mark.parametrize(
+    "extra",
+    [["--ball-model", "ball-heatmap-v2"], ["--ball-region", "far"], ["--ball-stride", "2"]],
+)
+def test_learned_options_with_the_classic_detector_are_refused(extra):
+    args = track_match.build_parser().parse_args(
+        ["v.mp4", *BASE, "--ball-detector", "classic", *extra]
+    )
+    with pytest.raises(ValueError, match="nothing with --ball-detector classic"):
+        track_match.build_pipeline(args)
+
+
+def test_the_stride_defaults_to_one_when_not_given():
+    args = track_match.build_parser().parse_args(["v.mp4", *BASE])
+    assert args.ball_stride is None and track_match.HeatmapConfig.stride == 1
+    assert not track_match.ball_options_named(args)
+
+def test_a_default_restage_records_the_checkpoints_detector_without_a_note(monkeypatch):
+    from tracking import models
+
+    monkeypatch.setattr(models, "load_ball_peaks", lambda *a: pytest.fail("loaded"))
+    args = track_match.build_parser().parse_args(["v.mp4", *BASE, "--restage"])
+    pipeline = track_match.build_pipeline(args)
+    assert pipeline.stages.ball_detector is None
+    assert pipeline.stages.ball_detector_named is False
+    named = track_match.build_pipeline(
+        track_match.build_parser().parse_args(
+            ["v.mp4", *BASE, "--restage", "--ball-detector", "classic"]
+        )
+    )
+    assert named.stages.ball_detector_named is True
+
+
+class _MismatchOnce(FakePipeline):
+    """Refuses the first run as checkpoints from other settings, like a pre-6.4.0 work folder."""
+
+    def ingest(self, video, setup, **kwargs):
+        from tracking.pipeline import CheckpointMismatchError
+
+        if not self.calls:
+            self.calls.append(None)
+            raise CheckpointMismatchError("Checkpoints were made with a different fingerprint.")
+        return super().ingest(video, setup, **kwargs)
+
+
+def test_resuming_old_checkpoints_by_default_carries_on_with_classic(
+    video, tmp_path, monkeypatch, capsys
+):
+    pipeline = _MismatchOnce(tmp_path / "pending")
+    built = []
+    monkeypatch.setattr(
+        track_match, "build_pipeline", lambda args: built.append(args.ball_detector) or pipeline
+    )
+    assert track_match.main([str(video), *BASE, "--date", "2026-01-01"]) == 0
+    assert built == [None, "classic"]
+    out = capsys.readouterr().out
+    assert "carries on with the classic detector" in out and "Staged:" in out
+
+
+@pytest.mark.parametrize(
+    "extra",
+    [
+        ["--ball-detector", "hybrid"],
+        ["--ball-model", "ball-heatmap-v1"],
+        ["--force"],
+        ["--restage"],
+    ],
+)
+def test_a_mismatch_is_not_retried_when_the_detector_was_named_or_forced(
+    video, tmp_path, monkeypatch, capsys, extra
+):
+    pipeline = _MismatchOnce(tmp_path / "pending")
+    built = []
+    monkeypatch.setattr(
+        track_match, "build_pipeline", lambda args: built.append(args.ball_detector) or pipeline
+    )
+    with pytest.raises(SystemExit) as caught:
+        track_match.main([str(video), *BASE, "--date", "2026-01-01", *extra])
+    assert caught.value.code == 2 and len(built) == 1
+    assert "different fingerprint" in capsys.readouterr().err

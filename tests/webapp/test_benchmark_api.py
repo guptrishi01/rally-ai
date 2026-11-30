@@ -344,3 +344,45 @@ def test_without_a_user_name_corrections_are_by_the_reviewer(setup, monkeypatch)
         json={"operations": [{"op": "edit", "shot": "p1s2", "values": {"stroke": "Backhand"}}]},
     )
     assert response.get_json()["history"][0]["by"] == "reviewer"
+
+
+def test_a_blind_task_shows_no_tracker_answer_and_is_not_scored_here(setup):
+    from tracking import benchmark
+
+    record = tracked_record()
+    samples = [
+        {
+            "id": "b0001",
+            "kind": "ball_frame",
+            "pts": 10.2,
+            "frame": 510,
+            "point_number": None,
+            "stratum": {"why": "disagree"},
+        },
+        {
+            "id": "r0001",
+            "kind": "rally",
+            "start": 9.0,
+            "end": 14.0,
+            "point_number": 1,
+            "stratum": {"end": "near"},
+        },
+    ]
+    data = benchmark.new_label_file(
+        record, view(record), samples, split="test", config=setup.settings
+    )
+    data["blind"] = True
+    benchmark.save_labels(benchmark.label_path(setup.settings, record), data)
+    state = setup.client.get("/api/label/m.json").get_json()
+    assert state["blind"] is True and state["strata"] == {}
+    ball, rally = state["samples"]
+    assert ball["prefill"] == {"ball": None} and ball["stratum"] == {}
+    assert rally["prefill"] == {"events": [], "point": None} and rally["stratum"] == {}
+    response = setup.client.post(
+        "/api/label/m.json/ball",
+        json={"sample": "b0001", "visibility": "visible", "x": 900, "y": 400, "pts": 10.2},
+    )
+    assert response.status_code == 200
+    assert response.get_json()["label"]["prefill"] is None
+    refused = setup.client.get("/api/label/m.json/report")
+    assert refused.status_code == 409 and "blind" in refused.get_json()["error"]

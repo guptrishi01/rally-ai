@@ -798,6 +798,11 @@ def new_label_file(
          "windows": [{"sample", "complete", "by", "at"}],
          "points":  [point labels]}
 
+    An optional top-level ``"blind": true`` (set by
+    `ball_task`-made files, never by this function) means the labelling
+    tool shows no tracker answer and no stratum, and ball labels record
+    no prefill.
+
     Args:
         record: The staged match.
         view: Its tracker view.
@@ -869,6 +874,8 @@ def validate(data: Mapping) -> dict:
         )
     if data.get("split") not in SPLITS:
         raise LabelFileError(f"split must be one of {SPLITS}.")
+    if not isinstance(data.get("blind", False), bool):
+        raise LabelFileError("blind must be true or false.")
     for name in ("samples", "ball", "events", "windows", "points"):
         if not isinstance(data.get(name), list):
             raise LabelFileError(f"The label file has no {name!r} list.")
@@ -1037,7 +1044,10 @@ def set_ball_label(
         LabelFileError: For an unknown sample or a malformed label.
     """
     sample = _sample(data, sample_id, ("ball_frame",))
-    before = prefill(view, sample)["ball"]
+    blind = bool(data.get("blind"))
+    # A blind task never showed the tracker's answer, so none is recorded
+    # as "what the person saw" and "changed" has no meaning.
+    before = None if blind else prefill(view, sample)["ball"]
     label = {
         "sample": sample_id,
         "pts": float(pts if pts is not None else sample["pts"]),
@@ -1053,7 +1063,7 @@ def set_ball_label(
         "at": at or utc_now(),
     }
     _check_ball(label)
-    label["changed"] = _ball_changed(label, before)
+    label["changed"] = None if blind else _ball_changed(label, before)
     data["ball"] = [b for b in data["ball"] if b.get("sample") != sample_id] + [label]
     data["updated"] = label["at"]
     return label

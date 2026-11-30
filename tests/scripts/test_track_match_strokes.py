@@ -21,7 +21,8 @@ def test_rules_asked_for_by_name_build_no_classifier(capsys):
     args = track_match.build_parser().parse_args([*BASE, "--stroke-classifier", "rules"])
 
     assert track_match.build_pipeline(args).stages.stroke_classifier is None
-    assert capsys.readouterr().out == ""
+    # Nothing about strokes is printed (the ball detector's own fallback line may be).
+    assert "stroke" not in capsys.readouterr().out.lower()
 
 
 def test_a_named_learned_classifier_without_its_model_is_an_error():

@@ -67,6 +67,7 @@ from tracking.config import (  # noqa: E402
     TrackerConfig,
 )
 from tracking.pipeline import (  # noqa: E402
+    CheckpointMismatchError,
     ManualKeypoints,
     TrackerPipeline,
     TrackerStages,
@@ -74,8 +75,15 @@ from tracking.pipeline import (  # noqa: E402
     TrackingProgress,
 )
 
-# Trained ball models `--ball-model` may name (all opt-in; classic is the default).
+# Trained ball models `--ball-model` may name.
 BALL_MODELS = ("ball-heatmap-v1", "ball-heatmap-v2", "ball-heatmap-v2-compat")
+# The ball detector used when --ball-detector is not given (6.4.0): v2 with the classic
+# detector, chosen on 399 human-labelled held-out frames (docs/ball-model-training.md,
+# section 11). Falls back to classic, with a printed line, when it cannot be loaded.
+DEFAULT_BALL_DETECTOR = "hybrid"
+DEFAULT_BALL_MODEL = "ball-heatmap-v2"
+# The options that set up the learned detector (and so mean nothing with classic).
+LEARNED_BALL_OPTIONS = ("ball_model", "ball_region", "ball_stride")
 
 def _seconds(value: str) -> float:
     """argparse type for a non-negative number of seconds.
@@ -349,20 +357,24 @@ def build_parser() -> argparse.ArgumentParser:
         "default - a very quiet point could be skipped, and every skip is listed).",
     )
     parser.add_argument(
-        "--ball-detector", choices=["classic", "learned", "hybrid"], default="classic",
+        "--ball-detector", choices=["classic", "learned", "hybrid"], default=None,
         help="'learned' uses a trained ball model (--ball-model; its pinned weights must "
         "be in the per-user models folder) instead of the classic detector; 'hybrid' uses both, "
-        "the learned one only where --ball-region says. Both are opt-in: neither beat the "
-        "classic detector on the held-out stretch, and both are far slower on a CPU "
-        "(docs/ball-model-training.md, section 9). Checkpoints made with another detector "
-        "or other settings are refused.",
+        "the learned one only where --ball-region says. Default: hybrid with ball-heatmap-v2, "
+        "which found the ball in 89%% of 309 human-labelled held-out frames against classic's "
+        "65%% (docs/ball-model-training.md, section 11); it falls back to classic, with a "
+        "printed line, when its weights or onnxruntime are missing, and carries on with "
+        "classic when resuming checkpoints tracked with it. Naming any --ball-* option makes "
+        "either an error instead. Checkpoints made with another detector or other settings are "
+        "refused.",
     )
     parser.add_argument(
         "--ball-model",
         choices=BALL_MODELS,
-        default="ball-heatmap-v1",
-        help="Which trained ball model 'learned'/'hybrid' use (pinned weights in the per-user "
-        "models folder). ball-heatmap-v2 runs two ONNX stages - the whole picture and a "
+        default=None,
+        help="Which trained ball model 'learned'/'hybrid' use (default ball-heatmap-v2; "
+        "pinned weights in the per-user models folder). ball-heatmap-v2 runs two ONNX "
+        "stages - the whole picture and a "
         "far-court crop - three frames per pass, and needs `pip install onnxruntime`; with it "
         "--ball-region far runs the far-court stage alone and --ball-stride must be 1. "
         "ball-heatmap-v2-compat is v2's whole-picture network behind v1's contract "
@@ -374,9 +386,10 @@ def build_parser() -> argparse.ArgumentParser:
         "far half can be (several times faster). Default: frame for learned, far for hybrid.",
     )
     parser.add_argument(
-        "--ball-stride", type=_stride, default=HeatmapConfig.stride,
+        "--ball-stride", type=_stride, default=None,
         help="Run the learned model on every Nth frame until it finds something, then on "
-        "every frame for a moment (faster; frames since the last probe are not lost).",
+        "every frame for a moment (faster; frames since the last probe are not lost). "
+        "Default: 1.",
     )
     parser.add_argument(
         "--extend-backward", action="store_true",
@@ -384,6 +397,26 @@ def build_parser() -> argparse.ArgumentParser:
         "default: on the held-out stretch it lost a far shot (docs/ball-model-training.md, 9).",
     )
     return parser
+
+
+def ball_options_named(args: argparse.Namespace) -> bool:
+    """Whether any ball-detector option was given on the command line.
+
+    Only a run that names none of them gets the default's quiet fallback to
+    classic; naming a detector, model, region or stride is a request, so a
+    model that cannot be loaded is then an error rather than a silent switch.
+
+    Args:
+        args: Parsed arguments.
+
+    Returns:
+        True when --ball-detector, --ball-model, --ball-region or
+        --ball-stride was given.
+    """
+    return any(
+        getattr(args, name, None) is not None
+        for name in ("ball_detector", *LEARNED_BALL_OPTIONS)
+    )
 
 
 def learned_ball_factory(config: TrackerConfig, hybrid: bool = False, lazy: bool = False):
@@ -470,12 +503,27 @@ def build_pipeline(args: argparse.Namespace) -> TrackerPipeline:
     stages.stroke_classifier = stroke_classifier_from(args, config)
     if args.extend_backward:
         config = replace(config, ball=replace(config.ball, extend_backward=True))
-    if args.ball_detector != "classic":
-        hybrid = args.ball_detector == "hybrid"
+    detector = getattr(args, "ball_detector", None)
+    defaulted = not ball_options_named(args)
+    if detector == "classic" and any(
+        getattr(args, name, None) is not None for name in LEARNED_BALL_OPTIONS
+    ):
+        raise ValueError(
+            "--ball-model, --ball-region and --ball-stride set up the learned detector; "
+            "they do nothing with --ball-detector classic."
+        )
+    if defaulted and args.restage:
+        # A re-stage finds no ball: the staged match records the checkpoints' detector,
+        # and only a detector someone named is worth a note when it differs.
+        stages.ball_detector_named = False
+        return TrackerPipeline(config, imports, stages)
+    if detector != "classic":
+        hybrid = (detector or DEFAULT_BALL_DETECTOR) == "hybrid"
         region = args.ball_region or ("far" if hybrid else "frame")
-        name = getattr(args, "ball_model", "ball-heatmap-v1")
+        name = getattr(args, "ball_model", None) or DEFAULT_BALL_MODEL
+        stride = args.ball_stride if args.ball_stride is not None else HeatmapConfig.stride
         contract = "v2" if models.model_spec(name).task == "ball_peaks" else "v1"
-        if contract == "v2" and args.ball_stride != 1:
+        if contract == "v2" and stride != 1:
             raise ValueError(
                 "--ball-stride must be 1 with ball-heatmap-v2: one pass already answers three "
                 "frames."
@@ -484,10 +532,19 @@ def build_pipeline(args: argparse.Namespace) -> TrackerPipeline:
             config,
             models=replace(config.models, ball_model=name),
             heatmap=replace(
-                config.heatmap, region=region, stride=args.ball_stride, contract=contract
+                config.heatmap, region=region, stride=stride, contract=contract
             ),
         )
-        stages.ball_detector = learned_ball_factory(config, hybrid, lazy=args.restage)
+        try:
+            stages.ball_detector = learned_ball_factory(config, hybrid, lazy=args.restage)
+        except models.ModelError as error:
+            if not defaulted:
+                raise
+            print(
+                f"Ball: the default detector ({name} with classic) could not be "
+                f"loaded, so the classic detector is used. {error}"
+            )
+            config = replace(config, models=TrackerConfig().models, heatmap=HeatmapConfig())
     return TrackerPipeline(config, imports, stages)
 
 
@@ -635,22 +692,40 @@ def main(argv: list[str] | None = None) -> int:
             )
             if getattr(args, field) not in (None, "")
         }
-        json_path = build_pipeline(args).ingest(
-            args.video,
-            setup,
-            date=_match_date(args),
-            opponent=args.opponent or args.guest,
-            result=args.result,
-            first_server_by_set=dict(args.first_server) or None,
-            tracked_identity=args.tracked_identity,
-            start=args.start,
-            end=args.end,
-            keypoints=keypoints,
-            force=args.force,
-            restage=args.restage,
-            progress=lambda progress: print(format_progress(progress), flush=True),
-            **overrides,
-        )
+
+        def ingest():
+            """Tracks (or re-stages) and stages the match with the current arguments."""
+            return build_pipeline(args).ingest(
+                args.video,
+                setup,
+                date=_match_date(args),
+                opponent=args.opponent or args.guest,
+                result=args.result,
+                first_server_by_set=dict(args.first_server) or None,
+                tracked_identity=args.tracked_identity,
+                start=args.start,
+                end=args.end,
+                keypoints=keypoints,
+                force=args.force,
+                restage=args.restage,
+                progress=lambda progress: print(format_progress(progress), flush=True),
+                **overrides,
+            )
+
+        try:
+            json_path = ingest()
+        except CheckpointMismatchError:
+            # Checkpoints from before 6.4.0 were tracked with classic, the old default; a
+            # resumed run carries on with it rather than being refused.
+            if ball_options_named(args) or args.force or args.restage:
+                raise
+            print(
+                "Ball: these checkpoints were tracked with another ball detector, so the run "
+                "carries on with the classic detector. Use --force to track again with the "
+                "default (ball-heatmap-v2 with classic)."
+            )
+            args.ball_detector = "classic"
+            json_path = ingest()
     except (
         TrackingError,
         ValueError,
