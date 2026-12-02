@@ -159,19 +159,23 @@ def submission_view(submission: Submission) -> dict[str, object]:
         submission: The stored submission.
 
     Returns:
-        Its API view, plus the totals the progress bar needs and whether
-        it is ready to stage: every file complete, at least one export,
-        and not yet staged.
+        Its API view, plus the totals the progress bar needs, how many
+        files are verified (byte-identical to the phone's, by SHA-256),
+        and whether it is ready to stage: every file complete with its
+        SHA-256 declared, at least one export, and not yet staged.
+        Staging itself verifies any declared file not yet checked.
     """
     view = submission.to_dict()
     total = sum(slot.total_bytes for slot in submission.slots.values())
     received = sum(slot.received_bytes for slot in submission.slots.values())
     view["bytes_total"] = total
     view["bytes_received"] = received
+    view["files_verified"] = sum(1 for slot in submission.slots.values() if slot.verified)
     view["ready"] = (
         submission.state != STATE_STAGED
         and bool(submission.slots)
         and not submission.incomplete_slots
+        and not submission.undeclared_slots
         and bool(submission.export_slots)
     )
     return view

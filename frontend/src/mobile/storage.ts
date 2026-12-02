@@ -27,6 +27,26 @@ export interface PendingUpload {
   startedAt: string
 }
 
+/**
+ * Where the whole-file SHA-256 of one upload slot has got to: the
+ * hasher's saved state after `offset` bytes, or the finished digest. Saved
+ * after every chunk, so a page the phone discarded carries on hashing from
+ * there instead of re-reading 10 GB from the start.
+ */
+export interface HashProgress {
+  name: string
+  size: number
+  offset: number
+  state?: string
+  sha256?: string
+}
+
+export interface VerifiedFile {
+  name: string
+  sha256: string
+  bytes: number
+}
+
 export interface StagedResult {
   opponent: string
   date: string
@@ -34,6 +54,8 @@ export interface StagedResult {
   flags: number
   notes: string[]
   resumedBytes: number
+  /** Each file as the laptop verified it (absent on results saved by older pages). */
+  verified?: VerifiedFile[]
 }
 
 export interface Stored {
@@ -43,6 +65,8 @@ export interface Stored {
   lastResult: StagedResult | null
   /** The form as last typed, so details entered at the court survive a reload. */
   draft: Record<string, string> | null
+  /** "<submission id>/<slot>" -> whole-file hash progress. */
+  hashes: Record<string, HashProgress>
 }
 
 const EMPTY: Stored = {
@@ -51,6 +75,7 @@ const EMPTY: Stored = {
   pending: null,
   lastResult: null,
   draft: null,
+  hashes: {},
 }
 
 export function load(): Stored {
@@ -72,4 +97,35 @@ export function save(patch: Partial<Stored>): Stored {
     // Not remembered; this visit still works.
   }
   return next
+}
+
+function hashKey(submissionId: string, slot: string): string {
+  return `${submissionId}/${slot}`
+}
+
+/** The saved hash progress for a slot, if it is for this same file (name and size). */
+export function loadHash(
+  submissionId: string,
+  slot: string,
+  file: { name: string; size: number },
+): HashProgress | null {
+  const found = (load().hashes ?? {})[hashKey(submissionId, slot)]
+  if (!found || found.name !== file.name || found.size !== file.size) return null
+  return found
+}
+
+export function saveHash(submissionId: string, slot: string, progress: HashProgress | null): void {
+  const hashes = { ...(load().hashes ?? {}) }
+  if (progress) hashes[hashKey(submissionId, slot)] = progress
+  else delete hashes[hashKey(submissionId, slot)]
+  save({ hashes })
+}
+
+/** Forgets every slot's hash progress for one submission (finished or discarded). */
+export function clearHashes(submissionId: string): void {
+  const hashes = { ...(load().hashes ?? {}) }
+  for (const key of Object.keys(hashes)) {
+    if (key.startsWith(`${submissionId}/`)) delete hashes[key]
+  }
+  save({ hashes })
 }

@@ -8,6 +8,7 @@ API (the submissions path never constructs a client at all).
 
 from __future__ import annotations
 
+import hashlib
 import io
 
 import pytest
@@ -51,23 +52,45 @@ def _create(client, token: str, *, key: str = "key-1", **overrides):
     )
 
 
-def _put_chunk(client, token, submission_id, slot, data, start, total):
+def _put_chunk(client, token, submission_id, slot, data, start, total, *, sha256=True):
+    """Sends one chunk; `sha256` adds its X-Chunk-SHA256 (True = the right one)."""
     end = start + len(data) - 1
+    headers = {**_auth(token), "Content-Range": f"bytes {start}-{end}/{total}"}
+    if sha256:
+        headers["X-Chunk-SHA256"] = (
+            hashlib.sha256(data).hexdigest() if sha256 is True else str(sha256)
+        )
     return client.put(
-        f"/api/submissions/{submission_id}/files/{slot}",
-        data=data,
-        headers={**_auth(token), "Content-Range": f"bytes {start}-{end}/{total}"},
+        f"/api/submissions/{submission_id}/files/{slot}", data=data, headers=headers
     )
 
 
-def _upload_whole(client, token, submission_id, slot, payload, *, chunk_size=4096):
-    """Pushes a whole file as consecutive chunks, like the PWA will."""
+def _declare(client, token, submission_id, slot, payload_or_digest):
+    """Declares a file's whole-file SHA-256, as the phone does after sending it."""
+    digest = (
+        hashlib.sha256(payload_or_digest).hexdigest()
+        if isinstance(payload_or_digest, bytes)
+        else payload_or_digest
+    )
+    return client.post(
+        f"/api/submissions/{submission_id}/files/{slot}/sha256",
+        json={"sha256": digest},
+        headers=_auth(token),
+    )
+
+
+def _upload_whole(client, token, submission_id, slot, payload, *, chunk_size=4096, declare=True):
+    """Pushes a whole file as consecutive chunks and declares its SHA-256, like the PWA."""
     total = len(payload)
     for start in range(0, total, chunk_size):
         response = _put_chunk(
             client, token, submission_id, slot, payload[start : start + chunk_size], start, total
         )
         assert response.status_code == 200, response.get_json()
+    if declare:
+        declared = _declare(client, token, submission_id, slot, payload)
+        assert declared.status_code == 200, declared.get_json()
+        assert declared.get_json()["verified"] is True
     return response
 
 
@@ -485,6 +508,9 @@ def test_a_submission_and_its_token_survive_a_restart(
     _put_chunk(
         restarted, token, submission_id, "export.xlsx", xlsx_bytes[1000:], 1000, len(xlsx_bytes)
     )
+    # The whole-file check runs on the bytes as reassembled across the restart.
+    declared = _declare(restarted, token, submission_id, "export.xlsx", xlsx_bytes)
+    assert declared.status_code == 200 and declared.get_json()["verified"] is True
     completed = restarted.post(f"/api/submissions/{submission_id}/complete", headers=_auth(token))
     assert completed.status_code == 200
     record = load_pending(import_config.pending_dir / "2026-08-06_Alex.json")

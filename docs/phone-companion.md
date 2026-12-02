@@ -84,8 +84,10 @@ New routes, all requiring a paired token. Existing routes are untouched.
 | `POST /api/pair` | Exchange a short-lived pairing code for a device token. |
 | `POST /api/submissions` | Create from metadata. Carries a client-generated idempotency key. |
 | `GET /api/submissions` | List; drives both the dashboard banner and phone reconciliation. |
-| `PUT /api/submissions/<id>/files/<slot>` | Upload a chunk (`Content-Range`). Re-sending a chunk is a no-op. |
-| `POST /api/submissions/<id>/complete` | All chunks present: assemble, transcode, call `ingest()`/`ingest_multi_part()`. |
+| `PUT /api/submissions/<id>/files/<slot>` | Upload a chunk (`Content-Range`, `X-Chunk-SHA256`). Re-sending a chunk is a no-op; a damaged one is refused (422). |
+| `POST /api/submissions/<id>/files/<slot>/sha256` | Declare the whole file's SHA-256; the laptop hashes its copy and answers verified (200), not complete yet (202) or mismatch (422). |
+| `DELETE /api/submissions/<id>/files/<slot>` | Drop one file so it is sent again from zero (after a mismatch). |
+| `POST /api/submissions/<id>/complete` | Every file present **and verified**: stage with the same `_stage_match()` as the web form (no transcode), re-verify the staged copies, write the upload manifest. |
 | `DELETE /api/submissions/<id>` | Abandon one. |
 
 `/complete` is the only route that touches the pipeline, and it calls the
@@ -289,3 +291,85 @@ home-screen icon if you use one. Screen wake lock needs HTTPS, so on the
 plain-HTTP LAN address the page asks you to keep the screen on. iOS may
 transcode a video picked from Photos (and change its size) before the page
 gets it, which a resumed upload would see as a different file.
+
+## Integrity: not one byte lost or altered (2026-12-02)
+
+"Every byte position arrived" (the received ranges above) is not "every
+byte is the one the phone sent". Three SHA-256 checks now stand between
+the phone's file and a staged match (`webapp/integrity.py`,
+`webapp/submissions.py`, the phone's `frontend/src/mobile/uploader.ts` and
+`hashing.ts`):
+
+| Check | Who computes what | On a mismatch |
+|---|---|---|
+| **Per chunk** | The phone sends each chunk's SHA-256 in `X-Chunk-SHA256`. The laptop spools the body (in memory up to 9 MB, on disk beyond), hashes it as it streams in, and writes it into the file only if the length and hash match. | 422 `chunk_mismatch`; nothing is written or recorded, so a damaged resend can never overwrite good bytes. The phone resends it (up to 5 times, then stops with an error naming the file). Counted on the slot as `chunks_rejected`. |
+| **Whole file** | The phone hashes the file as it reads it for upload and declares the digest (`POST .../files/<slot>/sha256`). The laptop hashes the assembled file **from disk**, streamed, and compares. | 422 `file_mismatch`, kept on the slot as `verify_error`. The phone re-reads the file from the start and declares again (rules out its own stale state); if it still differs, it shows "<file> did not verify" and offers *Send <file> again* (`DELETE .../files/<slot>`, then a fresh upload of that file). |
+| **Staged copy** | Staging copies each file into `data/uploads/` and `data/media/`. `VerifiedUpload.save()` fsyncs the copy, re-reads it from disk and compares it with the phone's digest; an export, once `archive_sources` has zipped it, has its zip member hashed once more. | 422 `staged_copy_mismatch`, the copy is deleted, the submission is marked failed with the reason, and nothing is staged. |
+
+**`/complete` refuses** (409) a submission while any file is incomplete,
+or has **no declared SHA-256** - an older phone page that predates this
+sends none, and "no data lost" cannot be shown without one (reloading the
+phone page fixes it; bytes already on the laptop are kept). A declared but
+not-yet-checked file is checked by `/complete` itself. The per-chunk hash
+is optional (an old client's chunks are stored), because the whole-file
+gate catches any damage anyway - just later, at the cost of a whole-file
+resend. The laptop's *Stage now* goes through the same gate, and a second
+`/complete` while one is still running is refused (409) rather than
+copying over it.
+
+**Why the phone hashes while uploading, not in a pass before.** The
+upload already reads the file front to back, so the same read feeds a
+running SHA-256 (hash-wasm, MIT, bundled: the LAN page is plain HTTP, so
+`crypto.subtle` is unavailable). A separate pass would read 10 GB with
+nothing being sent, and iOS suspends a locked or backgrounded page, so it
+would need resuming too. One read, one thing to resume.
+
+**Resume.** The hasher's state (hash-wasm `save()`, a few hundred bytes)
+is stored in localStorage after every chunk, keyed by submission, slot,
+name and size. A reloaded page loads it and carries on hashing from that
+offset; if the state is missing, or the laptop is missing bytes before
+that offset, the phone re-reads the file from the start - bytes the
+laptop already holds are hashed but not sent again. The laptop never
+keeps hash state: its digest is always computed from the assembled file
+on disk, so a restart in the middle cannot affect it. A file is skipped on
+resume only when the laptop reports it **verified**, not merely complete.
+
+**What is recorded.** Each slot carries `client_sha256`, `server_sha256`,
+`verified`, `verified_at`, `verify_error`, `chunks_hashed` and
+`chunks_rejected` (in `submission.json` and over the API). Staging writes
+an **upload manifest** - format `rally-ai/upload-manifest` v1: per file the
+byte count, `phone_sha256`, `server_sha256`, `staged_sha256` (and
+`archived_sha256` for an export), the chunk counts and where the verified
+copy lives - to `data/media/<match>.upload-manifest.json` (beside the
+match's footage folder, not in it, so Film Review's listing is unchanged)
+and onto the submission record. The phone's done screen shows
+"verified: <first 12 hex>, N bytes" per file from that manifest; the
+laptop's inbox shows each file's state (verified / did not verify / not
+all bytes yet / no checksum from the phone).
+
+**No compression or transcoding on this path.** The original file's
+bytes are what is sent, hashed and stored - zipping H.264 was measured at
+-0.0% savings and re-encoding is lossy, and either would make "the same
+bytes" uncheckable. The one exception is the small `.xlsx` export, which
+`archive_sources` deflates losslessly after staging; its zip member is
+hashed against the phone's digest, so it is proven exact too. The
+transcode in "Footage handling" above is still not built; if it ever is,
+it must produce a separate derived file and leave the verified original
+in place.
+
+**Soak test:** `python scripts/companion_soak.py [--size-mb N | --size-gb 9]`
+drives the real app in-process (Flask test client: real routes, store and
+disk, no socket) with out-of-order, duplicate, cut-off and resumed chunks,
+a server restart and one damaged chunk, then checks the assembled, staged
+and manifest hashes against the source. Measured 2026-12-02 at 300 MB
+(8 MB chunks): passed; whole-file verify 1.5 s, staging with copy
+re-verification 2.8 s - roughly 45 s and 90 s for a 9 GB recording on the
+same disk. It needs ~3x the size free in `--workdir` (temp by default,
+refused inside the repo).
+
+**Still to check on a real iPhone:** WebAssembly SHA-256 speed (the
+upload reads at Wi-Fi speed, so hashing should not be the bottleneck, but
+it is unmeasured on a phone); that a file picked from Photos reads the same
+bytes on a second pick after a reload (if iOS re-exports it differently,
+the whole-file check will say so by name rather than pass it); and that
+localStorage survives a long screen lock.

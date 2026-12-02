@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import logging
 import sqlite3
+import threading
 from dataclasses import asdict
 from datetime import date as dates
 from pathlib import Path
@@ -58,10 +59,22 @@ from tracking.rules import parse_score
 
 from .companion import register_companion_routes
 from .config import WebAppConfig
+from .integrity import (
+    CHUNK_SHA256_HEADER,
+    MANIFEST_FORMAT,
+    MANIFEST_VERSION,
+    UploadIntegrityError,
+    VerifiedUpload,
+    now,
+    verify_zip_member,
+    write_manifest,
+)
 from .jobs import JobRegistry
 from .output_routes import register_output_routes
 from .pairing import PairingStore
 from .submissions import (
+    IntegrityMismatch,
+    Submission,
     SubmissionConflict,
     SubmissionError,
     SubmissionStore,
@@ -973,6 +986,9 @@ def create_api_blueprint(
             return jsonify({"error": "No paired device has that token."}), 404
         return jsonify({"revoked": True})
 
+    staging_guard = threading.Lock()
+    staging_now: set[str] = set()
+
     @api.get("/submissions")
     def list_submissions():
         return jsonify([submission.to_dict() for submission in submissions.list()])
@@ -997,15 +1013,147 @@ def create_api_blueprint(
                 raise SubmissionError(
                     f"A chunk may carry at most {webapp_config.max_chunk_bytes} bytes."
                 )
-            # Streamed to disk as it arrives, never read into memory whole.
+            # Spooled and hashed as it arrives, never read into memory
+            # whole; written to the slot only if X-Chunk-SHA256 matches.
             result = submissions.write_chunk(
-                submission_id, slot, start, end, total, request.stream
+                submission_id,
+                slot,
+                start,
+                end,
+                total,
+                request.stream,
+                chunk_sha256=request.headers.get(CHUNK_SHA256_HEADER),
             )
+        except IntegrityMismatch as exc:
+            # Nothing was recorded: the phone resends this chunk.
+            return jsonify({"error": str(exc), "integrity": "chunk_mismatch"}), 422
         except SubmissionConflict as exc:
             return jsonify({"error": str(exc)}), 409
         except SubmissionError as exc:
             return jsonify({"error": str(exc)}), 400
         return jsonify(result.to_dict())
+
+    @api.post("/submissions/<submission_id>/files/<slot>/sha256")
+    def declare_file_sha256(submission_id: str, slot: str):
+        """Takes the phone's whole-file SHA-256 and checks the stored file.
+
+        200 when the file on disk hashes to it (verified), 202 when it is
+        recorded but bytes are still missing, 422 on a mismatch - the
+        verdict is kept on the slot and /complete refuses until the phone
+        re-declares or resends the file.
+        """
+        if submissions.get(submission_id) is None:
+            return jsonify({"error": "Unknown submission."}), 404
+        body = request.get_json(force=True, silent=True)
+        body = body if isinstance(body, dict) else {}
+        try:
+            state = submissions.declare_sha256(submission_id, slot, str(body.get("sha256", "")))
+        except IntegrityMismatch as exc:
+            current = submissions.get(submission_id)
+            held = current.slots.get(slot) if current is not None else None
+            return (
+                jsonify(
+                    {
+                        "error": str(exc),
+                        "integrity": "file_mismatch",
+                        **(held.to_dict() if held is not None else {}),
+                    }
+                ),
+                422,
+            )
+        except SubmissionConflict as exc:
+            return jsonify({"error": str(exc)}), 409
+        except SubmissionError as exc:
+            return jsonify({"error": str(exc)}), 400
+        return jsonify(state.to_dict()), 200 if state.verified else 202
+
+    @api.delete("/submissions/<submission_id>/files/<slot>")
+    def reset_file(submission_id: str, slot: str):
+        """Drops one file's bytes so the phone can send it again from zero."""
+        try:
+            dropped = submissions.reset_slot(submission_id, slot)
+        except SubmissionConflict as exc:
+            return jsonify({"error": str(exc)}), 409
+        except SubmissionError as exc:
+            return jsonify({"error": str(exc)}), 404
+        if not dropped:
+            return jsonify({"error": "No such file in this submission."}), 404
+        return jsonify({"reset": slot})
+
+    def _upload_manifest(
+        submission: Submission, uploads: list[VerifiedUpload], json_path: Path
+    ) -> tuple[Path, dict]:
+        """Writes the audit record of what was verified and where it went.
+
+        Every staged copy was already re-read and matched by
+        VerifiedUpload.save(). An export has since been packed into the
+        match's zip by archive_sources, so its member is read back out and
+        hashed once more here.
+
+        Args:
+            submission: The submission as verified.
+            uploads: The VerifiedUpload objects staging saved.
+            json_path: The staged pending JSON.
+
+        Returns:
+            (manifest path, manifest dict).
+
+        Raises:
+            UploadIntegrityError: If a file was not staged, or a staged
+                copy no longer matches.
+        """
+        record = load_pending(json_path)
+        archive = Path(record.source_archive) if record.source_archive else None
+        files = []
+        for upload in uploads:
+            state = submission.slots[str(upload.filename)]
+            if upload.saved_to is None:
+                raise UploadIntegrityError(f"{upload.filename} was never staged.")
+            entry = {
+                "slot": state.slot,
+                "kind": "export" if state.slot.lower().endswith(".xlsx") else "video",
+                "bytes": state.total_bytes,
+                "phone_sha256": state.client_sha256,
+                "server_sha256": state.server_sha256,
+                "server_verified_at": state.verified_at,
+                "chunks_hashed": state.chunks_hashed,
+                "chunks_rejected": state.chunks_rejected,
+                "staged_sha256": upload.staged_sha256,
+                "staged_verified_at": upload.staged_verified_at,
+            }
+            if upload.saved_to.exists():
+                entry["staged_as"] = str(upload.saved_to)
+            elif archive is not None and archive.exists():
+                entry["archived_sha256"] = verify_zip_member(
+                    archive, upload.saved_to.name, str(state.client_sha256)
+                )
+                entry["archived_verified_at"] = now()
+                entry["staged_as"] = f"{archive}::{upload.saved_to.name}"
+            else:
+                raise UploadIntegrityError(
+                    f"{upload.filename}'s staged copy is missing from {upload.saved_to}."
+                )
+            files.append(entry)
+        manifest = {
+            "format": MANIFEST_FORMAT,
+            "version": MANIFEST_VERSION,
+            "submission_id": submission.submission_id,
+            "idempotency_key": submission.idempotency_key,
+            "json_filename": json_path.name,
+            "staged_at": now(),
+            "hash": "sha256",
+            "all_verified": True,
+            "note": (
+                "Every file is the original bytes the phone sent - no compression or "
+                "transcoding. phone_sha256 is the phone's digest, server_sha256 the "
+                "submission copy's, staged_sha256 the staged copy's (and archived_sha256 "
+                "an export's zip member's); all are equal."
+            ),
+            "files": files,
+        }
+        path = webapp_config.media_dir / f"{_media_folder(record)}.upload-manifest.json"
+        write_manifest(path, manifest)
+        return path, manifest
 
     @api.post("/submissions/<submission_id>/complete")
     def complete_submission(submission_id: str):
@@ -1016,7 +1164,25 @@ def create_api_blueprint(
             # Already staged. A retry must not re-run ingest() and
             # overwrite the pending JSON someone may be reviewing.
             return jsonify(submission.to_dict())
+        # Staging a 10 GB recording takes minutes (hash, copy, re-read). A
+        # phone that timed out and retried, or the laptop's "Stage now"
+        # pressed meanwhile, must not start a second copy over the first.
+        with staging_guard:
+            if submission_id in staging_now:
+                return (
+                    jsonify({"error": "This is already being staged on the laptop. Try again "
+                             "in a few minutes."}),
+                    409,
+                )
+            staging_now.add(submission_id)
+        try:
+            return _complete_submission(submission_id, submission)
+        finally:
+            with staging_guard:
+                staging_now.discard(submission_id)
 
+    def _complete_submission(submission_id: str, submission: Submission):
+        """complete_submission's body, run with that submission marked as staging."""
         if submission.incomplete_slots:
             waiting = ", ".join(submission.incomplete_slots)
             return jsonify({"error": f"Still waiting on bytes for: {waiting}"}), 409
@@ -1025,10 +1191,45 @@ def create_api_blueprint(
                 jsonify({"error": "A submission needs at least one SwingVision .xlsx export."}),
                 409,
             )
+        # "Not one byte lost or altered" is the requirement, so a file whose
+        # whole-file SHA-256 the phone never declared (an older phone page)
+        # is not staged at all - there would be nothing to check it against.
+        if submission.undeclared_slots:
+            missing = ", ".join(submission.undeclared_slots)
+            return (
+                jsonify(
+                    {
+                        "error": (
+                            f"No SHA-256 was declared for: {missing}, so it can't be verified "
+                            "and nothing was staged. Reload the phone page (an older page "
+                            "doesn't send one) and send again - bytes already here are kept."
+                        ),
+                        "integrity": "undeclared",
+                    }
+                ),
+                409,
+            )
+        for name in submission.unverified_slots:
+            try:
+                submissions.verify_slot(submission_id, name)
+            except IntegrityMismatch as exc:
+                return jsonify({"error": str(exc), "integrity": "file_mismatch"}), 422
+        submission = submissions.get(submission_id)
+        if submission is None:
+            return jsonify({"error": "Unknown submission."}), 404
+        if submission.unverified_slots:
+            waiting = ", ".join(submission.unverified_slots)
+            return jsonify({"error": f"Not verified yet: {waiting}. Send again."}), 409
 
         try:
             with assembled_uploads(submissions, submission) as (xlsx_files, video_files):
-                _, payload = _stage_match(xlsx_files, video_files, submission.metadata)
+                json_path, payload = _stage_match(xlsx_files, video_files, submission.metadata)
+                uploads = [*xlsx_files, *video_files]
+            manifest_path, manifest = _upload_manifest(submission, uploads, json_path)
+        except UploadIntegrityError as exc:
+            logger.error("Submission %s: a staged copy did not verify: %s", submission_id, exc)
+            submissions.mark_failed(submission_id, str(exc))
+            return jsonify({"error": str(exc), "integrity": "staged_copy_mismatch"}), 422
         except Exception as exc:  # noqa: BLE001 - recorded on the submission, not swallowed
             # Deliberately broad: a truncated or non-SwingVision upload
             # surfaces as anything from ValueError to BadZipFile, and the
@@ -1043,7 +1244,8 @@ def create_api_blueprint(
         # The files now live in data/uploads/ (archived) and data/media/,
         # where the existing rules own them, so the staging copies go.
         submissions.clear_files(submission_id)
-        staged = submissions.mark_staged(submission_id, payload["json_filename"])
+        manifest = {**manifest, "path": str(manifest_path)}
+        staged = submissions.mark_staged(submission_id, payload["json_filename"], manifest)
         return jsonify(staged.to_dict() | payload)
 
     @api.delete("/submissions/<submission_id>")

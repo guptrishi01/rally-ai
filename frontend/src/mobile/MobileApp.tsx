@@ -1,11 +1,12 @@
 import { useEffect, useRef, useState } from 'react'
-import { formatBytes, spacedCode, type SubmissionView } from '../companion/types'
+import { formatBytes, shortSha, spacedCode, type SubmissionView } from '../companion/types'
 import { NetworkError, PhoneApiError, phoneApi, withRetry } from './client'
 import { randomKey, slotNames } from './files'
 import MatchForm, { type Metadata } from './MatchForm'
 import * as storage from './storage'
 import {
   DEFAULT_CHUNK_BYTES,
+  IntegrityFailure,
   fetchSubmission,
   keepAwake,
   uploadAll,
@@ -91,6 +92,48 @@ function ProgressBar({ value, total, label }: { value: number; total: number; la
   )
 }
 
+/**
+ * One file's integrity line: how far its SHA-256 has got, then the
+ * laptop's verdict - "verified: <first 12 hex>, N bytes" once the laptop's
+ * copy matched what this phone read.
+ */
+function FileCheck({
+  job,
+  progress,
+  failed,
+}: {
+  job: UploadJob
+  progress: UploadProgress | null
+  failed: boolean
+}) {
+  const verified = progress?.verified[job.slot]
+  const hashed = progress?.hashed[job.slot] ?? 0
+  let text: string
+  let color = 'var(--color-dim)'
+  if (failed) {
+    text = 'did not verify'
+    color = 'var(--color-loss)'
+  } else if (verified) {
+    text = `verified: ${shortSha(verified.sha256)}, ${verified.bytes.toLocaleString()} bytes`
+    color = 'var(--color-win)'
+  } else if (progress?.checking === job.slot) {
+    text = `checking (already on the laptop) ${formatBytes(hashed)} / ${formatBytes(job.file.size)}`
+  } else if (hashed >= job.file.size && job.file.size > 0) {
+    text = 'checking with the laptop…'
+  } else {
+    text = `checksum ${formatBytes(hashed)} / ${formatBytes(job.file.size)}`
+  }
+  return (
+    <p
+      className="num mt-1 break-all text-[12px]"
+      style={{ color }}
+      data-testid={`file-check-${job.slot}`}
+    >
+      {text}
+    </p>
+  )
+}
+
 export default function MobileApp() {
   const initial = useRef(storage.load()).current
   const [token, setToken] = useState<string | null>(initial.token)
@@ -116,6 +159,8 @@ export default function MobileApp() {
   const [phase, setPhase] = useState<'details' | 'files' | 'staging'>('details')
   const [waiting, setWaiting] = useState(false)
   const [sendError, setSendError] = useState<string | null>(null)
+  // The file that failed verification, offered to be sent again from zero.
+  const [failedSlot, setFailedSlot] = useState<string | null>(null)
   const cancelled = useRef(false)
 
   // Resume state: which slots the laptop already holds in full.
@@ -199,6 +244,7 @@ export default function MobileApp() {
     setJobs(files)
     setProgress(null)
     setSendError(null)
+    setFailedSlot(null)
     setWaiting(false)
     // While sending, the waiting banner is the one that speaks for the network.
     setUnreachable(false)
@@ -230,7 +276,7 @@ export default function MobileApp() {
         }
       }
       const id = current.submissionId!
-      let moved: UploadProgress = { sent: {}, alreadyThere: 0 }
+      let moved: UploadProgress | null = null
       for (let attempt = 0; attempt < 3; attempt += 1) {
         setPhase('files')
         const run = await uploadAll(token, id, files, {
@@ -253,8 +299,15 @@ export default function MobileApp() {
             jsonFilename: staged.json_filename ?? '',
             flags: Array.isArray(staged.flags) ? staged.flags.length : 0,
             notes: [...(staged.upload_notes ?? []), ...(staged.import_notes ?? [])],
-            resumedBytes: moved.alreadyThere,
+            resumedBytes: moved?.alreadyThere ?? 0,
+            // The laptop's own record of what it verified, not the phone's belief.
+            verified: (staged.manifest?.files ?? []).map((f) => ({
+              name: f.slot,
+              sha256: f.staged_sha256,
+              bytes: f.bytes,
+            })),
           }
+          storage.clearHashes(id)
           storage.save({ pending: null, lastResult: done })
           setPending(null)
           setResult(done)
@@ -275,6 +328,7 @@ export default function MobileApp() {
         setScreen('resume')
         return
       }
+      if (error instanceof IntegrityFailure) setFailedSlot(error.slot)
       setSendError(describe(error))
     } finally {
       release()
@@ -306,7 +360,9 @@ export default function MobileApp() {
   function resumeWith(picked: File[]) {
     if (!pending) return
     setResumeError(null)
-    const complete = new Set(serverFiles.filter((f) => f.complete).map((f) => f.slot))
+    // Only a file the laptop has verified can be left out: one that merely
+    // arrived in full still has to be read here to check its SHA-256.
+    const complete = new Set(serverFiles.filter((f) => f.verified).map((f) => f.slot))
     const matched: UploadJob[] = []
     const unmatched: string[] = []
     for (const want of pending.files) {
@@ -325,9 +381,27 @@ export default function MobileApp() {
     send(pending, matched)
   }
 
+  /** Drops the file that failed verification on the laptop and sends it again from zero. */
+  async function resendFailed() {
+    if (!token || !pending?.submissionId || !failedSlot) return
+    try {
+      await phoneApi.resetFile(token, pending.submissionId, failedSlot)
+    } catch (error) {
+      if (!(error instanceof PhoneApiError && error.status === 404)) {
+        setSendError(describe(error))
+        return
+      }
+    }
+    storage.saveHash(pending.submissionId, failedSlot, null)
+    send(pending, jobs)
+  }
+
   function discard() {
     if (!window.confirm('Stop this upload and remove it from the laptop?')) return
-    if (token && pending?.submissionId) phoneApi.discard(token, pending.submissionId).catch(() => {})
+    if (token && pending?.submissionId) {
+      phoneApi.discard(token, pending.submissionId).catch(() => {})
+      storage.clearHashes(pending.submissionId)
+    }
     storage.save({ pending: null })
     setPending(null)
     setScreen('form')
@@ -458,7 +532,7 @@ export default function MobileApp() {
                   ? 'Sending the details…'
                   : phase === 'files'
                     ? 'Uploading…'
-                    : 'Staging on the laptop…'}
+                    : 'Verifying and staging on the laptop…'}
               </h1>
             </div>
             {waiting && (
@@ -489,21 +563,38 @@ export default function MobileApp() {
                       label={`Upload of ${job.file.name}`}
                     />
                   </div>
+                  <FileCheck job={job} progress={progress} failed={failedSlot === job.slot} />
                 </li>
               ))}
             </ul>
             {sendError ? (
               <div className="space-y-4">
-                <p className="text-[15px]" style={{ color: 'var(--color-loss)' }} role="alert">
+                <p
+                  className="text-[15px]"
+                  style={{ color: 'var(--color-loss)' }}
+                  role="alert"
+                  data-testid="send-error"
+                >
                   {sendError}
                 </p>
-                <button
-                  type="button"
-                  className="btn w-full"
-                  onClick={() => pending && send(pending, jobs)}
-                >
-                  Try again
-                </button>
+                {failedSlot ? (
+                  <button
+                    type="button"
+                    className="btn w-full"
+                    data-testid="resend-file"
+                    onClick={resendFailed}
+                  >
+                    Send {jobs.find((j) => j.slot === failedSlot)?.file.name ?? failedSlot} again
+                  </button>
+                ) : (
+                  <button
+                    type="button"
+                    className="btn w-full"
+                    onClick={() => pending && send(pending, jobs)}
+                  >
+                    Try again
+                  </button>
+                )}
                 <button type="button" className="btn btn-ghost w-full" onClick={discard}>
                   Start over
                 </button>
@@ -551,9 +642,11 @@ export default function MobileApp() {
                   <li key={f.slot} className="flex justify-between gap-3 text-[14px]">
                     <span className="min-w-0 truncate">{f.name}</span>
                     <span className="num shrink-0 text-[12px] text-[var(--color-dim)]">
-                      {held?.complete
-                        ? 'on the laptop'
-                        : held
+                      {held?.verified
+                        ? `verified: ${shortSha(held.server_sha256)}`
+                        : held?.complete
+                          ? 'on the laptop, not yet checked'
+                          : held
                           ? `${formatBytes(held.received_bytes)} of ${formatBytes(f.size)}`
                           : formatBytes(f.size)}
                     </span>
@@ -582,7 +675,7 @@ export default function MobileApp() {
                 onChange={(e) => resumeWith(Array.from(e.target.files ?? []))}
               />
             </label>
-            {pending.files.every((f) => serverFiles.find((s) => s.slot === f.slot)?.complete) &&
+            {pending.files.every((f) => serverFiles.find((s) => s.slot === f.slot)?.verified) &&
               pending.files.length > 0 && (
                 <button
                   type="button"
@@ -625,6 +718,18 @@ export default function MobileApp() {
                 : 'Nothing was flagged. Finalize it on the laptop to load it into your stats.'}{' '}
               Open Overview there &mdash; it&rsquo;s under &ldquo;From your phone&rdquo;.
             </p>
+            {result.verified && result.verified.length > 0 && (
+              <ul className="space-y-2" data-testid="verified-files">
+                {result.verified.map((file) => (
+                  <li key={file.name} className="text-[14px]">
+                    <span className="block min-w-0 break-all">{file.name}</span>
+                    <span className="num text-[12px]" style={{ color: 'var(--color-win)' }}>
+                      verified: {shortSha(file.sha256)}, {file.bytes.toLocaleString()} bytes
+                    </span>
+                  </li>
+                ))}
+              </ul>
+            )}
             {result.resumedBytes > 0 && (
               <p className="text-[14px] text-[var(--color-dim)]">
                 {formatBytes(result.resumedBytes)} was already on the laptop, so the upload
