@@ -3,7 +3,8 @@
 Usage:
     python scripts/export_ball_dataset.py <pending.json> <out_dir> \\
         [--split train] [--min-confidence 0.4] [--frames labelled|all|none] \\
-        [--corrections corrected_labels.csv] [--confirmed-only]
+        [--corrections corrected_labels.csv] [--confirmed-only] [--labels-dir DIR] \\
+        [--exclusions exclusions.json --context-margin-seconds S]
 
 `<pending.json>` is a match staged by `scripts/track_match.py`; its
 checkpoint folder (kept by default) supplies the ball's per-frame track,
@@ -19,6 +20,21 @@ benchmark labelling tool: each replaces the tracker's row for that frame
 test-split match's labels are refused for train/val so the benchmark never
 leaks into training. `--tracknet-csv` also writes them as TrackNet-style
 `Frame,Visibility,X,Y`.
+
+**Split guard.** Before any row or image is made, the match is looked up in
+the benchmark's split manifest (`splits.json`, `--labels-dir`) by its
+video's SHA-256 - hashing the recording when the staged record has none -
+and by its staged file's stem. A match recorded in another split is
+refused: above all, a test match is never exported for train or val, not
+even the tracker's pseudo-labels, which come from its held-out footage.
+The merged rows are checked again just before writing. A match not yet in
+the manifest is exported as before and recorded under the split asked for.
+Register held-out matches before tracking them (`scripts/register_split.py`).
+
+`--exclusions file --context-margin-seconds S` (off by default) drops every
+row within S seconds of a stretch an exclusion manifest reserves
+(`tracking.exclusions`), after all sources are merged; it fails closed on
+another recording's manifest and never unlocks a test-split match.
 
 Labels from the tracker are pseudo-labels, marked as such. To correct them,
 edit labels.csv in a labelling tool (or by hand): set label_source to
@@ -43,7 +59,7 @@ import cv2  # noqa: E402
 
 from logging_config import configure_logging  # noqa: E402
 from swingvision_import.review import load_pending  # noqa: E402
-from tracking import benchmark, dataset  # noqa: E402
+from tracking import benchmark, dataset, exclusions  # noqa: E402
 from tracking import video as video_stage  # noqa: E402
 from tracking.pipeline import CheckpointStore  # noqa: E402
 from tracking.stitch import CompactBallTrack  # noqa: E402
@@ -142,7 +158,90 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--confirmed-only", action="store_true", help="only reviewed points")
     parser.add_argument("--work-folder", type=Path, help="the run's checkpoints, if moved")
     parser.add_argument("--video", type=Path, help="the recording, if moved")
+    parser.add_argument(
+        "--labels-dir",
+        type=Path,
+        help="the benchmark folder holding the split manifest (splits.json); "
+        "%%LOCALAPPDATA%%\\rally-ai\\benchmark by default",
+    )
+    parser.add_argument(
+        "--exclusions",
+        type=Path,
+        help="an exclusion manifest (tracking.exclusions): drop rows in its stretches. Off by "
+        "default; never unlocks a test-split match",
+    )
+    parser.add_argument(
+        "--context-margin-seconds",
+        type=float,
+        help="seconds dropped either side of each excluded stretch (required with --exclusions)",
+    )
     return parser
+
+
+def video_checksum(video_info: dict, video: Path) -> tuple[str | None, bool]:
+    """The recording's SHA-256, for looking the match up in the split manifest.
+
+    The staged record's own checksum (computed by the tracker) is used when
+    there is one. When there is none but the recording is on disk, the
+    file is hashed here with the tracker's own `video.file_checksum`
+    (streamed in chunks; about a minute for a 7.8 GB file) - otherwise a
+    recording registered by SHA-256 before tracking would be missed and
+    looked up by its staged file's name alone.
+
+    Args:
+        video_info: The record's `tracking["video"]`.
+        video: Where the recording is.
+
+    Returns:
+        `(sha256 or None, whether it was hashed here)`.
+    """
+    known = video_info.get("checksum")
+    if known:
+        return known, False
+    if str(video) and Path(video).is_file():
+        return video_stage.file_checksum(video), True
+    return None, False
+
+
+def check_final_rows(
+    config: benchmark.BenchmarkConfig,
+    record,
+    rows: list[dataset.LabelRow],
+    split: str,
+    *,
+    checksum: str | None,
+    human: dict | None,
+) -> None:
+    """Defence in depth: checks the merged rows just before anything is written.
+
+    The split manifest is read again (it may have changed since the first
+    check), every row must carry the split being exported - a corrections
+    CSV from a test export carries "test" in its rows - and a human label
+    file must belong to the same split.
+
+    Args:
+        config: The benchmark settings.
+        record: The staged match.
+        rows: Every row about to be written, all sources merged.
+        split: The split being exported.
+        checksum: The recording's SHA-256, if known.
+        human: The benchmark label file merged, if any.
+
+    Raises:
+        benchmark.LabelFileError: On any mismatch.
+    """
+    benchmark.check_export_split(config, record, split, checksum=checksum)
+    others = sorted({row.split for row in rows if row.split != split})
+    if others:
+        raise benchmark.LabelFileError(
+            f"Some merged rows belong to the {', '.join(others)} split, not {split}; "
+            "nothing was exported."
+        )
+    if human is not None and human.get("split") != split:
+        raise benchmark.LabelFileError(
+            f"The human label file is for the {human.get('split')} split, not {split}; "
+            "nothing was exported."
+        )
 
 
 def main(argv: list[str] | None = None, reader=None) -> int:
@@ -157,12 +256,30 @@ def main(argv: list[str] | None = None, reader=None) -> int:
     """
     args = build_parser().parse_args(argv)
     configure_logging()
+    if (args.exclusions is None) != (args.context_margin_seconds is None):
+        print(
+            "error: --exclusions and --context-margin-seconds go together; give both or neither.",
+            file=sys.stderr,
+        )
+        return 2
     try:
         record = load_pending(args.pending)
+        tracking = record.tracking or {}
+        video_info = tracking.get("video") or {}
+        video = args.video or Path(video_info.get("path", ""))
+        bench = (
+            benchmark.BenchmarkConfig(labels_dir=args.labels_dir)
+            if args.labels_dir is not None
+            else benchmark.BenchmarkConfig()
+        )
+        # The guard runs before any row or image exists: a match recorded
+        # as test is refused for train/val whatever the label source.
+        checksum, hashed = video_checksum(video_info, video)
+        recorded = benchmark.check_export_split(bench, record, args.split, checksum=checksum)
+        excluded = exclusions.load(args.exclusions) if args.exclusions is not None else None
         clips = dataset.clips_from_record(record)
         if args.confirmed_only:
             clips = [clip for clip in clips if clip.confirmed]
-        tracking = record.tracking
         run = tracking.get("run") or {}
         folder = args.work_folder or Path(run.get("work_folder", ""))
         ball = load_ball_track(folder)
@@ -177,8 +294,20 @@ def main(argv: list[str] | None = None, reader=None) -> int:
             rows = dataset.apply_corrections(
                 rows, benchmark.ball_training_rows(human, record, split=args.split)
             )
-        video_info = tracking.get("video") or {}
-        video = args.video or Path(video_info.get("path", ""))
+        exclusion_note = None
+        if excluded is not None:
+            rows, dropped = exclusions.apply(
+                rows,
+                excluded,
+                video_sha256=checksum,
+                margin_seconds=args.context_margin_seconds,
+            )
+            exclusion_note = exclusions.summary(excluded, args.context_margin_seconds, dropped)
+        check_final_rows(bench, record, rows, args.split, checksum=checksum, human=human)
+        # Recorded only now, with nothing yet written: a match first
+        # exported for train stays train, so it can never later become a
+        # "test" match a model was already trained on.
+        benchmark.assign_split(bench, record, args.split, checksum=checksum)
         written = write_frames(video, rows, args.out_dir, args.frames, reader)
     except (ValueError, OSError, KeyError, video_stage.VideoError) as error:
         print(f"error: {error}", file=sys.stderr)
@@ -192,7 +321,7 @@ def main(argv: list[str] | None = None, reader=None) -> int:
         rows,
         video={
             "name": video_info.get("name"),
-            "sha256": video_info.get("checksum"),
+            "sha256": checksum,
             "width": video_info.get("width"),
             "height": video_info.get("height"),
         },
@@ -202,7 +331,25 @@ def main(argv: list[str] | None = None, reader=None) -> int:
         calibration=tracking.get("calibration"),
         created=dates.today().isoformat(),
     )
+    data["split_manifest"] = {
+        "path": str(benchmark.manifest_path(bench)),
+        "was_recorded": recorded is not None,
+        "checksum_from": "hashed the video" if hashed else "staged record",
+    }
+    if exclusion_note is not None:
+        data["exclusions"] = exclusion_note
     dataset.write_manifest(args.out_dir / "manifest.json", data)
+    if recorded is None:
+        print(
+            f"This match was not in the split manifest; it is now recorded as {args.split} "
+            f"({benchmark.manifest_path(bench)}) and stays there."
+        )
+    if exclusion_note is not None:
+        print(
+            f"{exclusion_note['rows_dropped']} row(s) dropped inside "
+            f"{len(exclusion_note['spans'])} excluded stretch(es) "
+            f"+/- {exclusion_note['context_margin_seconds']} s."
+        )
     print(
         f"{data['frames']} frame label(s) in {data['clips']} clip(s): {data['by_source']}; "
         f"{written} image(s) written to {args.out_dir}."

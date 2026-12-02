@@ -623,6 +623,80 @@ def test_a_match_keeps_its_split_for_good(tmp_path):
         benchmark.read_manifest(settings)
 
 
+def test_a_match_is_found_under_its_checksum_or_its_name(tmp_path):
+    settings = config(tmp_path)
+    record = tracked_record()  # checksum "abc123", match key "m"
+    assert benchmark.lookup_split(settings, record) is None
+    assert benchmark.check_export_split(settings, record, "train") is None
+    benchmark.register_video(settings, "f" * 64, "test", "match two")
+    # The record has a checksum of its own, but the caller hashed the file too.
+    assert benchmark.lookup_split(settings, record, checksum="f" * 64)[1]["split"] == "test"
+    with pytest.raises(benchmark.LabelFileError, match="never moves"):
+        benchmark.assign_split(settings, record, "train", checksum="f" * 64)
+    assert benchmark.split_keys(record, "f" * 64) == ["abc123", "f" * 64, "m"]
+    assert benchmark.split_keys(record, "abc123") == ["abc123", "m"]
+
+
+def test_a_test_match_recorded_by_name_is_not_recorded_again_as_train(tmp_path):
+    settings = config(tmp_path)
+    unhashed = tracked_record()
+    unhashed.tracking["video"]["checksum"] = None
+    assert benchmark.assign_split(settings, unhashed, "test") == "test"  # keyed "m"
+    hashed = tracked_record()  # the same match, now with its checksum
+    with pytest.raises(benchmark.LabelFileError, match="never moves"):
+        benchmark.assign_split(settings, hashed, "train")
+    with pytest.raises(benchmark.LabelFileError, match="test split.*leaks the test set"):
+        benchmark.check_export_split(settings, hashed, "val")
+    assert benchmark.check_export_split(settings, hashed, "test") == "test"
+    assert list(benchmark.read_manifest(settings)["matches"]) == ["m"]
+
+
+def test_a_train_match_is_exported_only_as_train(tmp_path):
+    settings = config(tmp_path)
+    record = tracked_record()
+    benchmark.assign_split(settings, record, "train")
+    assert benchmark.check_export_split(settings, record, "train") == "train"
+    with pytest.raises(benchmark.LabelFileError, match="never moves"):
+        benchmark.check_export_split(settings, record, "test")
+    with pytest.raises(benchmark.LabelFileError, match="split must be one of"):
+        benchmark.check_export_split(settings, record, "dev")
+
+
+def test_a_match_recorded_in_two_splits_fails_closed(tmp_path):
+    settings = config(tmp_path)
+    record = tracked_record()
+    benchmark.register_video(settings, "f" * 64, "train", "x")
+    manifest = benchmark.read_manifest(settings)
+    manifest["matches"]["m"] = {"split": "test", "match": "m"}
+    benchmark.manifest_path(settings).write_text(json.dumps(manifest), encoding="utf-8")
+    with pytest.raises(benchmark.LabelFileError, match="more than one split"):
+        benchmark.lookup_split(settings, record, checksum="f" * 64)
+    with pytest.raises(benchmark.LabelFileError, match="more than one split"):
+        benchmark.assign_split(settings, record, "test", checksum="f" * 64)
+
+
+def test_registering_a_recording_by_checksum(tmp_path):
+    settings = config(tmp_path)
+    sha = "0123456789abcdef" * 4
+    entry, written = benchmark.register_video(
+        settings, sha, "test", " m2 ", video_name="v.mp4", registered_on="2026-12-02", dry_run=True
+    )
+    assert (entry["split"], entry["match"], written) == ("test", "m2", False)
+    assert not benchmark.manifest_path(settings).exists()
+    entry, written = benchmark.register_video(settings, sha, "test", "m2")
+    assert written and entry["registered"]["by"] == "register_split"
+    assert benchmark.register_video(settings, sha, "test", "again") == (entry, False)
+    with pytest.raises(benchmark.LabelFileError, match="already in the test split"):
+        benchmark.register_video(settings, sha, "val", "m2")
+    with pytest.raises(benchmark.LabelFileError, match="SHA-256"):
+        benchmark.register_video(settings, sha.upper(), "test", "m2")
+    with pytest.raises(benchmark.LabelFileError, match="split"):
+        benchmark.register_video(settings, sha, "dev", "m2")
+    with pytest.raises(benchmark.LabelFileError, match="name"):
+        benchmark.register_video(settings, "1" * 64, "test", "  ")
+    assert benchmark.is_sha256(sha) and not benchmark.is_sha256(None)
+
+
 # -- feeding other consumers -------------------------------------------------
 
 

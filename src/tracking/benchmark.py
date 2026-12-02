@@ -1383,31 +1383,166 @@ def read_manifest(config: BenchmarkConfig) -> dict:
     return data
 
 
-def assign_split(config: BenchmarkConfig, record, requested: str | None = None) -> str:
+def _write_manifest(config: BenchmarkConfig, manifest: Mapping) -> Path:
+    """Writes the split manifest atomically (temp file, then replace).
+
+    Args:
+        config: The benchmark settings.
+        manifest: The whole manifest.
+
+    Returns:
+        The manifest's path.
+    """
+    path = manifest_path(config)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    temp = path.with_name(path.name + ".tmp")
+    temp.write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
+    os.replace(temp, path)
+    return path
+
+
+def split_keys(record, checksum: str | None = None) -> list[str]:
+    """Every manifest key a match may be recorded under, most specific first.
+
+    A match is recorded by its video's SHA-256 when that was known, else by
+    its staged file's stem (`match_key`). Looking under only one of them
+    would miss a match recorded by the other - a recording registered
+    before tracking (`register_video`) has no staged file yet, and a match
+    staged without a checksum has no SHA-256 - and could then record a
+    test match a second time, as train.
+
+    Args:
+        record: The staged match.
+        checksum: The video's SHA-256 when the caller hashed the file
+            itself because the record has none. Looked up as well when the
+            record has one.
+
+    Returns:
+        The distinct keys: the record's checksum, the given checksum, the
+        match key, in that order.
+    """
+    video = (getattr(record, "tracking", None) or {}).get("video") or {}
+    out: list[str] = []
+    for key in (video.get("checksum"), checksum, match_key(record)):
+        if key and key not in out:
+            out.append(key)
+    return out
+
+
+def lookup_split(
+    config: BenchmarkConfig, record, *, checksum: str | None = None
+) -> tuple[str, dict] | None:
+    """The split a match is already recorded in, read-only.
+
+    Args:
+        config: The benchmark settings.
+        record: The staged match.
+        checksum: The video's SHA-256 when the record has none (see
+            `split_keys`).
+
+    Returns:
+        `(key, entry)` for the recorded entry, or None when the match is
+        not in the manifest under any of its keys.
+
+    Raises:
+        LabelFileError: If the manifest is malformed, or the match is
+            recorded under two keys in different splits (fail closed: which
+            one is right is the owner's call).
+    """
+    matches = read_manifest(config)["matches"]
+    found = [(key, matches[key]) for key in split_keys(record, checksum) if key in matches]
+    if not found:
+        return None
+    if len({entry.get("split") for _, entry in found}) > 1:
+        where = ", ".join(f"{key[:16]} -> {entry.get('split')}" for key, entry in found)
+        raise LabelFileError(
+            f"This match is recorded in more than one split ({where}); fix the split manifest "
+            f"{manifest_path(config)} by hand before exporting or labelling it."
+        )
+    return found[0]
+
+
+def check_export_split(
+    config: BenchmarkConfig, record, requested: str, *, checksum: str | None = None
+) -> str | None:
+    """Refuses to export a match for a split other than the one it is recorded in.
+
+    Above all, a match recorded as **test** is never exported for train or
+    val - not its human labels, not its corrections, and not the tracker's
+    pseudo-labels from its footage, which are held-out frames all the
+    same. A match recorded in train or val is likewise exported only for
+    that split (a match never moves between splits). There is no override
+    here: releasing a test match for training would be a separate,
+    explicit decision by the owner, made in the manifest itself.
+
+    Args:
+        config: The benchmark settings.
+        record: The staged match.
+        requested: The split being exported.
+        checksum: The video's SHA-256 when the record has none.
+
+    Returns:
+        The recorded split, or None when the match is not recorded yet.
+
+    Raises:
+        LabelFileError: For an unknown split, a contradiction with the
+            manifest, or a conflicting manifest.
+    """
+    if requested not in SPLITS:
+        raise LabelFileError(f"split must be one of {SPLITS}, not {requested!r}.")
+    found = lookup_split(config, record, checksum=checksum)
+    if found is None:
+        return None
+    key, entry = found
+    recorded = entry.get("split")
+    if recorded != requested:
+        why = (
+            "its footage is held out for testing, and exporting any of it - human labels, "
+            "corrections or tracker pseudo-labels - for training leaks the test set"
+            if recorded == "test"
+            else "a match never moves between splits"
+        )
+        raise LabelFileError(
+            f"Match {entry.get('match') or match_key(record)!r} (split manifest key "
+            f"{key[:16]}...) is recorded in the {recorded} split, so it cannot be exported "
+            f"for {requested}: {why}."
+        )
+    return recorded
+
+
+def assign_split(
+    config: BenchmarkConfig,
+    record,
+    requested: str | None = None,
+    *,
+    checksum: str | None = None,
+) -> str:
     """The split a match belongs to, recorded once and then kept.
 
-    A match already in the manifest keeps its split: moving a labelled
-    match between splits after a model has been tuned on it is how test
-    data leaks. Asking for a different split than the recorded one is an
-    error.
+    A match already in the manifest - under its video's SHA-256 or its
+    match key, whichever it was recorded by (`split_keys`) - keeps its
+    split: moving a labelled match between splits after a model has been
+    tuned on it is how test data leaks. Asking for a different split than
+    the recorded one is an error, so a recording registered as test before
+    it was tracked (`register_video`) is never quietly recorded again as
+    train under another key.
 
     Args:
         config: The benchmark settings.
         record: The staged match.
         requested: The split asked for; `config.default_split` when None.
+        checksum: The video's SHA-256 when the record has none.
 
     Returns:
         The match's split.
 
     Raises:
-        LabelFileError: For an unknown split, or one that contradicts
-            the manifest.
+        LabelFileError: For an unknown split, one that contradicts the
+            manifest, or a conflicting manifest.
     """
-    manifest = read_manifest(config)
-    video = (record.tracking or {}).get("video") or {}
-    key = video.get("checksum") or match_key(record)
-    known = manifest["matches"].get(key)
-    if known is not None:
+    found = lookup_split(config, record, checksum=checksum)
+    if found is not None:
+        known = found[1]
         if requested is not None and requested != known["split"]:
             raise LabelFileError(
                 f"This match is already in the {known['split']} split; a match never moves "
@@ -1417,15 +1552,99 @@ def assign_split(config: BenchmarkConfig, record, requested: str | None = None) 
     split = requested or config.default_split
     if split not in SPLITS:
         raise LabelFileError(f"split must be one of {SPLITS}, not {split!r}.")
-    manifest["matches"][key] = {
+    manifest = read_manifest(config)
+    manifest["matches"][split_keys(record, checksum)[0]] = {
         "split": split,
         "match": match_key(record),
         "label_file": label_path(config, record).name,
     }
-    path = manifest_path(config)
-    path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
+    _write_manifest(config, manifest)
     return split
+
+
+def is_sha256(value) -> bool:
+    """Whether a value is a lowercase hex SHA-256 digest.
+
+    Args:
+        value: Anything.
+
+    Returns:
+        True for a 64-character lowercase hex string.
+    """
+    return (
+        isinstance(value, str)
+        and len(value) == 64
+        and all(c in "0123456789abcdef" for c in value)
+    )
+
+
+def register_video(
+    config: BenchmarkConfig,
+    checksum: str,
+    split: str,
+    name: str,
+    *,
+    video_name: str | None = None,
+    registered_on: str | None = None,
+    dry_run: bool = False,
+) -> tuple[dict, bool]:
+    """Records a recording's split by its SHA-256, before it is tracked.
+
+    Registering a held-out match before anything is made from it is what
+    keeps it held out: `assign_split` and `check_export_split` look under
+    the video's SHA-256 too, so the tracked match is found in this split
+    later whatever its staged file is called. Same rule as `assign_split`:
+    an entry is never changed.
+
+    Args:
+        config: The benchmark settings (the manifest's folder).
+        checksum: The recording's SHA-256, from
+            `tracking.video.file_checksum` (the tracker's own).
+        split: "train", "val" or "test".
+        name: A human label for the match, kept as the entry's `match`.
+        video_name: The file's name, kept for the reader.
+        registered_on: ISO time; now when omitted.
+        dry_run: Return the entry without writing anything.
+
+    Returns:
+        `(entry, written)`: the manifest entry for the recording, and
+        whether this call wrote it (False when it was already there in the
+        same split, and on a dry run).
+
+    Raises:
+        LabelFileError: For a malformed checksum, an unknown split, an
+            empty name, or a recording already recorded in another split.
+    """
+    if not is_sha256(checksum):
+        raise LabelFileError("checksum must be a lowercase hex SHA-256 (64 characters).")
+    if split not in SPLITS:
+        raise LabelFileError(f"split must be one of {SPLITS}, not {split!r}.")
+    if not str(name).strip():
+        raise LabelFileError("A registered match needs a name.")
+    manifest = read_manifest(config)
+    known = manifest["matches"].get(checksum)
+    if known is not None:
+        if known.get("split") != split:
+            raise LabelFileError(
+                f"This recording is already in the {known.get('split')} split (as "
+                f"{known.get('match')!r}); a match never moves between splits."
+            )
+        return dict(known), False
+    entry = {
+        "split": split,
+        "match": str(name).strip(),
+        "label_file": None,
+        "registered": {
+            "by": "register_split",
+            "on": registered_on or utc_now(),
+            "video_name": video_name,
+        },
+    }
+    if dry_run:
+        return entry, False
+    manifest["matches"][checksum] = entry
+    _write_manifest(config, manifest)
+    return entry, True
 
 
 # --------------------------------------------------------------------------

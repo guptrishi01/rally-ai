@@ -559,13 +559,21 @@ def test_checkpoints_can_be_discarded_once_staged(calibration, scripted, import_
     record = review.load_pending(ingest(kept, tmp_path))
     folder = Path(record.tracking["run"]["work_folder"])
     assert folder.parent == tmp_path / "kept" / "tracking_work"
+    # Each chunk also leaves its candidate sidecar and timing record, and the run
+    # its timing totals (tracking.replay, tracking.timing).
     assert sorted(p.name for p in folder.iterdir()) == [
         "calibration.json",
-        "chunk_0000.pkl",
-        "chunk_0001.pkl",
-        "chunk_0002.pkl",
-        "chunk_0003.pkl",
+        *(
+            name
+            for index in range(4)
+            for name in (
+                f"chunk_{index:04d}.pkl",
+                f"chunk_{index:04d}_candidates.npz",
+                f"chunk_{index:04d}_timing.json",
+            )
+        ),
         "manifest.json",
+        "timing_summary.json",
     ]
 
 

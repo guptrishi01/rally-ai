@@ -1399,6 +1399,15 @@ class PipelineConfig:
         discard_pad_seconds: A discarded kink this close to a point is
             listed with it in the staged match (`pipeline.discards_block`).
         max_staged_discards: Most discarded kinks listed there.
+        save_candidates: Write each tracked chunk's ball candidates (and
+            the other inputs of linking and the event rules) to a sidecar
+            next to its checkpoint, so `tracking.replay` can re-run
+            linking and events without the video. Not part of the
+            settings fingerprint.
+        record_timing: Write each tracked chunk's per-stage wall and CPU
+            time to `chunk_NNNN_timing.json` and the run's totals to
+            `timing_summary.json` (`tracking.timing`). Not part of the
+            settings fingerprint.
     """
 
     chunk_seconds: float = 150.0
@@ -1416,6 +1425,8 @@ class PipelineConfig:
     calibrate_at: float = 0.0
     discard_pad_seconds: float = 1.0
     max_staged_discards: int = 500
+    save_candidates: bool = True
+    record_timing: bool = True
 
 
 @dataclass(frozen=True)
