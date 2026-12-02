@@ -17,3 +17,14 @@ from tracking import models
 def _no_user_models(monkeypatch, tmp_path):
     """Points the default weights folder at an empty temporary folder."""
     monkeypatch.setattr(models, "default_weights_dir", lambda: tmp_path / "no-user-models")
+
+
+@pytest.fixture(autouse=True)
+def _no_user_benchmark(monkeypatch, tmp_path):
+    """Keeps the benchmark's split manifest out of the real per-user folder.
+
+    `benchmark.default_labels_dir` reads LOCALAPPDATA when a config is
+    made, so the exporter's split check and registration land in a
+    temporary folder instead of `%LOCALAPPDATA%\\rally-ai\\benchmark`.
+    """
+    monkeypatch.setenv("LOCALAPPDATA", str(tmp_path / "localappdata"))

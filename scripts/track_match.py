@@ -28,6 +28,12 @@ command again: finished chunks are not redone (--resume, the default).
 --force discards the checkpoints and any staged file for this video and
 starts over. A video that is already staged is skipped unless --force.
 
+Each tracked chunk also leaves, next to its checkpoint, its ball candidates
+(chunk_NNNN_candidates.npz - re-run linking and events on them with
+scripts/replay_events.py <work folder>) and its per-stage timing
+(chunk_NNNN_timing.json); the run's totals go to timing_summary.json and
+one "Timing:" line is printed at the end.
+
 Only stages the match (ingest). Review, the footage check and finalize
 are the existing steps, unchanged:
     python scripts/resolve_reviews.py <pending.json> ...
@@ -51,6 +57,7 @@ from logging_config import configure_logging  # noqa: E402
 from swingvision_import.config import ImportConfig  # noqa: E402
 from swingvision_import.review import load_pending, unresolved_flags  # noqa: E402
 from tracking import models, rules  # noqa: E402
+from tracking import timing as timing_stage  # noqa: E402
 from tracking import video as video_stage  # noqa: E402
 from tracking.assemble import MatchSetup, TrackingBlock  # noqa: E402
 from tracking.ball import (  # noqa: E402
@@ -693,9 +700,13 @@ def main(argv: list[str] | None = None) -> int:
             if getattr(args, field) not in (None, "")
         }
 
+        used = []
+
         def ingest():
             """Tracks (or re-stages) and stages the match with the current arguments."""
-            return build_pipeline(args).ingest(
+            pipeline = build_pipeline(args)
+            used.append(pipeline)
+            return pipeline.ingest(
                 args.video,
                 setup,
                 date=_match_date(args),
@@ -736,6 +747,11 @@ def main(argv: list[str] | None = None) -> int:
         # ModelError covers missing or mismatched weights (WeightsMissingError,
         # WeightsChecksumError): something the user fixes, not a crash.
         parser.exit(2, f"error: {error}\n")
+    timing = getattr(used[-1], "last_timing", None) if used else None
+    if timing:
+        # Per-stage totals; chunk_NNNN_timing.json and timing_summary.json in the work
+        # folder hold the detail.
+        print(timing_stage.summary_line(timing))
     print(f"Staged: {json_path}")
     record = load_pending(json_path)
     if record.tracking:

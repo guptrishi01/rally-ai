@@ -82,9 +82,11 @@ from . import ends as ends_stage
 from . import events as events_stage
 from . import landing as landing_stage
 from . import players as players_stage
+from . import replay as replay_stage
 from . import rules as rules_stage
 from . import segment as segment_stage
 from . import strokes as strokes_stage
+from . import timing as timing_stage
 from . import video as video_stage
 from .assemble import MatchSetup, TrackedMatch, TrackingBlock
 from .ball import BallDetector, CandidateStream, SceneSampler, SceneStats, link_candidates
@@ -545,6 +547,33 @@ class CheckpointStore:
         """
         return self.folder / f"chunk_{index:04d}.pkl"
 
+    def candidates_path(self, index: int) -> Path:
+        """Where one chunk's ball-candidate sidecar is (`tracking.replay`).
+
+        Args:
+            index: The chunk's index.
+
+        Returns:
+            Its file's path.
+        """
+        return replay_stage.candidates_path(self.folder, index)
+
+    def timing_path(self, index: int) -> Path:
+        """Where one chunk's timing record is (`tracking.timing`).
+
+        Args:
+            index: The chunk's index.
+
+        Returns:
+            Its file's path.
+        """
+        return self.folder / f"chunk_{index:04d}_timing.json"
+
+    @property
+    def timing_summary_path(self) -> Path:
+        """Where the run's timing totals are."""
+        return self.folder / "timing_summary.json"
+
     def read_manifest(self) -> dict | None:
         """Reads the manifest.
 
@@ -668,6 +697,11 @@ class _Run:
         resumed: Indexes of chunks taken from checkpoints.
         dead_time: The dead-time pre-pass's plan, or None when it did not
             run (or heard nothing to plan from).
+        landings: Landing estimates cached for this run.
+        fingerprint: The run's settings fingerprint (the manifest's),
+            recorded in each candidate sidecar.
+        timings: Chunk index to its `timing.StageClock` and counts, while
+            the chunk is between tracking and its checkpoint being saved.
     """
 
     video: Path
@@ -686,6 +720,8 @@ class _Run:
     resumed: set[int] = field(default_factory=set)
     dead_time: DeadTimePlan | None = None
     landings: dict = field(default_factory=dict)
+    fingerprint: str = ""
+    timings: dict = field(default_factory=dict)
 
 
 @dataclass(frozen=True)
@@ -740,6 +776,8 @@ class TrackerPipeline:
         self.config = config or TrackerConfig()
         self.import_config = import_config or ImportConfig()
         self.stages = stages or TrackerStages()
+        # The last run's timing totals (`timing.summarize`), or None.
+        self.last_timing: dict | None = None
 
     # ------------------------------------------------------------------
     # Readers, defaulting to the real ones
@@ -1239,6 +1277,7 @@ class TrackerPipeline:
             dead_time=plan,
         )
         manifest = self._manifest(run)
+        run.fingerprint = manifest["fingerprint"]
         if restage:
             then = (stored or {}).get("fingerprint")
             if then != manifest["fingerprint"]:
@@ -1327,7 +1366,13 @@ class TrackerPipeline:
                     )
                 )
                 previous = self._track_chunk(run, window, previous)
-                run.store.save_chunk(previous)
+                clock = run.timings.get(window.index, {}).get("clock")
+                if clock is not None:
+                    with clock.stage("checkpoint_save"):
+                        run.store.save_chunk(previous)
+                else:
+                    run.store.save_chunk(previous)
+                self._write_chunk_timing(run, window)
                 elapsed += previous.seconds
                 tracked_video += length
                 message = (
@@ -1351,33 +1396,88 @@ class TrackerPipeline:
                 )
             )
             gc.collect()
+        self._write_timing_summary(run)
+
+    def _write_chunk_timing(self, run: _Run, window: ChunkWindow) -> None:
+        """Writes a just-saved chunk's timing record, when timing is on."""
+        held = run.timings.pop(window.index, None)
+        if held is None or not self.config.pipeline.record_timing:
+            return
+        try:
+            record = timing_stage.chunk_timing(held.pop("clock"), **held)
+            timing_stage.write_json(run.store.timing_path(window.index), record)
+        except Exception as error:  # noqa: BLE001 - timing never stops a run
+            logger.warning("Could not write chunk %d's timing: %s", window.index, error)
+
+    def _write_timing_summary(self, run: _Run) -> None:
+        """Adds up every chunk timing record in the work folder into the run's.
+
+        Chunks resumed from checkpoints are included when their record
+        exists, so a resumed run's totals are the whole run's so far.
+        """
+        self.last_timing = None
+        if not self.config.pipeline.record_timing:
+            return
+        try:
+            paths = [run.store.timing_path(w.index) for w in run.windows]
+            summary = timing_stage.summarize(
+                timing_stage.read_records(p for p in paths if p.is_file())
+            )
+            if summary is None:
+                return
+            timing_stage.write_json(run.store.timing_summary_path, summary)
+        except Exception as error:  # noqa: BLE001 - timing never stops a run
+            logger.warning("Could not write the run's timing summary: %s", error)
+            return
+        self.last_timing = summary
+        logger.info(timing_stage.summary_line(summary))
 
     def _track_chunk(
         self, run: _Run, window: ChunkWindow, previous: ChunkResult | None
     ) -> ChunkResult:
-        """Tracks one chunk: players, ball, events and poses."""
+        """Tracks one chunk: players, ball, events and poses.
+
+        Each stage's wall and CPU time is added up on a `timing.StageClock`
+        (handed to `_track_all` through `run.timings`), and - with
+        `PipelineConfig.save_candidates` - every input of linking and the
+        event rules is written to the chunk's candidate sidecar
+        (`tracking.replay`). Neither changes what is tracked.
+        """
         config = self.config
         began = time.perf_counter()
+        clock = timing_stage.StageClock()
         current = run.calibration
         if previous is not None and previous.calibration is not None:
             current = previous.calibration
-        check = self._chunk_calibration(run, window, current)
+        with clock.stage("calibration"):
+            check = self._chunk_calibration(run, window, current)
         calibration = check.calibration
-        if previous is None:
-            tracker = PlayerTracker(run.person, calibration, config.players)
-        else:
-            tracker = PlayerTracker.resume(previous.tracker_state, run.person)
-            tracker.recalibrate(calibration)
-        detector = run.ball_factory(calibration, run.source.info.nominal_fps)
-        stream = CandidateStream(detector)
+        players_span = clock.stage("players")
+        ball_span = clock.stage("ball_detector")
+        scene_span = clock.stage("scene")
+        with players_span:
+            if previous is None:
+                tracker = PlayerTracker(run.person, calibration, config.players)
+            else:
+                tracker = PlayerTracker.resume(previous.tracker_state, run.person)
+                tracker.recalibrate(calibration)
+        with ball_span:
+            detector = run.ball_factory(calibration, run.source.info.nominal_fps)
+            stream = CandidateStream(detector)
         sampler = SceneSampler(calibration, config.ball.scene_sample_stride)
         plan = run.dead_time
         found = []
         core = state = swaps = judged = None
         owned: list[float] = []
         skipped = 0
+        decoded = 0
         live = True
-        for frame in self._frames(run.video, window.read_start, window.read_end, run.source.index):
+        frames = clock.timed_iter(
+            "decode",
+            self._frames(run.video, window.read_start, window.read_end, run.source.index),
+        )
+        for frame in frames:
+            decoded += 1
             mine = window.owns(frame.pts)
             if mine:
                 owned.append(frame.pts)
@@ -1385,54 +1485,92 @@ class TrackerPipeline:
                 skipped += mine
                 if live:
                     # No frame difference is taken across a skipped stretch.
-                    found.extend(stream.finish())
-                    stream = CandidateStream(detector)
+                    with ball_span:
+                        found.extend(stream.finish())
+                        stream = CandidateStream(detector)
                     live = False
                 continue
             live = True
             if frame.pts >= window.start:
-                if not mine and core is None:
-                    core, state, swaps, judged = _hand_over(tracker)
-                tracker.update(frame)
+                with players_span:
+                    if not mine and core is None:
+                        core, state, swaps, judged = _hand_over(tracker)
+                    tracker.update(frame)
                 if core is None:
-                    sampler.add(frame.image)
-            found.extend(stream.push(frame))
-        found.extend(stream.finish())
-        if core is None:
-            core, state, swaps, judged = _hand_over(tracker)
-        after = tracker.take_observations()
-        before = (
-            ((), (), ())
-            if previous is None
-            else (
-                tuple(o for o in previous.near if o.pts >= window.read_start),
-                tuple(o for o in previous.far if o.pts >= window.read_start),
-                tuple(t for t in previous.detector_times if t >= window.read_start),
+                    with scene_span:
+                        sampler.add(frame.image)
+            with ball_span:
+                found.extend(stream.push(frame))
+        with ball_span:
+            found.extend(stream.finish())
+        with players_span:
+            if core is None:
+                core, state, swaps, judged = _hand_over(tracker)
+            after = tracker.take_observations()
+            before = (
+                ((), (), ())
+                if previous is None
+                else (
+                    tuple(o for o in previous.near if o.pts >= window.read_start),
+                    tuple(o for o in previous.far if o.pts >= window.read_start),
+                    tuple(t for t in previous.detector_times if t >= window.read_start),
+                )
             )
-        )
-        local = players_stage.label_tracks(
-            near=before[0] + core.near + after.near,
-            far=before[1] + core.far + after.far,
-            swaps=tracker.swaps,
-            detector_times=before[2] + core.detector_times + after.detector_times,
-            source=tracker.detector_name,
-            config=config.players,
-        )
-        ball = link_candidates(
-            found,
-            calibration.image_size,
-            calibration,
-            local,
-            config.ball,
-            source=detector.name,
-            scene=sampler.result(),
-        )
+            inputs = replay_stage.PlayerInputs(
+                near=before[0] + core.near + after.near,
+                far=before[1] + core.far + after.far,
+                swaps=tuple(tracker.swaps),
+                detector_times=before[2] + core.detector_times + after.detector_times,
+                source=tracker.detector_name,
+            )
+            local = players_stage.label_tracks(
+                near=inputs.near,
+                far=inputs.far,
+                swaps=tracker.swaps,
+                detector_times=inputs.detector_times,
+                source=inputs.source,
+                config=config.players,
+            )
+        with clock.stage("linking"):
+            ball = link_candidates(
+                found,
+                calibration.image_size,
+                calibration,
+                local,
+                config.ball,
+                source=detector.name,
+                scene=sampler.result(),
+            )
+        packed = None
+        if config.pipeline.save_candidates:
+            try:
+                with clock.stage("candidates_save"):
+                    packed = replay_stage.pack_candidates(found)
+            except Exception as error:  # noqa: BLE001 - a sidecar never stops a run
+                logger.warning("Could not pack chunk %d's candidates: %s", window.index, error)
+                packed = None
         del found
-        audio = self._audio(run.video, window.read_start, window.read_end)
-        events = self._detect_events(ball, local, calibration, audio, config.events)
+        with clock.stage("audio"):
+            audio = self._audio(run.video, window.read_start, window.read_end)
+        with clock.stage("events"):
+            events = self._detect_events(ball, local, calibration, audio, config.events)
         margin = config.pipeline.stitch_margin_seconds
         hits = tuple(h for h in events.hits if window.keeps(h.pts, margin))
-        poses = self._poses(run, events, {pose_key(h.pts) for h in hits}, local)
+        with clock.stage("poses"):
+            poses = self._poses(run, events, {pose_key(h.pts) for h in hits}, local)
+        sidecar = self._save_candidates(
+            run, window, clock, packed, detector.name, calibration, inputs, audio
+        )
+        run.timings[window.index] = {
+            "clock": clock,
+            "index": window.index,
+            "window": window.to_dict(),
+            "frames_decoded": decoded,
+            "frames_owned": len(owned),
+            "ball_detector": detector.name,
+            "providers": timing_stage.onnx_providers(detector),
+            "candidates": sidecar,
+        }
         expected, holes = decode_holes(
             run.source.index, window, owned, config.pipeline.decode_hole_frames
         )
@@ -1473,6 +1611,56 @@ class TrackerPipeline:
             skipped_frames=skipped,
             swap_candidates=judged,
         )
+
+    def _save_candidates(
+        self,
+        run: _Run,
+        window: ChunkWindow,
+        clock: timing_stage.StageClock,
+        packed: dict | None,
+        ball_source: str,
+        calibration: Calibration,
+        inputs: replay_stage.PlayerInputs,
+        audio: AudioOnsets | None,
+    ) -> dict | None:
+        """Writes (or, when switched off, removes) a chunk's candidate sidecar.
+
+        A failure to write is logged, never fatal: the sidecar is for
+        experiments, the checkpoint is what the run needs.
+
+        Returns:
+            Frame and candidate counts and the file's size, or None when
+            none was written.
+        """
+        path = run.store.candidates_path(window.index)
+        if packed is None:
+            # A stale sidecar from an earlier tracking of this chunk must not
+            # outlive it.
+            path.unlink(missing_ok=True)
+            return None
+        try:
+            with clock.stage("candidates_save"):
+                size = replay_stage.save_sidecar(
+                    path,
+                    packed,
+                    window=window,
+                    video_checksum=run.source.checksum,
+                    fingerprint=run.fingerprint,
+                    ball_source=ball_source,
+                    image_size=calibration.image_size,
+                    players=inputs,
+                    audio=audio,
+                    config=self.config,
+                )
+        except Exception as error:  # noqa: BLE001 - a sidecar never stops a run
+            logger.warning("Could not write chunk %d's candidates: %s", window.index, error)
+            path.unlink(missing_ok=True)
+            return None
+        return {
+            "frames": int(len(packed["frame"])),
+            "candidates": int(len(packed["x"])),
+            "sidecar_bytes": size,
+        }
 
     def _poses(
         self,
