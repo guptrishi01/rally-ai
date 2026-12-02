@@ -3,6 +3,7 @@ import { ApiError } from '../api'
 import { companionApi } from '../companion/laptopApi'
 import {
   formatBytes,
+  shortSha,
   spacedCode,
   type CompanionInbox,
   type InboxSubmission,
@@ -335,6 +336,38 @@ export default function PhoneCompanion({ onReview, onStaged }: PhoneCompanionPro
                         &middot; {item.files.length} file{item.files.length === 1 ? '' : 's'}
                       </p>
                     </div>
+                  )}
+                  {item.files.length > 0 && (
+                    <ul className="mt-2 space-y-1" data-testid={`inbox-files-${item.submission_id}`}>
+                      {item.files.map((file) => (
+                        <li
+                          key={file.slot}
+                          className="flex flex-wrap justify-between gap-x-3 text-[12px]"
+                        >
+                          <span className="min-w-0 break-all">{file.slot}</span>
+                          <span
+                            className="num shrink-0"
+                            style={{
+                              color: file.verified
+                                ? 'var(--color-win)'
+                                : file.verify_error
+                                  ? 'var(--color-loss)'
+                                  : 'var(--color-dim)',
+                            }}
+                          >
+                            {file.verified
+                              ? `verified ${shortSha(file.server_sha256)} · ${file.total_bytes.toLocaleString()} bytes`
+                              : file.verify_error
+                                ? 'did not verify'
+                                : !file.complete
+                                  ? 'not all bytes yet'
+                                  : file.client_sha256
+                                    ? 'checked when staged'
+                                    : 'no checksum from the phone'}
+                          </span>
+                        </li>
+                      ))}
+                    </ul>
                   )}
                   {item.state === 'awaiting_files' && (
                     <p className="mt-2 text-[12px] text-[var(--color-dim)]">

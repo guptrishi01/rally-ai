@@ -1,4 +1,4 @@
-import type { StagedSubmission, SubmissionView } from '../companion/types'
+import type { SlotView, StagedSubmission, SubmissionView } from '../companion/types'
 
 /**
  * The phone's HTTP client: every call carries the device token, every
@@ -91,24 +91,54 @@ export const phoneApi = {
       token,
     }),
 
-  putChunk: (token: string, id: string, slot: string, file: Blob, start: number, end: number) =>
-    call<unknown>(`/api/submissions/${id}/files/${encodeURIComponent(slot)}`, {
+  /**
+   * Sends bytes start..end (inclusive) of a file of `total` bytes, with
+   * their SHA-256 so the laptop can refuse them (422) if they arrive damaged.
+   */
+  putChunk: (
+    token: string,
+    id: string,
+    slot: string,
+    bytes: Uint8Array<ArrayBuffer>,
+    start: number,
+    total: number,
+    sha256: string,
+  ) =>
+    call<SlotView>(`/api/submissions/${id}/files/${encodeURIComponent(slot)}`, {
       method: 'PUT',
       token,
       timeoutMs: CHUNK_TIMEOUT_MS,
       headers: {
         'Content-Type': 'application/octet-stream',
-        'Content-Range': `bytes ${start}-${end}/${file.size}`,
+        'Content-Range': `bytes ${start}-${start + bytes.length - 1}/${total}`,
+        'X-Chunk-SHA256': sha256,
       },
-      body: file.slice(start, end + 1),
+      body: bytes,
+    }),
+
+  /** Declares a whole file's SHA-256; 200 = the laptop's copy matches, 422 = it does not. */
+  declareSha256: (token: string, id: string, slot: string, sha256: string) =>
+    call<SlotView>(`/api/submissions/${id}/files/${encodeURIComponent(slot)}/sha256`, {
+      ...json('POST', { sha256 }),
+      token,
+      // The laptop hashes the whole stored file before answering.
+      timeoutMs: 10 * 60_000,
+    }),
+
+  /** Drops one file on the laptop so it can be sent again from the start. */
+  resetFile: (token: string, id: string, slot: string) =>
+    call<unknown>(`/api/submissions/${id}/files/${encodeURIComponent(slot)}`, {
+      method: 'DELETE',
+      token,
     }),
 
   complete: (token: string, id: string) =>
     call<StagedSubmission>(`/api/submissions/${id}/complete`, {
       method: 'POST',
       token,
-      // Staging copies the video into place and parses the export.
-      timeoutMs: 10 * 60_000,
+      // Staging copies the video into place, re-reads the copy to check its
+      // SHA-256, and parses the export - minutes for a 10 GB recording.
+      timeoutMs: 60 * 60_000,
     }),
 
   discard: (token: string, id: string) =>

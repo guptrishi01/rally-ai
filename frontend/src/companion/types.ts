@@ -13,6 +13,35 @@ export interface SlotView {
   complete: boolean
   next_offset: number
   missing_ranges: [number, number][]
+  /** The whole file's SHA-256 as the phone declared it (webapp/integrity.py). */
+  client_sha256: string | null
+  /** The SHA-256 the laptop computed from the bytes it stored. */
+  server_sha256: string | null
+  /** Every byte arrived and the two SHA-256s are equal. */
+  verified: boolean
+  verified_at: string | null
+  verify_error: string | null
+  chunks_hashed: number
+  chunks_rejected: number
+}
+
+/** One file of the upload manifest written when a submission is staged. */
+export interface ManifestFile {
+  slot: string
+  kind: 'export' | 'video'
+  bytes: number
+  phone_sha256: string
+  server_sha256: string
+  staged_sha256: string
+  staged_as: string
+  chunks_hashed: number
+  chunks_rejected: number
+}
+
+export interface UploadManifest {
+  all_verified: boolean
+  files: ManifestFile[]
+  path?: string
 }
 
 export interface SubmissionView {
@@ -25,12 +54,14 @@ export interface SubmissionView {
   files: SlotView[]
   json_filename: string | null
   error: string | null
+  manifest?: UploadManifest | null
 }
 
 /** What the laptop inbox adds on top (webapp/companion.py submission_view). */
 export interface InboxSubmission extends SubmissionView {
   bytes_total: number
   bytes_received: number
+  files_verified: number
   ready: boolean
 }
 
@@ -65,6 +96,11 @@ export interface StagedSubmission extends SubmissionView {
   flags?: unknown[]
   import_notes?: string[]
   upload_notes?: string[]
+}
+
+/** The first 12 hex characters of a SHA-256 - what both pages show for a checked file. */
+export function shortSha(sha256: string | null | undefined): string {
+  return (sha256 ?? '').slice(0, 12)
 }
 
 /** "4821 0937" - an 8-digit code is easier to read off a screen in two halves. */

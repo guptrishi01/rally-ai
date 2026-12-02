@@ -677,3 +677,32 @@ What this settles and what it does not:
 - **Resuming checkpoints from an earlier default (classic):** the run carries on with classic, with a printed line, rather than being refused. `--force` tracks again with the new default.
 - **Re-staging with the default:** records the checkpoints' detector without a note.
 - `--ball-model` defaults to `ball-heatmap-v2`; v1 is available by name.
+
+## 13. What the 6.4.0 default costs, measured (2026-12-02)
+
+First measurements with 6.5.0's per-stage timing files, on the 2026-12-01 night match (1080p, 60 fps) on the owner's laptop (Intel i7-1165G7: 4 cores / 8 threads, 2.8 GHz base, up to 4.7 GHz in short bursts; Windows "Balanced" power plan).
+
+| Run | What ran | Ball detector, ms per frame | Whole tracker, s per video minute |
+|---|---|---|---|
+| 3 min (10:00-13:00), 38 min wall | full tracker, default (v2 + classic), with pose | 150 (both chunks) | **754** (ball detector 78%, players 8%, decode 7%) |
+| 30 s (10:20-10:50), 4 min wall | full tracker, default, no pose | 96 | 465 |
+| 10 s, detector alone | classic | 67 | 242 (detector only) |
+| 10 s, detector alone | v2 alone (whole picture + far crop) | 147 | 529 (detector only) |
+| 10 s, detector alone | v2 + classic (far crop only) | 91 | 328 (detector only) |
+
+**Reading.** The default detector is not slower inside the tracker than alone. The same 30 seconds ran at 96 ms a frame through the full tracker, close to the 91 ms measured alone. What differs is **how long the machine has been under load**: the 38-minute run held 150 ms a frame from its first chunk to its last, while the short runs started on a cool machine. Under sustained load the processor sat at 97-100% of its 2.8 GHz base (Windows "% Processor Performance"), with no burst headroom; the 150 / 96 ratio (1.56) is about what losing the burst clock would cost. **Use the long-run figure for planning:** about 754 s per video minute, so a 100-minute match takes about 21 hours with the default detector on this laptop, against about 6.5-8 hours with classic. Short timing tests on this machine overstate speed and should be repeated over at least one full chunk.
+
+**Not yet tested:** whether a higher-performance power mode holds a higher clock when plugged in; thread settings (see 13.1); and the speed steps in `V3_AND_FUTURE_TEST_PLAN.md` section 4.
+
+### 13.1 Thread spinning off (2026-12-02)
+
+onnxruntime and PyTorch keep their worker threads spinning between calls by default. The same 30 s (10:20-10:50, full tracker, no pose) was run twice, back to back:
+
+| Setting | s per video minute | CPU seconds | ball detector | players |
+|---|---|---|---|---|
+| default | 465 | 663 | 174 s | 41 s |
+| onnxruntime `session.intra_op.allow_spinning=0` and `inter_op` likewise, `OMP_WAIT_POLICY=PASSIVE`, `KMP_BLOCKTIME=0` | **404** | **336** | 165 s | 17 s |
+
+Every saved ball candidate (1800 frames, 112 candidates) was identical between the two runs. So spinning off is 13% faster on the clock, uses half the CPU (less heat, which matters under the sustained-load slowdown above), and changes nothing tracked. The overnight runs from 2026-12-02 use it through a launcher outside the repo (`Documents\rally-ai-runs\quiet_threads.py`); making it a tracker setting is speed step S1 in the test plan.
+
+**Calibration at 0 s:** the 2026-12-01 recording's calibration over its first 8 s abstains ("the lines found do not fit a tennis court in any arrangement"), while single frames from the same seconds, and the blend from 10 s, calibrate. The overnight run starts at 10 s (the first shot is at 39.6 s). Why the blend fails there is not yet known; a run that abstains at its start should try a later moment rather than stop (a follow-up).

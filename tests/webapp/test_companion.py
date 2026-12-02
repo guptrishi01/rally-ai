@@ -9,6 +9,8 @@ device token.
 
 from __future__ import annotations
 
+import hashlib
+
 import pytest
 from flask import Flask
 
@@ -63,6 +65,13 @@ def _submission_with_export(client, token, xlsx_bytes) -> str:
         environ_base=_LAN,
     )
     assert response.status_code == 200
+    declared = client.post(
+        f"/api/submissions/{submission_id}/files/match.xlsx/sha256",
+        json={"sha256": hashlib.sha256(xlsx_bytes).hexdigest()},
+        headers=_auth(token),
+        environ_base=_LAN,
+    )
+    assert declared.status_code == 200
     return submission_id
 
 

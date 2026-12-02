@@ -30,10 +30,12 @@ form hands it, and the pairing rule stays in one place.
 
 from __future__ import annotations
 
+import hashlib
 import json
 import logging
 import re
 import shutil
+import tempfile
 import uuid
 from contextlib import contextmanager
 from dataclasses import dataclass, field
@@ -41,10 +43,16 @@ from datetime import datetime, timezone
 from pathlib import Path
 from threading import Lock
 
-from werkzeug.datastructures import FileStorage
 from werkzeug.utils import secure_filename
 
 from swingvision_import.records import parse_footage_rally_count
+
+from .integrity import (
+    VerifiedUpload,
+    normalise_sha256,
+    now,
+    sha256_file,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -56,6 +64,10 @@ STATE_FAILED = "failed"
 _CONTENT_RANGE = re.compile(r"^bytes (\d+)-(\d+)/(\d+)$")
 _SUBMISSION_ID = re.compile(r"^[0-9a-f]{32}$")
 _RECORD_NAME = "submission.json"
+# A normal phone chunk (8 MB) is checked in memory; anything larger spills
+# to a temporary file in the submissions directory.
+_SPOOL_BYTES = 9 * 1024 * 1024
+_BLOCK = 1024 * 1024
 
 _REQUIRED_FIELDS = ("date", "opponent", "result")
 _TEXT_FIELDS = (
@@ -82,6 +94,15 @@ class SubmissionConflict(SubmissionError):
 
     Separate from SubmissionError so the API can answer 409 (the client's
     own state is out of step) rather than 400 (the request is nonsense).
+    """
+
+
+class IntegrityMismatch(SubmissionError):
+    """Bytes did not hash to the SHA-256 the phone declared for them.
+
+    For a chunk, nothing was recorded and the phone should resend it. For a
+    whole file, the mismatch is kept on the slot (verify_error) and /complete
+    refuses until the file is re-declared or re-sent. The API answers 422.
     """
 
 
@@ -238,11 +259,27 @@ class SlotState:
         total_bytes: The file's full size, as every chunk's Content-Range
             declares it.
         received: Sorted, disjoint (start, end) spans already on disk.
+        client_sha256: The whole file's SHA-256 as the phone declared it.
+        server_sha256: The SHA-256 the server computed from the assembled
+            file on disk, once complete and declared.
+        verified_at: When server_sha256 was found equal to client_sha256.
+        verify_error: Why the last whole-file check failed, if it did.
+        revision: Bumped on every chunk that actually wrote bytes, so a hash
+            computed outside the lock can tell the file changed under it.
+        chunks_hashed: Chunks accepted that carried a matching SHA-256.
+        chunks_rejected: Chunks refused because their SHA-256 did not match.
     """
 
     slot: str
     total_bytes: int
     received: list[tuple[int, int]] = field(default_factory=list)
+    client_sha256: str | None = None
+    server_sha256: str | None = None
+    verified_at: str | None = None
+    verify_error: str | None = None
+    revision: int = 0
+    chunks_hashed: int = 0
+    chunks_rejected: int = 0
 
     @property
     def received_bytes(self) -> int:
@@ -253,6 +290,15 @@ class SlotState:
     def complete(self) -> bool:
         """Whether the whole file has arrived, with no gaps."""
         return self.received == [(0, self.total_bytes - 1)]
+
+    @property
+    def verified(self) -> bool:
+        """Whether every byte arrived and the file hashes to the phone's digest."""
+        return (
+            self.complete
+            and self.client_sha256 is not None
+            and self.server_sha256 == self.client_sha256
+        )
 
     @property
     def next_offset(self) -> int:
@@ -291,6 +337,14 @@ class SlotState:
             "complete": self.complete,
             "next_offset": self.next_offset,
             "missing_ranges": [list(span) for span in self.missing_ranges],
+            "client_sha256": self.client_sha256,
+            "server_sha256": self.server_sha256,
+            "verified": self.verified,
+            "verified_at": self.verified_at,
+            "verify_error": self.verify_error,
+            "revision": self.revision,
+            "chunks_hashed": self.chunks_hashed,
+            "chunks_rejected": self.chunks_rejected,
         }
 
 
@@ -310,6 +364,9 @@ class Submission:
         slots: Slot name -> its upload progress.
         json_filename: The staged pending JSON, once /complete has run.
         error: Why it failed, if it did.
+        manifest: The upload manifest written when it was staged: every
+            file's size, the phone's and the server's SHA-256, and where
+            the verified copy was staged (see webapp/integrity.py).
     """
 
     submission_id: str
@@ -321,6 +378,7 @@ class Submission:
     slots: dict[str, SlotState] = field(default_factory=dict)
     json_filename: str | None = None
     error: str | None = None
+    manifest: dict | None = None
 
     @property
     def export_slots(self) -> list[str]:
@@ -337,6 +395,16 @@ class Submission:
         """Slots still missing bytes, so /complete must refuse."""
         return sorted(name for name, slot in self.slots.items() if not slot.complete)
 
+    @property
+    def undeclared_slots(self) -> list[str]:
+        """Slots whose whole-file SHA-256 the phone never declared."""
+        return sorted(name for name, slot in self.slots.items() if slot.client_sha256 is None)
+
+    @property
+    def unverified_slots(self) -> list[str]:
+        """Slots not yet proven byte-identical to what the phone holds."""
+        return sorted(name for name, slot in self.slots.items() if not slot.verified)
+
     def to_dict(self) -> dict[str, object]:
         """Returns the JSON-safe view used both on disk and over the API."""
         return {
@@ -349,6 +417,7 @@ class Submission:
             "files": [self.slots[name].to_dict() for name in sorted(self.slots)],
             "json_filename": self.json_filename,
             "error": self.error,
+            "manifest": self.manifest,
         }
 
     @classmethod
@@ -371,6 +440,13 @@ class Submission:
                 slot=raw["slot"],
                 total_bytes=int(raw["total_bytes"]),
                 received=[(int(start), int(end)) for start, end in raw.get("received", [])],
+                client_sha256=raw.get("client_sha256"),
+                server_sha256=raw.get("server_sha256"),
+                verified_at=raw.get("verified_at"),
+                verify_error=raw.get("verify_error"),
+                revision=int(raw.get("revision", 0)),
+                chunks_hashed=int(raw.get("chunks_hashed", 0)),
+                chunks_rejected=int(raw.get("chunks_rejected", 0)),
             )
         return cls(
             submission_id=data["submission_id"],
@@ -382,6 +458,7 @@ class Submission:
             slots=slots,
             json_filename=data.get("json_filename"),
             error=data.get("error"),
+            manifest=data.get("manifest"),
         )
 
 
@@ -590,13 +667,25 @@ class SubmissionStore:
     # --- chunks --------------------------------------------------------
 
     def write_chunk(
-        self, submission_id: str, slot: str, start: int, end: int, total: int, data
+        self,
+        submission_id: str,
+        slot: str,
+        start: int,
+        end: int,
+        total: int,
+        data,
+        chunk_sha256: str | None = None,
     ) -> ChunkResult:
-        """Writes one chunk of one slot at its byte offset.
+        """Writes one chunk of one slot at its byte offset, after checking it.
 
-        The file is written sparsely (seek, then write), so chunks may
-        arrive in any order and the assembled bytes are identical either
-        way. A chunk the server already holds in full is skipped.
+        The body is first spooled (in memory up to the size of a normal
+        phone chunk, on disk beyond) and hashed while it streams in. Only a
+        chunk of the declared length whose SHA-256 matches `chunk_sha256`
+        reaches the slot's file - so a chunk damaged in transit never
+        overwrites a byte, and is not recorded as received. The file is
+        written sparsely (seek, then write), so chunks may arrive in any
+        order and the assembled bytes are identical either way. A chunk the
+        server already holds in full is not written again.
 
         Args:
             submission_id: The submission being uploaded to.
@@ -605,16 +694,23 @@ class SubmissionStore:
             end: Last byte offset, inclusive.
             total: The whole file's size, from Content-Range.
             data: The chunk's bytes, or a binary stream holding exactly
-                them (a request body), which is copied to disk in pieces
-                rather than read into memory whole.
+                them (a request body), which is spooled in pieces rather
+                than read into memory whole.
+            chunk_sha256: The chunk's SHA-256 as the phone computed it
+                (X-Chunk-SHA256), or None from a client that sends none -
+                accepted, because the whole-file check before staging still
+                catches any damage; it is just caught later and costs a
+                whole-file resend instead of one chunk.
 
         Returns:
             The slot's progress, and whether this chunk was a duplicate.
 
         Raises:
             SubmissionError: If the submission or slot name is unusable,
-                the body's length disagrees with the declared range, or a
-                cap (chunk size, the submission's total) would be passed.
+                the body's length disagrees with the declared range, a
+                cap (chunk size, the submission's total) would be passed,
+                or the SHA-256 header is malformed.
+            IntegrityMismatch: If the body does not hash to chunk_sha256.
             SubmissionConflict: If the slot's total size changed between
                 chunks, or the submission has already been staged.
         """
@@ -631,59 +727,239 @@ class SubmissionStore:
             raise SubmissionError(
                 f"A chunk may carry at most {self.max_chunk_bytes} bytes; this one is {length}."
             )
+        expected = None
+        if chunk_sha256:
+            try:
+                expected = normalise_sha256(chunk_sha256)
+            except ValueError as exc:
+                raise SubmissionError(f"X-Chunk-SHA256: {exc}") from exc
+        name = safe_slot(slot)
+        if self._directory(submission_id) is None:
+            raise SubmissionError(f"Unknown submission: {submission_id}.")
+        self.root.mkdir(parents=True, exist_ok=True)
+
+        with tempfile.SpooledTemporaryFile(max_size=_SPOOL_BYTES, dir=self.root) as spool:
+            received, digest = _spool_chunk(data, spool, length)
+            if received != length:
+                raise SubmissionError(
+                    f"Chunk is {received} bytes but Content-Range declares {length}."
+                )
+            with self._lock:
+                submission = self.get(submission_id)
+                if submission is None:
+                    raise SubmissionError(f"Unknown submission: {submission_id}.")
+                if submission.state == STATE_STAGED:
+                    raise SubmissionConflict(
+                        "This submission has already been staged; its files can't be changed."
+                    )
+                state = submission.slots.get(name)
+                if state is None:
+                    declared = total + sum(s.total_bytes for s in submission.slots.values())
+                    if (
+                        self.max_submission_bytes is not None
+                        and declared > self.max_submission_bytes
+                    ):
+                        # Declared sizes are what a sparse write would grow
+                        # the file to, so they are what has to stay within
+                        # the cap.
+                        raise SubmissionError(
+                            f"This submission's files would total {declared} bytes; the limit "
+                            f"is {self.max_submission_bytes}."
+                        )
+                    state = SlotState(slot=name, total_bytes=total)
+                    submission.slots[name] = state
+                elif state.total_bytes != total:
+                    raise SubmissionConflict(
+                        f"{name} was declared as {state.total_bytes} bytes, now {total}."
+                    )
+
+                if expected is not None and digest != expected:
+                    # Counted on the record (an audit of the transport), but
+                    # nothing is written and the range stays missing.
+                    state.chunks_rejected += 1
+                    self._save(submission)
+                    raise IntegrityMismatch(
+                        f"{name}: bytes {start}-{end} arrived damaged (sha256 {digest[:12]}, "
+                        f"phone sent {expected[:12]}). Nothing was recorded; send them again."
+                    )
+                if expected is not None:
+                    state.chunks_hashed += 1
+
+                duplicate = any(
+                    span_start <= start and end <= span_end
+                    for span_start, span_end in state.received
+                )
+                if not duplicate:
+                    path = self.slot_path(submission_id, name)
+                    path.parent.mkdir(parents=True, exist_ok=True)
+                    spool.seek(0)
+                    with open(path, "r+b" if path.exists() else "wb") as handle:
+                        handle.seek(start)
+                        shutil.copyfileobj(spool, handle, _BLOCK)
+                    state.received = merge_range(state.received, (start, end))
+                    # The file changed: any earlier whole-file verdict is void.
+                    state.revision += 1
+                    state.server_sha256 = None
+                    state.verified_at = None
+                    state.verify_error = None
+                if submission.state == STATE_AWAITING_FILES:
+                    submission.state = STATE_UPLOADING
+                self._save(submission)
+        return ChunkResult(slot=state, duplicate=duplicate)
+
+    # --- whole-file verification ---------------------------------------
+
+    def declare_sha256(self, submission_id: str, slot: str, sha256: str) -> SlotState:
+        """Records the phone's whole-file SHA-256 and, if complete, checks it.
+
+        The server's digest is always computed from the assembled file on
+        disk, streamed, never from anything the phone said - so it is an
+        independent reading of what was actually stored.
+
+        Args:
+            submission_id: The submission.
+            slot: The slot the digest is for.
+            sha256: The phone's hex SHA-256 of the whole file.
+
+        Returns:
+            The slot's state afterwards. `verified` is True on a match;
+            when the file is still incomplete, the digest is only recorded
+            and checked once the last byte has arrived (by a later
+            declaration or by /complete's verify_slot).
+
+        Raises:
+            SubmissionError: If the id, slot or digest is unusable, or no
+                bytes of that slot have arrived yet.
+            SubmissionConflict: If the submission was already staged.
+            IntegrityMismatch: If the stored file hashes differently.
+        """
+        try:
+            digest = normalise_sha256(sha256)
+        except ValueError as exc:
+            raise SubmissionError(str(exc)) from exc
         name = safe_slot(slot)
         with self._lock:
             submission = self.get(submission_id)
             if submission is None:
                 raise SubmissionError(f"Unknown submission: {submission_id}.")
             if submission.state == STATE_STAGED:
-                raise SubmissionConflict(
-                    "This submission has already been staged; its files can't be changed."
-                )
+                raise SubmissionConflict("This submission has already been staged.")
             state = submission.slots.get(name)
             if state is None:
-                declared = total + sum(s.total_bytes for s in submission.slots.values())
-                if self.max_submission_bytes is not None and declared > self.max_submission_bytes:
-                    # Declared sizes are what a sparse write would grow the
-                    # file to, so they are what has to stay within the cap.
-                    raise SubmissionError(
-                        f"This submission's files would total {declared} bytes; the limit "
-                        f"is {self.max_submission_bytes}."
-                    )
-                state = SlotState(slot=name, total_bytes=total)
-                submission.slots[name] = state
-            elif state.total_bytes != total:
-                raise SubmissionConflict(
-                    f"{name} was declared as {state.total_bytes} bytes, now {total}."
-                )
+                raise SubmissionError(f"No bytes of {name} have arrived yet.")
+            if state.client_sha256 != digest:
+                state.client_sha256 = digest
+                state.server_sha256 = None
+                state.verified_at = None
+                state.verify_error = None
+                self._save(submission)
+        return self.verify_slot(submission_id, name)
 
-            duplicate = any(
-                span_start <= start and end <= span_end for span_start, span_end in state.received
+    def verify_slot(self, submission_id: str, slot: str) -> SlotState:
+        """Hashes a complete slot's file from disk and compares it.
+
+        The hash runs outside the store's lock (a 10 GB file takes a
+        while); if a chunk changed the file meanwhile (its revision moved),
+        the verdict is discarded rather than recorded against bytes it did
+        not read. A slot already verified is not hashed again here - the
+        staging copy is re-checked independently by VerifiedUpload.
+
+        Args:
+            submission_id: The submission.
+            slot: The slot to check.
+
+        Returns:
+            The slot's state: verified, or still incomplete/undeclared (in
+            which case nothing was hashed).
+
+        Raises:
+            SubmissionError: If the submission or slot is unknown.
+            IntegrityMismatch: If the file on disk hashes differently from
+                the phone's declared digest (also recorded as verify_error).
+        """
+        name = safe_slot(slot)
+        submission = self.get(submission_id)
+        if submission is None or name not in submission.slots:
+            raise SubmissionError(f"Unknown upload: {name}.")
+        state = submission.slots[name]
+        if state.verified or not state.complete or state.client_sha256 is None:
+            return state
+        revision = state.revision
+        digest, size = sha256_file(self.slot_path(submission_id, name))
+
+        with self._lock:
+            submission = self.get(submission_id)
+            if submission is None or name not in submission.slots:
+                raise SubmissionError(f"Unknown upload: {name}.")
+            state = submission.slots[name]
+            if state.revision != revision or not state.complete or state.client_sha256 is None:
+                # Bytes moved while hashing: say nothing rather than record
+                # a verdict about a file that no longer exists.
+                return state
+            if digest == state.client_sha256 and size == state.total_bytes:
+                state.server_sha256 = digest
+                state.verified_at = now()
+                state.verify_error = None
+                self._save(submission)
+                logger.info(
+                    "Verified %s/%s: sha256 %s, %d bytes", submission_id, name, digest, size
+                )
+                return state
+            state.server_sha256 = digest
+            state.verified_at = None
+            state.verify_error = (
+                f"{name} did not verify: the laptop's copy ({size} bytes, sha256 "
+                f"{digest[:12]}) differs from the phone's (sha256 {state.client_sha256[:12]})."
             )
-            if not duplicate:
-                path = self.slot_path(submission_id, name)
-                path.parent.mkdir(parents=True, exist_ok=True)
-                with open(path, "r+b" if path.exists() else "wb") as handle:
-                    handle.seek(start)
-                    written = _copy_chunk(data, handle, length)
-                if written != length:
-                    raise SubmissionError(
-                        f"Chunk is {written} bytes but Content-Range declares {length}."
-                    )
-                state.received = merge_range(state.received, (start, end))
-            if submission.state == STATE_AWAITING_FILES:
-                submission.state = STATE_UPLOADING
             self._save(submission)
-        return ChunkResult(slot=state, duplicate=duplicate)
+            message = state.verify_error
+        logger.warning("Submission %s: %s", submission_id, message)
+        raise IntegrityMismatch(message)
+
+    def reset_slot(self, submission_id: str, slot: str) -> bool:
+        """Forgets one slot's bytes and hashes, so it is sent again from zero.
+
+        The phone's answer to a whole-file mismatch it cannot explain
+        locally: start that one file over, keep everything else.
+
+        Args:
+            submission_id: The submission.
+            slot: The slot to drop.
+
+        Returns:
+            True if a slot was dropped, False if there was none by that name.
+
+        Raises:
+            SubmissionError: If the submission is unknown.
+            SubmissionConflict: If it was already staged.
+        """
+        name = safe_slot(slot)
+        with self._lock:
+            submission = self.get(submission_id)
+            if submission is None:
+                raise SubmissionError(f"Unknown submission: {submission_id}.")
+            if submission.state == STATE_STAGED:
+                raise SubmissionConflict("This submission has already been staged.")
+            if name not in submission.slots:
+                return False
+            del submission.slots[name]
+            self.slot_path(submission_id, name).unlink(missing_ok=True)
+            self._save(submission)
+        logger.info("Reset %s/%s; it will be sent again", submission_id, name)
+        return True
 
     # --- completion ----------------------------------------------------
 
-    def mark_staged(self, submission_id: str, json_filename: str) -> Submission | None:
+    def mark_staged(
+        self, submission_id: str, json_filename: str, manifest: dict | None = None
+    ) -> Submission | None:
         """Records that /complete staged this submission's pending JSON.
 
         Args:
             submission_id: The submission.
             json_filename: The staged pending-JSON filename.
+            manifest: The upload manifest (what was verified, and where it
+                was staged), kept on the record after its files are cleared.
 
         Returns:
             The updated submission, or None if the id is unknown.
@@ -695,6 +971,8 @@ class SubmissionStore:
             submission.state = STATE_STAGED
             submission.json_filename = json_filename
             submission.error = None
+            if manifest is not None:
+                submission.manifest = manifest
             self._save(submission)
         return submission
 
@@ -737,30 +1015,34 @@ class SubmissionStore:
                     path.unlink()
 
 
-def _copy_chunk(data, handle, length: int, block: int = 1024 * 1024) -> int:
-    """Writes a chunk to an open file, from bytes or a stream.
+def _spool_chunk(data, spool, length: int, block: int = _BLOCK) -> tuple[int, str]:
+    """Copies a chunk into a spool, hashing it on the way.
 
     Args:
         data: The bytes, or a binary stream with a read(size) method.
-        handle: The file, already positioned at the chunk's offset.
+        spool: A writable temporary file.
         length: The bytes the chunk declares; a stream is never read past
             one byte more than this (enough to tell it was too long).
         block: How much of a stream to read at a time.
 
     Returns:
-        How many bytes the chunk actually held (up to length + 1).
+        (bytes the chunk actually held - up to length + 1, SHA-256 hex of
+        what was spooled).
     """
     if isinstance(data, (bytes, bytearray)):
-        handle.write(data)
-        return len(data)
-    written = 0
-    while written <= length:
-        piece = data.read(min(block, length + 1 - written))
+        spool.write(data)
+        return len(data), hashlib.sha256(data).hexdigest()
+    digest = hashlib.sha256()
+    received = 0
+    while received <= length:
+        piece = data.read(min(block, length + 1 - received))
         if not piece:
             break
-        handle.write(piece[: max(0, length - written)])
-        written += len(piece)
-    return written
+        kept = piece[: max(0, length - received)]
+        spool.write(kept)
+        digest.update(kept)
+        received += len(piece)
+    return received, digest.hexdigest()
 
 
 def safe_slot(slot: str) -> str:
@@ -793,34 +1075,47 @@ def safe_slot(slot: str) -> str:
 
 @contextmanager
 def assembled_uploads(store: SubmissionStore, submission: Submission):
-    """Presents a submission's assembled files as uploaded files.
+    """Presents a submission's verified files as uploaded files.
 
     This is what lets /complete go through exactly the same staging path
     as the browser's intake form: webapp/uploads.py pairs and saves
     FileStorage objects, so the assembled chunks are handed over as
     FileStorage objects too, named as the phone named them. No parallel
-    ingest or pairing logic exists.
+    ingest or pairing logic exists. They are VerifiedUpload objects, so
+    every copy staging makes is re-read from disk and checked against the
+    phone's SHA-256 before anything is parsed from it.
 
     Args:
         store: The store holding the assembled files.
-        submission: The submission to open.
+        submission: The submission to open; every slot must be verified.
 
     Yields:
-        (xlsx_files, video_files), both lists of FileStorage, in slot-name
-        order - pair_uploads applies the natural sort and pairing itself.
+        (xlsx_files, video_files), both lists of VerifiedUpload, in
+        slot-name order - pair_uploads applies the natural sort and pairing
+        itself.
+
+    Raises:
+        SubmissionError: If a slot has not been verified.
     """
+    unverified = submission.unverified_slots
+    if unverified:
+        raise SubmissionError(f"Not verified yet: {', '.join(unverified)}.")
     streams = []
+
+    def open_slot(name: str) -> VerifiedUpload:
+        state = submission.slots[name]
+        stream = store.slot_path(submission.submission_id, name).open("rb")
+        streams.append(stream)
+        return VerifiedUpload(
+            stream,
+            name,
+            expected_sha256=str(state.client_sha256),
+            expected_bytes=state.total_bytes,
+        )
+
     try:
-        xlsx_files = []
-        for name in submission.export_slots:
-            stream = store.slot_path(submission.submission_id, name).open("rb")
-            streams.append(stream)
-            xlsx_files.append(FileStorage(stream=stream, filename=name))
-        video_files = []
-        for name in submission.video_slots:
-            stream = store.slot_path(submission.submission_id, name).open("rb")
-            streams.append(stream)
-            video_files.append(FileStorage(stream=stream, filename=name))
+        xlsx_files = [open_slot(name) for name in submission.export_slots]
+        video_files = [open_slot(name) for name in submission.video_slots]
         yield xlsx_files, video_files
     finally:
         for stream in streams:
