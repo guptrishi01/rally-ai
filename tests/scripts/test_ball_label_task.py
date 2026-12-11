@@ -223,3 +223,230 @@ def test_score_reads_every_detector_and_a_later_one(tmp_path, capsys):
         )
         == 2
     )
+
+
+SHA = "b" * 64
+
+
+def _test_runs(tmp_path, *, split="test", checksums=None):
+    """Three staged runs of one recording (one per detector), registered in a split."""
+    labels_dir = tmp_path / "labels"
+    benchmark.register_video(benchmark.BenchmarkConfig(labels_dir=labels_dir), SHA, split, "night")
+    tracks = {
+        "hybrid": _track(gone=[(5.0, 8.0), (25.0, 28.0)], end=60.0),
+        "learned": _track(gone=[(5.0, 8.0), (25.0, 28.0), (12.0, 14.0)], end=60.0),
+        "classic": _track(gone=[(5.0, 8.0), (25.0, 28.0)], end=60.0),
+    }
+    runs = {}
+    for name in tracks:
+        record = tracked_record()
+        record.tracking["video"]["checksum"] = (checksums or {}).get(name, SHA)
+        work = tmp_path / "work" / name
+        work.mkdir(parents=True)
+        record.tracking["run"] = {"work_folder": str(work)}
+        review.save_pending(record, tmp_path / "staged" / name)
+        runs[name] = tmp_path / "staged" / name / "m.json"
+    return labels_dir, runs, tracks
+
+
+def _make_test(labels_dir, runs, tracks, *extra):
+    argv = ["make-test", "--labels-dir", str(labels_dir)]
+    for name, path in runs.items():
+        argv += ["--run", f"{name}={path}"]
+    argv += ["--frames", "60", "--min-no-ball", "30", *extra]
+    return ball_label_task.main(argv, loader=_loader(tracks))
+
+
+def test_make_test_writes_a_blind_task_with_the_sampling_design(tmp_path, capsys):
+    labels_dir, runs, tracks = _test_runs(tmp_path)
+    assert _make_test(labels_dir, runs, tracks, "--note", "night") == 0
+    out = capsys.readouterr().out
+    assert "No-ball candidate frames" in out and "Open m.json" in out
+    labels = benchmark.load_labels(labels_dir / "m.labels.json")
+    task = ball_task.load_task(labels_dir / "m.task.json")
+    assert labels["blind"] is True and labels["split"] == "test"
+    assert labels["match"]["video"]["sha256"] == SHA
+    assert all(s["stratum"] == {} for s in labels["samples"])
+    assert task["version"] == 2 and task["video_sha256"] == SHA and task["split"] == "test"
+    assert set(task["runs"]) == {"hybrid", "learned", "classic"}
+    assert task["sources"]["classic"] == [str(tmp_path / "work" / "classic")]
+    assert task["design"]["no_ball"]["achieved"] >= 30 and task["notes"] == ["night"]
+    entries = task["entries"]
+    assert len(entries) == len(labels["samples"])
+    assert all(0 < e["sampling_probability"] <= 1 and e["run_id"] for e in entries)
+    assert any(e["stratum"] == "control" for e in entries)
+    assert any(e["primary_stratum"] == "presence_disagree" for e in entries)
+    manifest = json.loads((labels_dir / "splits.json").read_text())
+    assert list(manifest["matches"]) == [SHA]  # checked, never re-recorded
+    # label a few frames and score: comparisons, false balls, population
+    data = benchmark.load_labels(labels_dir / "m.labels.json")
+    view = benchmark.tracker_view(review.load_pending(runs["hybrid"]), read_checkpoints=False)
+    for sample in data["samples"][:9]:
+        entry = next(e for e in entries if e["id"] == sample["id"])
+        has = entry["predictions"]["hybrid"]["state"] != "none"
+        benchmark.set_ball_label(
+            data,
+            view,
+            sample["id"],
+            visibility="visible" if has else "not_visible",
+            x=900 if has else None,
+            y=400 if has else None,
+            pts=sample["pts"],
+            by="t",
+        )
+    benchmark.save_labels(labels_dir / "m.labels.json", data)
+    result_path = tmp_path / "r.json"
+    assert (
+        ball_label_task.main(
+            [
+                "score",
+                str(labels_dir / "m.labels.json"),
+                "--json",
+                str(result_path),
+                "--resamples",
+                "100",
+                "--min-no-ball",
+                "1",
+            ],
+            loader=_loader(tracks),
+        )
+        == 0
+    )
+    result = json.loads(result_path.read_text())
+    assert result["labelled"] == 9 and len(result["comparisons"]) == 3
+    assert result["population"]["hybrid"]["recall"]["frames"] >= 0
+    assert "Paired comparisons" in capsys.readouterr().out
+
+
+def test_make_test_refuses_what_is_not_a_test_recording_or_not_one_recording(tmp_path, capsys):
+    labels_dir, runs, tracks = _test_runs(tmp_path, split="train")
+    assert _make_test(labels_dir, runs, tracks) == 2
+    assert "train split" in capsys.readouterr().err
+    assert not (labels_dir / "m.labels.json").exists()
+
+    other = tmp_path / "other"
+    labels_dir, runs, tracks = _test_runs(other, checksums={"classic": "c" * 64})
+    assert _make_test(labels_dir, runs, tracks) == 2
+    assert "not in the split manifest" in capsys.readouterr().err  # classic's video is unknown
+    benchmark.register_video(
+        benchmark.BenchmarkConfig(labels_dir=labels_dir), "c" * 64, "test", "x"
+    )
+    assert _make_test(labels_dir, runs, tracks) == 2
+    assert "not of one recording" in capsys.readouterr().err
+
+
+def test_make_test_checks_its_arguments(tmp_path, capsys):
+    labels_dir, runs, tracks = _test_runs(tmp_path)
+    one = {"hybrid": runs["hybrid"]}
+    assert _make_test(labels_dir, one, tracks) == 2
+    assert "two or more" in capsys.readouterr().err
+    assert _make_test(labels_dir, runs, tracks, "--run", f"hybrid={runs['hybrid']}") == 2
+    assert "given twice" in capsys.readouterr().err
+    assert _make_test(labels_dir, runs, tracks, "--run", "bad") == 2
+    assert _make_test(labels_dir, runs, tracks, "--label-run", "nope") == 2
+    assert "not one of the --run names" in capsys.readouterr().err
+    assert _make_test(labels_dir, runs, tracks, "--work", f"v9={tmp_path}") == 2
+    assert "no --run" in capsys.readouterr().err
+    stretches = tmp_path / "s.json"
+    stretches.write_text(json.dumps([{"start": 100.0, "end": 110.0}]), encoding="utf-8")
+    assert _make_test(labels_dir, runs, tracks, "--stretches", str(stretches)) == 2
+    assert "nothing to label" in capsys.readouterr().err
+    record = review.load_pending(runs["learned"])
+    record.tracking["run"] = {}
+    review.save_pending(record, runs["learned"].parent)
+    assert _make_test(labels_dir, runs, tracks) == 2
+    assert "--work learned=FOLDER" in capsys.readouterr().err
+    assert (
+        _make_test(labels_dir, runs, tracks, "--work", f"learned={tmp_path / 'work' / 'learned'}")
+        == 0
+    )
+    # an existing label file with labels is never overwritten
+    data = benchmark.load_labels(labels_dir / "m.labels.json")
+    view = benchmark.tracker_view(review.load_pending(runs["hybrid"]), read_checkpoints=False)
+    benchmark.set_ball_label(data, view, "b0001", visibility="not_visible", by="t")
+    benchmark.save_labels(labels_dir / "m.labels.json", data)
+    assert _make_test(labels_dir, runs, tracks, "--work", f"learned={tmp_path}") == 2
+    assert "already holds labels" in capsys.readouterr().err
+    imported = tracked_record()
+    imported.tracking = None
+    review.save_pending(imported, tmp_path / "imported")
+    bad = {**runs, "classic": tmp_path / "imported" / "m.json"}
+    assert _make_test(labels_dir, bad, tracks) == 2
+    assert "not staged by the tracker" in capsys.readouterr().err
+
+
+# -- label files bound to the recording ---------------------------------------
+
+
+def test_make_test_never_reuses_another_recordings_file_of_the_same_name(tmp_path, capsys):
+    labels_dir, runs, tracks = _test_runs(tmp_path)
+    # Another test recording's blind file already holds the plain name, with labels.
+    other = tracked_record()
+    other.tracking["video"]["checksum"] = "e" * 64
+    settings = benchmark.BenchmarkConfig(labels_dir=labels_dir)
+    data = benchmark.new_label_file(
+        other, benchmark.TrackerView(rows=[], host="H", guest="G"), [], split="test",
+        config=settings,
+    )
+    benchmark.save_labels(labels_dir / "m.labels.json", data)
+    before = (labels_dir / "m.labels.json").read_bytes()
+    assert _make_test(labels_dir, runs, tracks) == 0
+    keyed = labels_dir / f"m.{SHA[:12]}.labels.json"
+    assert benchmark.load_labels(keyed)["match"]["video"]["sha256"] == SHA
+    assert (labels_dir / f"m.{SHA[:12]}.task.json").exists()
+    assert (labels_dir / "m.labels.json").read_bytes() == before
+    assert str(keyed) in capsys.readouterr().out
+    # The keyed file is now this recording's: a second task is refused once labelled.
+    labelled = benchmark.load_labels(keyed)
+    labelled["ball"].append(
+        {"sample": labelled["samples"][0]["id"], "visibility": "not_visible", "x": None,
+         "y": None, "pts": labelled["samples"][0]["pts"], "source": "labeller", "by": "t",
+         "at": "2026-12-10T00:00:00+00:00"}
+    )
+    benchmark.save_labels(keyed, labelled)
+    assert _make_test(labels_dir, runs, tracks) == 2
+    assert "already holds labels" in capsys.readouterr().err
+
+
+def test_make_records_the_recording_on_its_task_file(tmp_path):
+    status, path, _, _ = _make(tmp_path)
+    assert status == 0
+    task = ball_task.load_task(tmp_path / "labels" / "m.task.json")
+    assert task["video_sha256"] is None  # the synthetic record carries no SHA-256
+
+
+def test_score_refuses_a_mismatched_task_or_staged_match_and_notes_an_older_file(
+    tmp_path, capsys
+):
+    labels_dir, runs, tracks = _test_runs(tmp_path)
+    assert _make_test(labels_dir, runs, tracks) == 0
+    capsys.readouterr()
+    labels_path = labels_dir / "m.labels.json"
+    task_path = labels_dir / "m.task.json"
+    score = ["score", str(labels_path), "--resamples", "10", "--min-no-ball", "1"]
+    # A staged match of another recording.
+    other = tracked_record()
+    other.tracking["video"]["checksum"] = "e" * 64
+    review.save_pending(other, tmp_path / "other")
+    assert ball_label_task.main(
+        [*score, "--pending", str(tmp_path / "other" / "m.json")], loader=_loader(tracks)
+    ) == 2
+    assert "labels another recording" in capsys.readouterr().err
+    # A staged match with no SHA-256: scored, with a note.
+    review.save_pending(tracked_record(), tmp_path / "unhashed")
+    assert ball_label_task.main(
+        [*score, "--pending", str(tmp_path / "unhashed" / "m.json")], loader=_loader(tracks)
+    ) == 0
+    assert "carries no SHA-256" in capsys.readouterr().out
+    # A task file for another recording (rewritten without printing it).
+    task = json.loads(task_path.read_text(encoding="utf-8"))
+    task["video_sha256"] = "e" * 64
+    task_path.write_text(json.dumps(task), encoding="utf-8")
+    assert ball_label_task.main(score, loader=_loader(tracks)) == 2
+    assert "task file m.task.json is for another recording" in capsys.readouterr().err
+    # An older label file naming no recording: scored by name, with a note.
+    data = benchmark.load_labels(labels_path)
+    data["match"]["video"]["sha256"] = None
+    benchmark.save_labels(labels_path, data)
+    assert ball_label_task.main(score, loader=_loader(tracks)) == 0
+    assert "never used for training" in capsys.readouterr().out

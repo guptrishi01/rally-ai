@@ -1607,6 +1607,46 @@ def test_a_match_is_staged_again_from_its_checkpoints_without_tracking(
     assert "Track again to have all of it" in note
 
 
+def test_staging_again_compares_the_pose_the_checkpoints_were_tracked_with(
+    calibration, scripted, import_config, tmp_path
+):
+    # Tracked the way the CLI tracks: person and pose models from one backend.
+    people = StandingPlayers(calibration)
+    people.name = "yolo11n@ultralytics-9.9.9"
+    pose = FixedPose()
+    pose.name = "yolo11n-pose@ultralytics-9.9.9"
+    pipeline, _ = make_pipeline(
+        calibration, scripted, import_config, person_detector=people, pose_estimator=pose,
+        use_pose=True,
+    )
+    ingest(pipeline, tmp_path)
+
+    # A re-stage loads no pose model; the fingerprint is still the one tracked under.
+    again, _ = make_pipeline(calibration, scripted, import_config, use_pose=True)
+    record = review.load_pending(ingest(again, tmp_path, restage=True))
+    assert not any("Staged again" in note for note in record.import_notes)
+    assert record.tracking["models"]["pose"] == "yolo11n-pose@ultralytics-9.9.9"
+
+    # An injected estimator's own name is tried too.
+    other = replace(import_config, pending_dir=tmp_path / "other")
+    tracked, _ = make_pipeline(
+        calibration, scripted, other, pose_estimator=FixedPose(), use_pose=True
+    )
+    ingest(tracked, tmp_path)
+    named, _ = make_pipeline(
+        calibration, scripted, other, pose_estimator=FixedPose(), use_pose=True
+    )
+    record = review.load_pending(ingest(named, tmp_path, restage=True))
+    assert not any("Staged again" in note for note in record.import_notes)
+    assert record.tracking["models"]["pose"] == "fixed-pose-v1"
+
+    # A name nothing can recover is not guessed: the note stays, and no pose is claimed.
+    bare, _ = make_pipeline(calibration, scripted, other, use_pose=True)
+    record = review.load_pending(ingest(bare, tmp_path, restage=True))
+    assert any("Staged again from checkpoints" in note for note in record.import_notes)
+    assert record.tracking["models"]["pose"] is None
+
+
 def test_staging_again_needs_every_checkpoint(calibration, scripted, import_config, tmp_path):
     pipeline, _ = make_pipeline(calibration, scripted, import_config)
     record = review.load_pending(ingest(pipeline, tmp_path))
@@ -1927,3 +1967,351 @@ def test_an_unknown_winner_blocks_finalize_until_a_person_chooses(import_config)
     assert (record.sets[0].games_won, record.sets[0].games_lost) == (2, 1)
     review.save_pending(record, import_config.pending_dir)
     assert importer.finalize(path) >= 1
+
+
+# --------------------------------------------------------------------------
+# Calibration: a later moment when the first abstains
+# --------------------------------------------------------------------------
+
+
+def _abstains_until(calibration, good_from, reasons=None):
+    """A calibrator that abstains before `good_from` seconds and succeeds after."""
+    calls = []
+
+    def calibrator(_video, at):
+        calls.append(at)
+        if at < good_from:
+            reason = (reasons or {}).get(round(at), "The lines found do not fit a tennis court.")
+            return CalibrationResult(None, reason)
+        return CalibrationResult(calibration, None, calibration.quality)
+
+    calibrator.calls = calls
+    return calibrator
+
+
+def test_a_first_calibration_confirmed_at_the_next_moment_is_used_and_unremarked(
+    calibration, scripted, import_config, tmp_path
+):
+    pipeline, fakes = make_pipeline(calibration, scripted, import_config)
+    path = ingest(pipeline, tmp_path, start=100.0)
+    record = review.load_pending(path)
+    # The first moment, confirmed by the next; the later calls are the
+    # per-chunk drift checks.
+    assert fakes.calibrator.calls[:2] == pytest.approx([100.0, 110.0])
+    assert 120.0 not in fakes.calibrator.calls
+    assert record.tracking["run"]["calibration_source"] == "auto@100.000"
+    assert not any("calibrated from" in note for note in record.import_notes)
+    assert not any("could not be confirmed" in note for note in record.import_notes)
+    manifest = tp.CheckpointStore(Path(record.tracking["run"]["work_folder"])).read_manifest()
+    assert manifest["calibration_source"] == "auto@100.000"
+
+
+def test_an_abstaining_first_moment_is_retried_later_and_noted(
+    calibration, scripted, import_config, tmp_path
+):
+    calibrator = _abstains_until(
+        calibration, 119.0, {100: "The far baseline was not found.", 110: "Too few lines."}
+    )
+    pipeline, fakes = make_pipeline(
+        calibration, scripted, import_config, calibrator=calibrator
+    )
+    record = review.load_pending(ingest(pipeline, tmp_path, start=100.0))
+    assert calibrator.calls[:3] == pytest.approx([100.0, 110.0, 120.0])
+    assert record.tracking["run"]["calibration_source"] == "auto@120.000"
+    note = next(n for n in record.import_notes if "calibrated from 120.0s" in n)
+    assert "not 100.0s" in note
+    assert "at 100.0s: The far baseline was not found." in note
+    assert "at 110.0s: Too few lines." in note
+    assert record.tracking["shots"]
+    manifest = tp.CheckpointStore(Path(record.tracking["run"]["work_folder"])).read_manifest()
+    assert manifest["calibration_source"] == "auto@120.000"
+
+
+def test_every_abstention_is_given_when_all_moments_fail(
+    calibration, scripted, import_config, tmp_path
+):
+    never = _abstains_until(calibration, float("inf"))
+    pipeline, fakes = make_pipeline(calibration, scripted, import_config, calibrator=never)
+    with pytest.raises(tp.CalibrationFailedError) as caught:
+        ingest(pipeline, tmp_path, start=100.0)
+    message = str(caught.value)
+    assert never.calls == pytest.approx([100.0, 110.0, 120.0, 140.0, 180.0])
+    assert "all 5 moments tried" in message
+    for moment in ("100.0", "110.0", "120.0", "140.0", "180.0"):
+        assert f"at {moment}s: The lines found do not fit a tennis court." in message
+    assert "--keypoints" in message
+    assert fakes.events.windows == []
+
+
+def test_no_retry_runs_past_the_end_and_none_without_retries(
+    calibration, scripted, import_config, tmp_path
+):
+    pipeline, _ = make_pipeline(calibration, scripted, import_config)
+    # The calibration samples 8s from each moment: 1150 + 40 + 8 is past 1195.
+    assert pipeline.calibration_moments(1150.0, 1195.0) == [1150.0, 1160.0, 1170.0]
+    assert pipeline.calibration_moments(1150.0, 1150.0) == [1150.0]
+    config = TrackerConfig(
+        pipeline=PipelineConfig(chunk_seconds=300.0, calibrate_retry_seconds=())
+    )
+    never = _abstains_until(calibration, float("inf"))
+    alone, _ = make_pipeline(calibration, scripted, import_config, config=config, calibrator=never)
+    assert alone.calibration_moments(100.0, 1200.0) == [100.0]
+    with pytest.raises(tp.CalibrationFailedError, match=r"abstained at 100\.0s: The lines"):
+        ingest(alone, tmp_path, start=100.0)
+    assert never.calls == [100.0]
+
+
+def test_a_decode_failure_at_a_later_moment_is_one_more_reason(
+    calibration, scripted, import_config, tmp_path
+):
+    calls = []
+
+    def calibrator(_video, at):
+        calls.append(at)
+        if at == 0.0:
+            return CalibrationResult(None, "Players in the way.")
+        if at == 10.0:
+            raise tp.video_stage.VideoUnreadableError("decode failed")
+        return CalibrationResult(calibration, None, calibration.quality)
+
+    pipeline, _ = make_pipeline(calibration, scripted, import_config, calibrator=calibrator)
+    record = review.load_pending(ingest(pipeline, tmp_path))
+    assert calls[:3] == [0.0, 10.0, 20.0]
+    note = next(n for n in record.import_notes if "calibrated from 20.0s" in n)
+    assert "could not be decoded (decode failed)" in note
+
+    # At the first moment a decode failure is raised, as it always was.
+    def broken(_video, at):
+        raise tp.video_stage.VideoUnreadableError("no frames")
+
+    again, _ = make_pipeline(calibration, scripted, import_config, calibrator=broken)
+    with pytest.raises(tp.video_stage.VideoUnreadableError):
+        ingest(again, tmp_path, force=True)
+
+
+def test_a_run_calibrated_at_a_later_moment_resumes_with_that_calibration(
+    calibration, scripted, import_config, tmp_path
+):
+    calibrator = _abstains_until(calibration, 5.0)
+    pipeline, fakes = make_pipeline(calibration, scripted, import_config, calibrator=calibrator)
+
+    class Killed(Exception):
+        """Stands in for the OS killing the process."""
+
+    def kill_after_two(progress):
+        if progress.stage == "tracking" and progress.chunks_done == 2:
+            raise Killed
+
+    with pytest.raises(Killed):
+        ingest(pipeline, tmp_path, progress=kill_after_two)
+
+    # The resumed run would now succeed at 0s, but the checkpoints were made
+    # with the 10s calibration: that one is reused, and nothing is refused.
+    resumed, again = make_pipeline(calibration, scripted, import_config)
+    seen = []
+    record = review.load_pending(ingest(resumed, tmp_path, progress=seen.append))
+    assert seen[-1].chunks_resumed == 2
+    assert 0.0 not in again.calibrator.calls
+    assert record.tracking["run"]["calibration_source"] == "auto@10.000"
+    note = next(n for n in record.import_notes if "calibrated from 10.0s" in n)
+    assert "resumed run" not in note and "reasons were logged then" in note
+    assert record.tracking["shots"] == one_pass_rows(scripted)
+
+
+def test_the_moment_note_is_silent_for_the_first_moment_and_for_keypoints():
+    assert tp.calibration_moment_note(5.0, "auto@5.000", []) is None
+    assert tp.calibration_moment_note(5.0, "manual:abc", [(5.0, "x")]) is None
+    note = tp.calibration_moment_note(5.0, "auto@15.000", [(5.0, "No lines.")])
+    assert note.startswith("The court was calibrated from 15.0s, not 5.0s.")
+    assert "at 5.0s: No lines." in note
+
+
+# --------------------------------------------------------------------------
+# Calibration: confirmed at two moments, and never jumping to another court
+# --------------------------------------------------------------------------
+
+
+def _placements(by_moment, default):
+    """A calibrator giving `by_moment[round(at)]` (a calibration, or None to abstain)."""
+    calls = []
+
+    def calibrator(_video, at):
+        calls.append(at)
+        found = by_moment.get(round(at), default)
+        if found is None:
+            return CalibrationResult(None, "Too few lines.")
+        return CalibrationResult(found, None, found.quality)
+
+    calibrator.calls = calls
+    return calibrator
+
+
+@pytest.fixture
+def elsewhere():
+    """A placement far from the fixture's - well past the jump limit."""
+    return exact_calibration(make_camera(lateral=-3.0, back=12.0, height=6.0, aim_y=14.0))
+
+
+def test_a_placement_no_other_moment_confirms_is_passed_over(
+    calibration, elsewhere, scripted, import_config, tmp_path
+):
+    assert tp.calibrate.drift_px(calibration, elsewhere) > 0.05 * np.hypot(*SIZE)
+    calibrator = _placements({100: elsewhere}, calibration)
+    pipeline, _ = make_pipeline(calibration, scripted, import_config, calibrator=calibrator)
+    record = review.load_pending(ingest(pipeline, tmp_path, start=100.0))
+    assert calibrator.calls[:3] == pytest.approx([100.0, 110.0, 120.0])
+    # 110s and 120s agree; the earlier of them is used.
+    assert record.tracking["run"]["calibration_source"] == "auto@110.000"
+    note = next(n for n in record.import_notes if "calibrated from 110.0s" in n)
+    assert "at 100.0s: its court placement was" in note and "so it was not used" in note
+    assert not any(n.startswith("UNDETERMINED: the court calibration") for n in record.import_notes)
+
+
+def test_a_calibration_never_confirmed_is_used_with_an_undetermined_note(
+    calibration, elsewhere, scripted, import_config, tmp_path
+):
+    third = exact_calibration(make_camera(lateral=3.0, back=12.0, height=6.0, aim_y=14.0))
+    calibrator = _placements({100: calibration, 110: elsewhere, 120: third}, None)
+    pipeline, _ = make_pipeline(calibration, scripted, import_config, calibrator=calibrator)
+    record = review.load_pending(ingest(pipeline, tmp_path, start=100.0))
+    assert record.tracking["run"]["calibration_source"] == "auto@100.000"
+    note = next(n for n in record.import_notes if "could not be confirmed" in n)
+    assert note.startswith("UNDETERMINED: the court calibration from 100.0s")
+    assert "110.0s (" in note and "120.0s (" in note and "px away" in note
+
+
+def test_the_placement_found_most_often_wins_when_none_is_confirmed_in_time(
+    calibration, elsewhere, scripted, import_config, tmp_path
+):
+    config = TrackerConfig(
+        pipeline=PipelineConfig(chunk_seconds=300.0, calibration_confirmations=3)
+    )
+    calibrator = _placements({100: elsewhere, 110: calibration, 140: calibration}, None)
+    pipeline, _ = make_pipeline(
+        calibration, scripted, import_config, config=config, calibrator=calibrator
+    )
+    record = review.load_pending(ingest(pipeline, tmp_path, start=100.0))
+    assert record.tracking["run"]["calibration_source"] == "auto@110.000"
+    note = next(n for n in record.import_notes if "could not be confirmed" in n)
+    assert "3 moment(s) finding the same placement" in note
+
+
+def test_a_lone_calibration_among_abstentions_is_noted_unless_it_was_the_only_moment(
+    calibration, scripted, import_config, tmp_path
+):
+    calibrator = _placements({100: calibration}, None)
+    pipeline, _ = make_pipeline(calibration, scripted, import_config, calibrator=calibrator)
+    record = review.load_pending(ingest(pipeline, tmp_path, start=100.0))
+    note = next(n for n in record.import_notes if "could not be confirmed" in n)
+    assert "every other moment tried abstained" in note
+
+    config = TrackerConfig(
+        pipeline=PipelineConfig(chunk_seconds=300.0, calibrate_retry_seconds=())
+    )
+    elsewhere_config = ImportConfig(
+        pending_dir=tmp_path / "alone" / "pending", db_path=tmp_path / "alone" / "rally.db"
+    )
+    alone, _ = make_pipeline(
+        calibration, scripted, elsewhere_config, config=config, calibrator=_ok(calibration)
+    )
+    record = review.load_pending(ingest(alone, tmp_path / "alone", start=100.0))
+    assert not any("could not be confirmed" in n for n in record.import_notes)
+
+
+def test_one_confirmation_trusts_the_first_calibration_as_before(
+    calibration, scripted, import_config, tmp_path
+):
+    config = TrackerConfig(
+        pipeline=PipelineConfig(chunk_seconds=300.0, calibration_confirmations=1)
+    )
+    pipeline, fakes = make_pipeline(calibration, scripted, import_config, config=config)
+    ingest(pipeline, tmp_path, start=100.0)
+    assert 110.0 not in fakes.calibrator.calls
+
+
+def test_a_recalibration_that_jumps_to_another_placement_is_refused_and_named(
+    calibration, elsewhere, scripted, import_config, tmp_path
+):
+    judged = []
+    recorder = RecordingEvents(scripted[0])
+    pipeline, _ = make_pipeline(
+        calibration,
+        scripted,
+        import_config,
+        calibrator=_moving_calibrator(calibration, elsewhere),
+        alignment_judge=lambda *args: judged.append(args) or (2.0, 0.1),
+        event_detector=recorder,
+    )
+    record = review.load_pending(ingest(pipeline, tmp_path))
+    # Lining up better is not enough: it was never even judged.
+    assert judged == []
+    assert all(c is calibration for c in recorder.calibrations)
+    chunks = record.tracking["run"]["chunks"]
+    assert [c["recalibrated"] for c in chunks] == [False, False, False, False]
+    assert chunks[2]["jump_px"] == pytest.approx(tp.calibrate.drift_px(calibration, elsewhere))
+    assert chunks[0]["jump_px"] is None
+    note = next(n for n in record.import_notes if "fresh calibration put the court far" in n)
+    assert note.startswith("UNDETERMINED: at 2 chunk start(s)")
+    assert "600s (" in note and "5% of the picture's diagonal" in note
+    # A refused jump is not reported as the camera creeping.
+    assert not any(n.startswith("The court moved") for n in record.import_notes)
+
+
+def test_without_a_jump_limit_a_far_recalibration_is_judged_as_before(
+    calibration, elsewhere, scripted, import_config, tmp_path
+):
+    config = TrackerConfig(
+        pipeline=PipelineConfig(chunk_seconds=300.0, max_recalibrate_jump=None)
+    )
+    pipeline, _ = make_pipeline(
+        calibration,
+        scripted,
+        import_config,
+        config=config,
+        calibrator=_moving_calibrator(calibration, elsewhere),
+        alignment_judge=lambda *_: (2.0, 0.1),
+    )
+    record = review.load_pending(ingest(pipeline, tmp_path))
+    assert [c["recalibrated"] for c in record.tracking["run"]["chunks"]] == [
+        False, False, True, False
+    ]
+    assert pipeline._jump_limit(calibration) == float("inf")
+
+
+def test_jump_notes_list_at_most_eight_moments_and_sit_beside_creep_notes():
+    config = PipelineConfig()
+
+    def chunk(start, jump=None, drift=None, recalibrated=False, alignment=None):
+        return SimpleNamespace(
+            window=SimpleNamespace(start=start),
+            jump_px=jump,
+            drift_px=drift,
+            recalibrated=recalibrated,
+            alignment_px=alignment,
+        )
+
+    jumps = [chunk(150.0 * k, jump=900.0, drift=900.0) for k in range(1, 11)]
+    notes = tp._drift_notes(jumps, config)
+    assert len(notes) == 1 and "and 2 more" in notes[0] and "at 10 chunk start(s)" in notes[0]
+    creep = chunk(3000.0, drift=9.0, recalibrated=True, alignment=(2.0, 0.5))
+    notes = tp._drift_notes([jumps[0], creep], config)
+    assert len(notes) == 2 and notes[1].startswith("The court moved")
+    assert "up to 9px" in notes[1]
+
+
+def test_the_jump_limit_is_part_of_the_settings_fingerprint(
+    calibration, scripted, import_config, tmp_path
+):
+    pipeline, _ = make_pipeline(calibration, scripted, import_config)
+    loose = TrackerConfig(
+        pipeline=PipelineConfig(chunk_seconds=300.0, max_recalibrate_jump=0.2)
+    )
+    other, _ = make_pipeline(calibration, scripted, import_config, config=loose)
+    run = SimpleNamespace(
+        person=SimpleNamespace(name="p"), ball_name="b", pose=None, dead_time=None
+    )
+    assert pipeline._fingerprint(run) != other._fingerprint(run)
+
+
+def test_an_old_checkpoint_without_a_jump_field_reads_as_no_jump():
+    assert stitch.ChunkResult.__dataclass_fields__["jump_px"].default is None

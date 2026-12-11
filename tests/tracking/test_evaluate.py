@@ -238,6 +238,23 @@ def test_confirmations_are_scored_apart_for_calls_suggestions_and_unknowns():
     assert evaluate.winner_calls(plain) == {}
 
 
+@pytest.mark.parametrize(
+    "sources, wording",
+    [
+        (["entered", "entered"], "(the score you entered, not measured by the tracker)."),
+        (["entered", "called"], "(as staged: set 1 entered, set 2 from called games)."),
+    ],
+)
+def test_the_staged_score_says_where_each_sets_tally_came_from(sources, wording):
+    points = _points((1, 10.0 - OFFSET, "host", 3, "In"))
+    tracker = _points((1, 10.0, "host", 3, "In"))
+    result = evaluate.compare_points(
+        points, tracker, reference_host="Me", tracker_host="Me", clock_offset=OFFSET,
+        staged_sets=[(7, 6), (6, 2)], staged_sources=sources,
+    )
+    assert f"tracker 7-6, 6-2 {wording}" in "\n".join(result.lines())
+
+
 def test_who_won_is_scored_in_three_rows_when_the_calls_are_given():
     reference = _points(
         (1, 10.0 - OFFSET, "host", 3, "In"),
@@ -538,3 +555,110 @@ def test_serving_sides_serve_attempts_and_game_lengths_are_scored_from_footage_l
 def test_many_labels_carry_no_small_sample_note():
     labels = {"ends": [{"start": k, "end": k + 1, "changed": False} for k in range(30)]}
     assert evaluate.compare_footage(labels, [], "Me").notes == ()
+
+
+# --------------------------------------------------------------------------
+# An export with no shot Type (the 2026-12-01 export)
+# --------------------------------------------------------------------------
+
+
+def _untyped(rows):
+    """The reference as an export with an empty Type column parses it."""
+    return [replace(row, shot_type="none") for row in rows]
+
+
+def test_the_rally_types_are_reconstructions_own():
+    assert evaluate.RALLY_SHOT_TYPES == reconstruct._RALLY_SHOT_TYPES
+
+
+def test_an_export_with_no_usable_type_is_detected():
+    assert evaluate.has_shot_types(_reference())
+    assert not evaluate.has_shot_types(_untyped(_reference()))
+    assert not evaluate.has_shot_types([replace(_reference()[0], shot_type="None")])
+    assert not evaluate.has_shot_types([])
+    feed = replace(_reference()[0], shot_type="none", stroke="Feed")
+    assert evaluate.has_shot_types([feed, _reference()[1]])
+
+
+def test_types_are_derived_from_stroke_and_nothing_else_changes():
+    rows = _untyped(_reference()) + [
+        _row(4, 1, 90.0, "Ref", "near", "Feed", "none"),
+        _row(4, 2, 91.0, "Opp", "far", "Forehand Volley", "none"),
+        _row(4, 3, 92.0, "Opp", "far", None, "none"),
+    ]
+    derived = evaluate.derive_shot_types(rows)
+    assert [row.shot_type for row in derived] == [
+        "first_serve", "in_play", "in_play", "first_serve", "in_play", "first_serve",
+        "in_play", "none", "in_play", "in_play",
+    ]
+    assert [replace(row, shot_type="none") for row in derived] == rows
+    assert evaluate.has_shot_types(derived)
+
+
+def test_with_no_type_the_type_dependent_shot_measures_are_not_measured():
+    result = evaluate.compare_shots(
+        _untyped(_reference()), _tracker(), reference_host="Ref", tracker_host="Me",
+        clock_offset=OFFSET, reference_types=evaluate.TYPES_MISSING,
+    )
+    text = "\n".join(result.lines())
+    assert "server is host   not measured (no shot Type in the export)" in text
+    assert "host won point   not measured" in text and "shot role        not measured" in text
+    assert evaluate.MISSING_TYPES_NOTE in text
+    assert "shot recall      6/7" in text  # timing does not need Type
+    data = result.to_dict()
+    assert all(data[name] is None for name in ("shot_type", "server_identity", "winner",
+                                               "host_won"))
+    assert data["reference_types"] == "missing" and data["reference_caveat"]
+    assert data["shot_recall"]["total"] == 7
+
+
+def test_a_derived_reference_labels_every_type_dependent_shot_measure():
+    result = evaluate.compare_shots(
+        evaluate.derive_shot_types(_untyped(_reference())), _tracker(), reference_host="Ref",
+        tracker_host="Me", clock_offset=OFFSET, reference_types=evaluate.TYPES_FROM_STROKE,
+    )
+    out = result.lines()
+    assert out[0] == evaluate.DERIVED_TYPES_CAVEAT
+    text = "\n".join(out)
+    assert f"server is host   {result.server_identity}  [derived reference]" in text
+    assert f"host won point   {result.host_won}  [derived reference]" in text
+    assert "shot role        not measured (roles derived from Stroke" in text
+    data = result.to_dict()
+    assert data["shot_type"] is None and data["host_won"]["total"] == result.host_won.total
+    assert data["reference_types"] == "derived_from_stroke"
+    assert data["reference_caveat"] == evaluate.DERIVED_TYPES_CAVEAT
+    typed = _compare()
+    assert "derived" not in "\n".join(typed.lines()) and "reference_caveat" not in typed.to_dict()
+
+
+def test_with_no_type_points_are_reported_as_not_measured_never_as_zero():
+    result = evaluate.compare_points(
+        _untyped(_reference()), _tracker(), reference_host="Ref", tracker_host="Me",
+        clock_offset=OFFSET, reference_types=evaluate.TYPES_MISSING,
+    )
+    assert result.reference_points == 0
+    text = "\n".join(result.lines())
+    assert text.startswith("Points: NOT MEASURED against the export - 3 from the tracker")
+    assert "--types-from-stroke" in text and "0/0" not in text
+    data = result.to_dict()
+    assert data["reference_points"] is None and data["host_won"] is None
+    assert data["groups"] is None and data["table"] is None and data["tracker_points"] == 3
+    assert data["reference_caveat"] == evaluate.MISSING_TYPES_NOTE
+
+
+def test_points_against_a_derived_reference_are_labelled_derived():
+    result = evaluate.compare_points(
+        evaluate.derive_shot_types(_untyped(_reference())), _tracker(), reference_host="Ref",
+        tracker_host="Me", clock_offset=OFFSET, reference_types=evaluate.TYPES_FROM_STROKE,
+    )
+    assert result.reference_points == 3
+    out = result.lines()
+    assert out[0] == evaluate.DERIVED_TYPES_CAVEAT
+    text = "\n".join(out)
+    assert "3 in the reference (reconstructed from DERIVED types)" in text
+    assert "agreement with a DERIVED weak reference, not accuracy" in text
+    assert "Set scores (host first): reference 0-0 (derived); tracker" in text
+    data = result.to_dict()
+    assert data["reference_types"] == "derived_from_stroke"
+    assert data["reference_caveat"] == evaluate.DERIVED_TYPES_CAVEAT
+    assert data["reference_points"] == 3

@@ -11,6 +11,35 @@ interface MatchWithVideos {
   videos: string[]
 }
 
+/** A finalized match with nothing to play, and the server's sentence why. */
+interface MatchWithoutVideo {
+  match: MatchStats
+  reason: string
+}
+
+/**
+ * Matches with no footage to show, each with the server's own reason - a
+ * tracked match whose recording has moved says so, rather than vanishing
+ * from the tab.
+ */
+function NoFootage({ entries }: { entries: MatchWithoutVideo[] }) {
+  if (entries.length === 0) return null
+  return (
+    <div className="mt-12 border-t border-[var(--color-line)] pt-6">
+      <span className="eyebrow">No footage to play</span>
+      <ul className="mt-4 space-y-3" data-testid="no-footage">
+        {entries.map(({ match, reason }) => (
+          <li key={match.match_id} className="text-[14px]">
+            <span className="h3">{match.opponent}</span>{' '}
+            <span className="num text-[12px] text-[var(--color-dim)]">{match.date}</span>
+            <p className="mt-1 text-[var(--color-dim)]">{reason}</p>
+          </li>
+        ))}
+      </ul>
+    </div>
+  )
+}
+
 /**
  * One clip. Plays a silent preview on hover and stops (rewinding to the
  * poster frame) on leave, so a wall of stills becomes scannable without
@@ -84,6 +113,7 @@ function ClipCard({ match, videos, index }: MatchWithVideos & { index: number })
 
 export default function FilmReview() {
   const [entries, setEntries] = useState<MatchWithVideos[] | null>(null)
+  const [missing, setMissing] = useState<MatchWithoutVideo[]>([])
 
   useEffect(() => {
     let cancelled = false
@@ -92,13 +122,22 @@ export default function FilmReview() {
       // Independent per-match media lookups - fetched together rather than
       // one at a time so this tab doesn't get slower as match count grows.
       const withVideos = await Promise.all(
-        matches.map(async (match) => ({ match, videos: (await api.media(match.match_id)).videos })),
+        matches.map(async (match) => ({ match, ...(await api.media(match.match_id)) })),
       )
+      withVideos.sort((a, b) => b.match.date.localeCompare(a.match.date))
       if (!cancelled) {
         setEntries(
           withVideos
             .filter((e) => e.videos.length > 0)
-            .sort((a, b) => b.match.date.localeCompare(a.match.date)),
+            .map(({ match, videos }) => ({ match, videos })),
+        )
+        setMissing(
+          withVideos
+            .filter((e) => e.videos.length === 0)
+            .map(({ match, reason }) => ({
+              match,
+              reason: reason ?? 'No video was uploaded with this match.',
+            })),
         )
       }
     }
@@ -126,6 +165,9 @@ export default function FilmReview() {
           Add video alongside the export next time you stage a match, and the clips will collect
           here.
         </p>
+        <div className="text-left">
+          <NoFootage entries={missing} />
+        </div>
       </div>
     )
   }
@@ -141,6 +183,7 @@ export default function FilmReview() {
           <ClipCard key={entry.match.match_id} {...entry} index={i} />
         ))}
       </div>
+      <NoFootage entries={missing} />
     </div>
   )
 }

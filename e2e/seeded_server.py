@@ -15,20 +15,26 @@ never be checked. This builds a small, fully synthetic dataset in
 - one export-shaped match with every point confirmed but games that do not
   add up, so the review modal opens on its "Games & sets" step;
 - one tracking job stopped part-way, so the progress panel and its Resume
-  button render;
+  button render, and one whose match (the tracked Jordan match above) has
+  been reviewed and finalized, so its card reads "Loaded" with no review
+  button;
 - drawn (not decoded) frames for the benchmark labelling tool and the
   shot-correction preview, and label files kept under the seed folder;
 - `setup_court.png`, a court rendered through a known low camera (the
   tracker tests' `render_court`), for the pre-match camera check to upload;
 - an export and a stand-in video under `phone/`, which the phone-companion
-  check uploads through the real pairing and chunked-upload API.
+  check uploads through the real pairing and chunked-upload API, plus a
+  second export whose staging is held back on purpose (`slow_staging`), so
+  the phone's "Still staging on the laptop" wait can be seen, and
+  `junk.xlsx` - not a workbook at all - so the phone's plain refusal and its
+  "Start over" can be seen.
 
 No real tracking can start from here: the launcher is a no-op stand-in,
 so even pressing Resume launches nothing. The user's own data is never
 read or written.
 
 Usage:
-    python e2e/seeded_server.py [--port 5055]
+    python e2e/seeded_server.py [--port 5055] [--seed-dir e2e/output/seed]
 """
 
 from __future__ import annotations
@@ -38,6 +44,8 @@ import json
 import random
 import shutil
 import sys
+import time
+from contextlib import contextmanager
 from dataclasses import asdict
 from pathlib import Path
 
@@ -62,6 +70,11 @@ BENCHMARK = BenchmarkConfig(labels_dir=SEED_DIR / "labels", ball_frames=24)
 HOST = "Test Player"
 GUEST = "Test Opponent"
 PROVENANCES = ("measured", "measured", "measured", "interpolated", "inferred")
+# A phone submission for this opponent is staged this many seconds late.
+SLOW_STAGING_OPPONENT = "Casey"
+SLOW_STAGING_SECONDS = 15.0
+# The stand-in for a video picked from an iPhone's camera roll.
+IPHONE_CLIP = "IMG_4821_Saturday_singles_full_match_back_fence_recording.MOV"
 
 
 class _NoProcess:
@@ -112,6 +125,10 @@ def _shots(rng: random.Random, points: int) -> list[RawShotRow]:
             if far:  # recorded in the camera's frame; drawn from the hitter's end
                 x, y = -x, 23.77 - y
             seen = rng.random() > 0.15  # some bounces are never seen at all
+            # The first point's last landing is unseen, so the review
+            # modal's first point has an estimated landing to replay. The
+            # draw above still happens: every later value is unchanged.
+            seen = seen and not (point == 1 and last)
             shots.append(
                 RawShotRow(
                     point_number=point,
@@ -173,7 +190,64 @@ def _trace(shot: RawShotRow, rng: random.Random) -> dict:
         }
     if shot.stroke == "Unclear":
         guesses.append("stroke")
-    return {
+    # Where the hitter stood, and for a shot whose bounce was never seen a
+    # physics-v1 landing estimate - derived from the shot itself, never from
+    # `rng`, so every other seeded value stays exactly as it was. They feed
+    # the review modal's 3D point replay.
+    far = shot.hit_side == "far"
+    spread = ((shot.point_number * 7 + shot.shot_number * 3) % 9 - 4) * 0.6
+    fields["hit_xy"] = {
+        "value": [round(-spread if far else spread, 2), 24.3 if far else -0.4],
+        "provenance": "interpolated" if far else "measured",
+        "confidence": None,
+        "source": None,
+    }
+    landing = None
+    if shot.bounce_x is None:
+        land_x = round(spread * 0.7, 2)
+        land_y = 5.2 if far else 18.6
+        landing = {
+            "estimate": {
+                "ok": True,
+                "reason": "fitted the ball's track after the hit",
+                "court_xy": [land_x, land_y],
+                "covariance": [[0.16, 0.03], [0.03, 0.64]],
+                "sigma_m": [0.4, 0.8],
+                "refits": 200,
+                "net_share": 0.0,
+                "unlanded_share": 0.0,
+                "observations": 12,
+                "span_seconds": 0.5,
+                "rms_px": 2.1,
+                "flight_seconds": 1.05,
+                "speed_mps": 24.0,
+                "contact_height_m": 0.95,
+                "spin_accel": 1.2,
+                "provenance": "inferred",
+                "source": "physics-v1",
+            },
+            "call": {
+                "value": None,
+                "line": "baseline",
+                "margin_m": 5.2,
+                "sigma_m": 0.8,
+                "clearance_m": 3.6,
+                "wide": False,
+                "in_share": 0.9,
+                "out_share": 0.1,
+                "net_share": 0.0,
+                "reason": "not every refit agreed, so no call",
+            },
+            "target": "singles",
+            "wide_margin_m": 1.0,
+        }
+        fields["landing_xy"] = {
+            "value": [land_x, land_y],
+            "provenance": "inferred",
+            "confidence": None,
+            "source": "physics-v1",
+        }
+    trace = {
         "point_number": shot.point_number,
         "shot_number": shot.shot_number,
         "event_index": 0,
@@ -187,6 +261,9 @@ def _trace(shot: RawShotRow, rng: random.Random) -> dict:
         if shot.stroke == "Unclear"
         else [],
     }
+    if landing is not None:
+        trace["landing"] = landing
+    return trace
 
 
 def _tracked_record(date: str, opponent: str, flagged: bool, seed: int) -> MatchRecord:
@@ -374,16 +451,23 @@ def _write_export(record: MatchRecord, path: Path) -> None:
 def _phone_fixtures(folder: Path) -> None:
     """Files the phone-companion check uploads, as a phone would pick them.
 
-    A valid export (so staging really runs) and a few hundred KB of
+    A valid export (so staging really runs), a few hundred KB of
     stand-in "video" - random bytes, never footage - big enough to need
-    several chunks at the check's small chunk size.
+    several chunks at the check's small chunk size, and junk.xlsx: the
+    wrong file picked by mistake, which the laptop must refuse plainly.
 
     Args:
         folder: Where to write them (e2e/output/seed/phone/).
     """
     _write_export(_tracked_record("2026-09-12", "Riley", False, 21), folder / "match_export.xlsx")
+    _write_export(_tracked_record("2026-09-14", "Casey", False, 23), folder / "slow_export.xlsx")
+    (folder / "junk.xlsx").write_bytes(b"not a workbook")
     noise = random.Random(7)
     (folder / "match_clip.mp4").write_bytes(bytes(noise.getrandbits(8) for _ in range(400_000)))
+    # Named as an iPhone camera roll names a long recording: upper-case .MOV,
+    # a long stem. Drawn from its own generator, so match_clip.mp4 is unchanged.
+    camera = random.Random(11)
+    (folder / IPHONE_CLIP).write_bytes(bytes(camera.getrandbits(8) for _ in range(300_000)))
 
 
 def _settle_games(record: MatchRecord) -> None:
@@ -429,6 +513,33 @@ def _games_record(folder: Path) -> MatchRecord:
     return record
 
 
+def slow_staging(opponent: str = SLOW_STAGING_OPPONENT, seconds: float = SLOW_STAGING_SECONDS):
+    """Holds back staging of one opponent's phone submissions.
+
+    Wraps the staging step's file hand-over (`webapp.api.assembled_uploads`)
+    so a submission whose metadata names `opponent` waits `seconds` before
+    staging starts. While it waits, a second /complete for it is refused as
+    "already being staged" - the state the phone page must wait out. Every
+    other submission stages at full speed.
+
+    Args:
+        opponent: The opponent name that slows staging.
+        seconds: How long that staging is held back.
+    """
+    import webapp.api as api_module
+
+    real = api_module.assembled_uploads
+
+    @contextmanager
+    def held_back(store, submission):
+        if str(submission.metadata.get("opponent", "")) == opponent:
+            time.sleep(seconds)
+        with real(store, submission) as files:
+            yield files
+
+    api_module.assembled_uploads = held_back
+
+
 def build(seed_dir: Path) -> tuple[ImportConfig, WebAppConfig]:
     """Writes the synthetic dataset afresh.
 
@@ -454,7 +565,13 @@ def build(seed_dir: Path) -> tuple[ImportConfig, WebAppConfig]:
         for record in finalized:
             _settle_games(record)
             save_pending(record, imports.pending_dir)
-            finalize_and_load(connection, record)
+            match_id = finalize_and_load(connection, record)
+        # What pipeline.finalize records on the staged file: the tracked
+        # match knows which match row it became, so its tracking card can say
+        # "Loaded, match #N".
+        tracked = finalized[-1]
+        tracked.loaded_match_id = match_id
+        save_pending(tracked, imports.pending_dir)
     finally:
         connection.close()
     sam = _tracked_record("2026-09-02", "Sam", True, 11)
@@ -499,6 +616,21 @@ def build(seed_dir: Path) -> tuple[ImportConfig, WebAppConfig]:
         "message": "Chunk 7/20 tracked.",
     }
     (work / "2026-09-05_Casey.progress.json").write_text(json.dumps(progress), "utf-8")
+    # The finalized tracked match's own job: staged (its file is there, its
+    # process long gone) and loaded. Started before Casey's, so listed after.
+    loaded_job = {
+        "json_filename": tracked.pending_name,
+        "argv": ["jordan_match.mp4"],
+        "date": tracked.date,
+        "opponent": tracked.opponent,
+        "video": "jordan_match.mp4",
+        "launches": 1,
+        "pid": 0,
+        "started_at": 1_789_000_000,
+    }
+    (work / f"{Path(tracked.pending_name).stem}.job.json").write_text(
+        json.dumps(loaded_job), "utf-8"
+    )
 
     import cv2
 
@@ -553,8 +685,18 @@ def main(argv: list[str] | None = None) -> int:
     """
     parser = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     parser.add_argument("--port", type=int, default=5055)
+    parser.add_argument(
+        "--seed-dir",
+        type=Path,
+        default=SEED_DIR,
+        help="where the dataset is written (a second server on another port needs its own)",
+    )
     args = parser.parse_args(argv)
-    imports, web = build(SEED_DIR)
+    global BENCHMARK
+    if args.seed_dir != SEED_DIR:
+        BENCHMARK = BenchmarkConfig(labels_dir=args.seed_dir / "labels", ball_frames=24)
+    imports, web = build(args.seed_dir)
+    slow_staging()
     create_app(
         imports,
         web,

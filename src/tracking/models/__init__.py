@@ -360,19 +360,49 @@ def load_pose_model(config: ModelConfig | None = None) -> LoadedModel:
     return _load_yolo(spec, config)
 
 
+def _opencv_threads() -> tuple[Any, int]:
+    """OpenCV and its current thread count, read before a backend import."""
+    import cv2
+
+    return cv2, int(cv2.getNumThreads())
+
+
+def _restore_opencv_threads(cv2: Any, before: int) -> None:
+    """Sets OpenCV's thread count back to what it was before ultralytics loaded.
+
+    Importing `ultralytics` (8.4.x: `ultralytics/utils/__init__.py`) calls
+    `cv2.setNumThreads(0)` for its training data loaders, which left every
+    OpenCV call in the tracker single-threaded. Restoring the count changes
+    no result (measured byte-identical, 2026-12-03 speed lab, step 2) and
+    is not part of any provenance name or checkpoint fingerprint.
+
+    Args:
+        cv2: The OpenCV module.
+        before: The thread count read before the import.
+    """
+    after = int(cv2.getNumThreads())
+    if after != before:
+        cv2.setNumThreads(before)
+        logger.debug("Restored OpenCV threads to %d (the backend import set %d)", before, after)
+
+
 def _load_yolo(spec: ModelSpec, config: ModelConfig) -> LoadedModel:
     """Loads one pinned Ultralytics model from the weights folder."""
-    backend = import_backend(spec.backend)
-    folder = Path(config.weights_dir) if config.weights_dir else default_weights_dir()
-    folder.mkdir(parents=True, exist_ok=True)
-    path = (folder / spec.weights).resolve()
-    check = config.verify_checksum and spec.sha256 is not None
-    present = path.is_file()
-    if check and present:
-        _verify(path, spec)
-    # Given an absolute path that does not exist yet, the backend downloads
-    # the pinned asset to exactly that path - never the working directory.
-    model = backend.YOLO(str(path))
+    cv2, threads_before = _opencv_threads()
+    try:
+        backend = import_backend(spec.backend)
+        folder = Path(config.weights_dir) if config.weights_dir else default_weights_dir()
+        folder.mkdir(parents=True, exist_ok=True)
+        path = (folder / spec.weights).resolve()
+        check = config.verify_checksum and spec.sha256 is not None
+        present = path.is_file()
+        if check and present:
+            _verify(path, spec)
+        # Given an absolute path that does not exist yet, the backend downloads
+        # the pinned asset to exactly that path - never the working directory.
+        model = backend.YOLO(str(path))
+    finally:
+        _restore_opencv_threads(cv2, threads_before)
     if check and not present and path.is_file():
         _verify(path, spec)
     version = getattr(backend, "__version__", "unknown")
@@ -645,6 +675,104 @@ class TwoStagePeaks:
     fine: Any
 
 
+# Environment variables that choose where and how the v2 ball model runs (a
+# GPU on a cluster, spinning threads) without changing any tracker setting,
+# provenance name or checkpoint fingerprint.
+ORT_PROVIDERS_ENV = "RALLYAI_ORT_PROVIDERS"
+ORT_NO_SPIN_ENV = "RALLYAI_ORT_NO_SPIN"
+
+
+def ort_threads_spin() -> bool:
+    """Whether onnxruntime's worker threads spin between calls (v2 ball model).
+
+    They sleep by default: measured in the 2026-12-03 speed lab (step 1) as
+    11-14% faster on the clock and about half the CPU, with byte-identical
+    candidates. `RALLYAI_ORT_NO_SPIN=0` turns spinning back on; unset, empty
+    or any other value (the old opt-in `RALLYAI_ORT_NO_SPIN=1` included)
+    keeps the threads sleeping.
+
+    Returns:
+        True only when `RALLYAI_ORT_NO_SPIN` is "0".
+    """
+    return os.environ.get(ORT_NO_SPIN_ENV, "").strip() == "0"
+
+
+def _check_providers_used(session: Any, asked: list[str], path: Path) -> list[str]:
+    """Refuses a session that silently left a provider it was asked to use.
+
+    onnxruntime falls back to the CPU without an error when a listed GPU
+    provider cannot start (seen on a cluster where the CUDA 13 / cuDNN 9
+    libraries were not on the library search path), so being *available*
+    is not enough - the session itself is asked what it runs on.
+
+    Args:
+        session: The created onnxruntime session.
+        asked: The providers asked for through `RALLYAI_ORT_PROVIDERS`,
+            the CPU left out.
+        path: The model file the session was opened on, for the message.
+
+    Returns:
+        The providers the session actually uses.
+
+    Raises:
+        ModelError: If any provider asked for is not among them.
+    """
+    getter = getattr(session, "get_providers", None)
+    used = [str(name) for name in getter()] if callable(getter) else []
+    missing = [name for name in asked if name not in used]
+    if missing:
+        raise ModelError(
+            f"{ORT_PROVIDERS_ENV} asked for {', '.join(missing)}, but onnxruntime opened "
+            f"{path.name} on {', '.join(used) or 'no reported provider'} instead. onnxruntime "
+            "drops a GPU provider silently when it cannot start it - most likely the CUDA "
+            "and cuDNN libraries this onnxruntime-gpu build needs were not found on the "
+            "library search path (LD_LIBRARY_PATH on Linux, PATH on Windows). Load them "
+            f"(e.g. `module load` CUDA and cuDNN), or unset {ORT_PROVIDERS_ENV} to run on "
+            "the CPU."
+        )
+    return used
+
+
+def onnx_providers(runtime) -> list[str]:
+    """The onnxruntime execution providers the v2 ball model is opened on.
+
+    `RALLYAI_ORT_PROVIDERS` (comma-separated, e.g.
+    "CUDAExecutionProvider") picks them; unset means the CPU only, as
+    before. The CPU is always kept last as the fallback for any operator
+    the others do not run. A provider asked for but missing from this
+    onnxruntime build is an error, never a silent switch to the CPU. The
+    provider is not part of the checkpoint fingerprint: a GPU computes in a
+    slightly different order, so candidates may differ by tiny amounts, and
+    each chunk's timing file records the providers actually used.
+
+    Args:
+        runtime: The imported onnxruntime module.
+
+    Returns:
+        Provider names, most preferred first.
+
+    Raises:
+        BackendMissingError: If a provider asked for is not available.
+    """
+    raw = os.environ.get(ORT_PROVIDERS_ENV, "")
+    wanted = [name.strip() for name in raw.split(",") if name.strip()]
+    if not wanted:
+        return ["CPUExecutionProvider"]
+    available = getattr(runtime, "get_available_providers", None)
+    if available is not None:
+        have = set(available())
+        missing = [name for name in wanted if name not in have]
+        if missing:
+            raise BackendMissingError(
+                f"{ORT_PROVIDERS_ENV} asks for {', '.join(missing)}, which this onnxruntime "
+                f"build does not have (it has {', '.join(sorted(have))}). Install "
+                "onnxruntime-gpu with a matching CUDA, or unset the variable for the CPU."
+            )
+    if "CPUExecutionProvider" not in wanted:
+        wanted.append("CPUExecutionProvider")
+    return wanted
+
+
 def load_ball_peaks(config: ModelConfig | None = None, threads: int | None = None) -> LoadedModel:
     """Loads a two-stage v2 ball model (`ball-heatmap-v2`) from pinned, local files.
 
@@ -663,7 +791,9 @@ def load_ball_peaks(config: ModelConfig | None = None, threads: int | None = Non
         provenance string ("name@release").
 
     Raises:
-        ModelError: If the configured entry is not a two-stage ball model.
+        ModelError: If the configured entry is not a two-stage ball model,
+            or a session silently left a GPU provider asked for through
+            `RALLYAI_ORT_PROVIDERS` (it would otherwise run on the CPU).
         WeightsMissingError: If either file is not in the weights folder.
         WeightsChecksumError: If either file is not the pinned one.
         BackendMissingError: If onnxruntime is not installed.
@@ -680,19 +810,31 @@ def load_ball_peaks(config: ModelConfig | None = None, threads: int | None = Non
     options.graph_optimization_level = runtime.GraphOptimizationLevel.ORT_ENABLE_ALL
     if threads:
         options.intra_op_num_threads = int(threads)
+    if not ort_threads_spin():
+        # Worker threads sleep instead of spinning between calls (the default;
+        # `RALLYAI_ORT_NO_SPIN=0` spins). Same output, less time and CPU.
+        options.add_session_config_entry("session.intra_op.allow_spinning", "0")
+        options.add_session_config_entry("session.inter_op.allow_spinning", "0")
+    providers = onnx_providers(runtime)
+    asked = [name for name in providers if name != "CPUExecutionProvider"]
+    used: list[str] = []
 
     def session(path: Path) -> OnnxPeaks:
-        """Opens one stage on the CPU."""
-        made = runtime.InferenceSession(str(path), options, providers=["CPUExecutionProvider"])
+        """Opens one stage on the providers asked for (the CPU by default)."""
+        made = runtime.InferenceSession(str(path), options, providers=providers)
+        for name in _check_providers_used(made, asked, path):
+            if name not in used:
+                used.append(name)
         return OnnxPeaks(made)
 
     model = TwoStagePeaks(coarse=session(coarse_path), fine=session(fine_path))
     version = getattr(runtime, "__version__", "unknown")
     source = f"{spec.name}@{spec.release}"
     logger.info(
-        "Loaded ball model %s (onnxruntime %s) from %s and %s",
+        "Loaded ball model %s (onnxruntime %s, providers %s) from %s and %s",
         source,
         version,
+        ",".join(used) or "unreported",
         coarse_path,
         fine_path.name,
     )

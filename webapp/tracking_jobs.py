@@ -1,7 +1,9 @@
 """Tracking a match video as a separate OS process, and following it.
 
-Tracking a whole match takes hours of CPU (roughly 8 h on a laptop) and
-~730 MB of memory, so unlike the footage check (`webapp/jobs.py`, a
+Tracking a whole match takes hours of CPU (on the owner's laptop the
+default hybrid detector measured about 468 s per minute of video, ~12 h
+for a 90-minute match; the classic detector alone, about 6-8 h) and
+~730 MB-1.3 GB of memory, so unlike the footage check (`webapp/jobs.py`, a
 thread) it cannot live inside the web server: it runs as its own process -
 `scripts/track_match.py`, the same command a person would type - and the
 server only starts it and reads how far it has got.
@@ -21,6 +23,19 @@ A dead job is never relaunched silently. The status says "interrupted" and
 the person decides, with a resume button - a run that died because the
 machine ran out of memory would only die again unattended.
 
+A job can also be **prepared** without starting (`prepare`): a video sent
+from the phone with no export is saved and registered here, state "ready",
+and waits for someone at the laptop to press Start (`launch_ready`), which
+is where the ball detector is chosen. Hours of CPU are never committed from
+the phone.
+
+A job also keeps the match's **journal** - pros, cons and notes typed with
+the video (`journal`). The tracker's command line has no options for them,
+so they never reach the tracking process: the web app writes them onto the
+staged match once the tracker has staged it (`webapp/api.py`,
+`_carry_journal`), and finalize then puts them on the match row as for an
+imported match.
+
 The job is keyed on the staged JSON's filename (`TrackerPipeline
 .staged_path`), which is known before tracking starts: when that file
 appears the match is staged, and the existing review flow takes over.
@@ -28,6 +43,7 @@ appears the match is staged, and the existing review flow takes over.
 
 from __future__ import annotations
 
+import functools
 import json
 import logging
 import os
@@ -37,7 +53,10 @@ import time
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
+from threading import RLock
 from typing import Protocol
+
+from swingvision_import.review import retry_while_busy
 
 logger = logging.getLogger(__name__)
 
@@ -54,6 +73,51 @@ _SAME_PROCESS_SECONDS = 2.0
 # Written into the log before every launch, so an error from an earlier
 # attempt is never reported against the current one.
 _LAUNCH_MARKER = "=== rally-ai: tracking launch"
+
+# OpenMP threads (PyTorch's person and pose models) sleep while waiting
+# instead of spinning. The laptop's overnight queue (run_overnight.cmd) has
+# set these since a 2026-12-02 A/B, measured together with onnxruntime's own
+# no-spin setting (which `tracking.models` now applies by default): faster,
+# about half the CPU time, identical ball candidates. Defaults only - a
+# value already in the server's environment is passed on unchanged.
+QUIET_THREAD_ENV = {"OMP_WAIT_POLICY": "PASSIVE", "KMP_BLOCKTIME": "0"}
+
+
+def tracker_env(base: dict[str, str] | None = None) -> dict[str, str]:
+    """The environment a tracking process is started with.
+
+    Args:
+        base: The environment to start from; the server's own by default.
+
+    Returns:
+        `base` with unbuffered output (so the log is current when a run
+        stops) and `QUIET_THREAD_ENV` filled in where `base` sets nothing.
+    """
+    env = dict(os.environ if base is None else base)
+    for name, value in QUIET_THREAD_ENV.items():
+        env.setdefault(name, value)
+    env["PYTHONUNBUFFERED"] = "1"
+    return env
+
+
+JOURNAL_FIELDS = ("pros", "cons", "notes")
+
+
+def clean_journal(journal: dict | None) -> dict[str, str]:
+    """The journal fields worth keeping: known keys with non-blank text.
+
+    Args:
+        journal: Pros, cons and notes as given (any may be missing).
+
+    Returns:
+        Only the fields with text, stripped.
+    """
+    kept = {}
+    for key in JOURNAL_FIELDS:
+        value = (journal or {}).get(key)
+        if isinstance(value, str) and value.strip():
+            kept[key] = value.strip()
+    return kept
 
 
 class TrackingJobError(Exception):
@@ -212,7 +276,7 @@ class SubprocessLauncher:
                 stdin=subprocess.DEVNULL,
                 stdout=log,
                 stderr=subprocess.STDOUT,
-                env={**os.environ, "PYTHONUNBUFFERED": "1"},
+                env=tracker_env(),
                 **options,
             )
 
@@ -225,9 +289,36 @@ class SubprocessLauncher:
         return process_started(pid)
 
 
+def _one_change_at_a_time(method: Callable) -> Callable:
+    """Runs a TrackingJobs method that changes a job under the store's lock.
+
+    Args:
+        method: The method to serialise.
+
+    Returns:
+        The wrapped method.
+    """
+
+    @functools.wraps(method)
+    def wrapper(self, *args, **kwargs):
+        with self._changing:
+            return method(self, *args, **kwargs)
+
+    return wrapper
+
+
 @dataclass
 class TrackingJobs:
     """The tracking jobs this app started, on disk, and their processes.
+
+    Every change of a job's state (start, prepare, launch_ready, resume,
+    dismiss) runs under one lock, so two requests at once - Start pressed
+    in two windows - cannot both read "ready" and launch two runs over the
+    same checkpoints. Reads and replaces of a job record are retried while
+    Windows reports the file busy (another request thread reading it), as
+    the pending JSON's and the submissions' are: a busy read taken as "no
+    job" would let a job be overwritten, and a busy replace after a launch
+    would leave the record saying "ready" with a run going.
 
     Attributes:
         pending_dir: Where staged matches land; the job records, progress
@@ -240,6 +331,7 @@ class TrackingJobs:
     launcher: Launcher = field(default_factory=SubprocessLauncher)
     clock: Callable[[], float] = time.time
     _processes: dict[str, Process] = field(default_factory=dict, init=False, repr=False)
+    _changing: RLock = field(default_factory=RLock, init=False, repr=False)
 
     @property
     def work_dir(self) -> Path:
@@ -280,7 +372,7 @@ class TrackingJobs:
     def _read_record(self, json_filename: str) -> dict | None:
         path = self._record_path(json_filename)
         try:
-            return json.loads(path.read_text(encoding="utf-8"))
+            return json.loads(retry_while_busy(lambda: path.read_text(encoding="utf-8")))
         except (OSError, ValueError):
             return None
 
@@ -289,7 +381,7 @@ class TrackingJobs:
         path.parent.mkdir(parents=True, exist_ok=True)
         temporary = path.with_suffix(".tmp")
         temporary.write_text(json.dumps(record, indent=2), encoding="utf-8")
-        os.replace(temporary, path)
+        retry_while_busy(lambda: os.replace(temporary, path))
 
     def _alive(self, record: dict) -> bool:
         """Whether the job's process is running.
@@ -353,12 +445,17 @@ class TrackingJobs:
         Returns:
             None for an unknown job. Otherwise its record's description
             (date, opponent, video, started_at, launches) plus `state`:
-            "running", "staged" (the staged file is there - review it),
+            "ready" (prepared, never started - waiting for Start on the
+            laptop), "running", "staged" (the staged file is there - review it),
             "failed" (the process exited with an error, shown in
             `error`) or "interrupted" (the process is gone without
             staging or an error - the server or machine restarted; resume
             it). `alive` and `progress` (the tracker's latest
-            `TrackingProgress`, or None) are included either way.
+            `TrackingProgress`, or None) are included either way, and
+            `loaded_match_id`: the database id once the staged match has
+            been finalized (`MatchRecord.loaded_match_id`), else None - a
+            "staged" job whose match is already loaded has nothing left to
+            review.
         """
         record = self._read_record(json_filename)
         if record is None:
@@ -371,6 +468,8 @@ class TrackingJobs:
             state = "staged"
         elif alive:
             state = "running"
+        elif not record.get("launches", 1):
+            state = "ready"
         else:
             code = self._exit_code(record)
             error = self._last_error(json_filename)
@@ -387,10 +486,26 @@ class TrackingJobs:
             "started_at": record.get("started_at"),
             "launches": record.get("launches", 1),
             "state": state,
+            "prepared_by": record.get("prepared_by"),
             "alive": alive,
             "error": error,
             "progress": progress,
+            "loaded_match_id": self._loaded_match_id(json_filename) if staged else None,
         }
+
+    def _loaded_match_id(self, json_filename: str) -> int | None:
+        """The staged match's database id once finalized, read without the tracker.
+
+        Reads only the one field from the staged JSON, so a status poll
+        never imports the import pipeline. An unreadable file, or one not
+        yet finalized, gives None.
+        """
+        try:
+            record = json.loads((self.pending_dir / json_filename).read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return None
+        value = record.get("loaded_match_id") if isinstance(record, dict) else None
+        return value if isinstance(value, int) and not isinstance(value, bool) else None
 
     def list(self) -> list[dict]:
         """Describes every job, most recently started first.
@@ -431,8 +546,9 @@ class TrackingJobs:
         self._write_record(record)
         logger.info("Started tracking for %s (pid %s)", json_filename, process.pid)
 
+    @_one_change_at_a_time
     def start(self, json_filename: str, argv: list[str], *, date: str, opponent: str,
-              video: str) -> dict:
+              video: str, journal: dict | None = None) -> dict:
         """Starts tracking a match.
 
         Args:
@@ -443,6 +559,9 @@ class TrackingJobs:
             date: The match date, for the job list.
             opponent: The opponent, for the job list.
             video: The video's filename, for the job list.
+            journal: Pros, cons and notes typed with the video, kept with
+                the job for the staged match (`JOURNAL_FIELDS`); blank
+                fields are dropped.
 
         Returns:
             The new job's status.
@@ -468,9 +587,108 @@ class TrackingJobs:
             "video": video,
             "launches": 1,
         }
+        if clean_journal(journal):
+            record["journal"] = clean_journal(journal)
         self._launch(record)
         return self.status(json_filename)
 
+    @_one_change_at_a_time
+    def prepare(self, json_filename: str, argv: list[str], *, date: str, opponent: str,
+                video: str, prepared_by: str | None = None,
+                journal: dict | None = None) -> dict:
+        """Registers a match for tracking without starting it.
+
+        The job is written to disk with no process, state "ready", so it
+        survives a restart and shows on the laptop's Overview until someone
+        there presses Start (`launch_ready`). Nothing ever starts it by itself.
+
+        Args:
+            json_filename: The staged JSON's filename it will stage as.
+            argv: `scripts/track_match.py`'s arguments, without a detector
+                choice (`launch_ready` adds that).
+            date: The match date, for the job list.
+            opponent: The opponent, for the job list.
+            video: The video's filename, for the job list.
+            prepared_by: Where it came from ("phone"), for the job list.
+            journal: Pros, cons and notes typed with the video (see `start`).
+
+        Returns:
+            The job's status.
+
+        Raises:
+            TrackingJobConflict: If this match already has a job.
+        """
+        if self._read_record(json_filename) is not None:
+            raise TrackingJobConflict(
+                "This video is already waiting to be tracked, or has been tracked, on the "
+                "laptop - see Tracking on the Overview."
+            )
+        record = {
+            "json_filename": json_filename,
+            "argv": list(argv),
+            "date": date,
+            "opponent": opponent,
+            "video": video,
+            "launches": 0,
+            "prepared_by": prepared_by,
+            "prepared_at": self.clock(),
+            "started_at": self.clock(),
+        }
+        if clean_journal(journal):
+            record["journal"] = clean_journal(journal)
+        self._write_record(record)
+        return self.status(json_filename)
+
+    def journal(self, json_filename: str) -> dict[str, str]:
+        """The pros, cons and notes kept with a job.
+
+        Args:
+            json_filename: The job's staged JSON filename.
+
+        Returns:
+            The journal fields with text; empty for an unknown job or one
+            registered with none.
+        """
+        record = self._read_record(json_filename)
+        return clean_journal((record or {}).get("journal"))
+
+    @_one_change_at_a_time
+    def launch_ready(self, json_filename: str, extra_argv: list[str]) -> dict:
+        """Starts a prepared job for the first time.
+
+        Args:
+            json_filename: The job's staged JSON filename.
+            extra_argv: Arguments chosen at the laptop (the ball detector),
+                appended to the prepared ones and kept, so a later resume
+                runs with the same settings.
+
+        Returns:
+            Its status once started.
+
+        Raises:
+            TrackingJobError: If there is no such job.
+            TrackingJobConflict: If it is not waiting to start, or another
+                match is being tracked.
+        """
+        record = self._read_record(json_filename)
+        if record is None:
+            raise TrackingJobError("No tracking job for that match.")
+        if self.status(json_filename)["state"] != "ready":
+            raise TrackingJobConflict(
+                "This match has already been started - resume it instead if it stopped."
+            )
+        if self.running():
+            raise TrackingJobConflict(
+                "Another match is being tracked right now. Tracking holds about 730 MB of "
+                "memory and every core it can get for hours, so one runs at a time - start "
+                "this one when that finishes."
+            )
+        record["argv"] = [*record["argv"], *extra_argv]
+        record["launches"] = 1
+        self._launch(record)
+        return self.status(json_filename)
+
+    @_one_change_at_a_time
     def resume(self, json_filename: str) -> dict:
         """Starts a stopped job again with the arguments it was started with.
 
@@ -492,6 +710,10 @@ class TrackingJobs:
         if record is None:
             raise TrackingJobError("No tracking job for that match.")
         current = self.status(json_filename)
+        if current["state"] == "ready":
+            raise TrackingJobConflict(
+                "This match has not been started yet - use Start on the laptop."
+            )
         if current["state"] == "running":
             raise TrackingJobConflict("This match is still being tracked.")
         if current["state"] == "staged":
@@ -504,6 +726,7 @@ class TrackingJobs:
         self._launch(record)
         return self.status(json_filename)
 
+    @_one_change_at_a_time
     def dismiss(self, json_filename: str) -> bool:
         """Forgets a job that is no longer running.
 

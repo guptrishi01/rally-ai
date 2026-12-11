@@ -286,3 +286,71 @@ def test_a_deleted_shot_is_left_out_of_the_export(record):
     ids = [s["shot_id"] for s in document["shots"] if s["attempt"] == 1]
     assert "a1s2" not in ids
     assert [s["shot_number"] for s in document["shots"] if s["attempt"] == 1] == [1, 2]
+
+
+def test_a_games_winner_from_the_rules_is_unconfirmed_and_with_none_it_is_unknown(record):
+    record.sets[0].points[-1].point_won = None  # game 2's only point: no winner staged
+    record.sets[0].points[-1].point_end_type = None
+    by_rules = raw_export.build_export(record)["games"][1]
+    # The tracker's score block names the guest: known by the rules, not reviewed.
+    assert (by_rules["winner"], by_rules["winner_basis"]) == ("opponent", "rules")
+    assert by_rules["winner_review_status"] == "unconfirmed"
+    record.tracking["score"] = {}
+    unknown = raw_export.build_export(record)["games"][1]
+    assert unknown["winner"] is None and unknown["winner_review_status"] == "unknown"
+
+
+def test_a_swingvision_export_that_cannot_be_reread_only_loses_its_shots(tmp_path, record):
+    record.tracking = None
+    for point in record.sets[0].points:
+        point.tracking = None
+    path = save_pending(record, tmp_path)
+
+    class Pipeline:
+        def shots_by_point(self, staged):
+            raise FileNotFoundError("export.xlsx")
+
+    document = raw_export.export_staged(path, pipeline=Pipeline())
+    assert document["shots"] == [] and any("No shot-level" in n for n in document["notes"])
+    assert len(document["points"]) == len(record.sets[0].points)
+
+
+def test_an_unreadable_staged_json_is_ignored_by_the_finalized_export(tmp_path):
+    staged = build_record()
+    connection, match_id = _finalize(tmp_path, staged)
+    pending = tmp_path / "pending"
+    save_pending(staged, pending).write_text("not json", encoding="utf-8")
+    try:
+        document = raw_export.export_finalized(connection, match_id, pending, use_checkpoints=False)
+    finally:
+        connection.close()
+    assert document["source"]["kind"] == "finalized"
+    assert document["shots"] == [] and any("No staged JSON" in n for n in document["notes"])
+
+
+def test_a_finalized_export_says_where_each_tally_came_from_and_counts_unknown_games_again(
+    tmp_path,
+):
+    staged = build_record()
+    # Staging could not name five games' winners; review has since settled
+    # every point, so the database knows them all.
+    staged.tracking["score"]["sets"][0]["unknown_games"] = 5
+    connection, match_id = _finalize(tmp_path, staged)
+    pending = tmp_path / "pending"
+    save_pending(staged, pending)
+    try:
+        entered = raw_export.export_finalized(connection, match_id, pending, use_checkpoints=False)
+        staged.tracking["score"]["sets"][0]["source"] = "known_winners"
+        save_pending(staged, pending)
+        counted = raw_export.export_finalized(connection, match_id, pending, use_checkpoints=False)
+        bare = raw_export.export_finalized(connection, match_id, None)
+    finally:
+        connection.close()
+    row = entered["sets"][0]
+    # The entered tally is kept as entered at finalize (review.retally_sets).
+    assert (row["score_source"], row["unknown_games"], row["complete"]) == ("entered", 0, True)
+    assert counted["sets"][0]["score_source"] == "database"
+    assert counted["sets"][0]["unknown_games"] == 0
+    assert bare["sets"][0]["score_source"] == "database"
+    assert bare["sets"][0]["unknown_games"] == 0
+    assert validate(entered, raw_export.load_schema()) == []

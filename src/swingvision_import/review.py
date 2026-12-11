@@ -2,11 +2,15 @@
 
 from __future__ import annotations
 
+import dataclasses
 import json
 import os
 import re
 import threading
+import time
+from collections.abc import Callable
 from pathlib import Path, PurePath
+from typing import TypeVar
 
 from .records import LOSING_END_TYPES, VALID_END_TYPES, WINNING_END_TYPES, MatchRecord
 
@@ -14,6 +18,46 @@ from .records import LOSING_END_TYPES, VALID_END_TYPES, WINNING_END_TYPES, Match
 # macOS/Linux), plus whitespace collapsed to a single underscore. Opponent
 # names are free text, so this can't assume they're already filename-safe.
 _UNSAFE_FILENAME_CHARS = re.compile(r'[<>:"/\\|?*\x00-\x1f]')
+
+T = TypeVar("T")
+
+# Windows refuses to replace a file while another handle has it open, and
+# refuses to open one while it is being replaced (PermissionError, WinError
+# 5/32). The review modal polls GET /api/pending/<file> without taking
+# pending_lock, and the phone polls its submission record the same way, so
+# a save racing a poll is routine, not rare: with three readers looping
+# while one writer saved 200 times, about 190 of the 200 saves failed
+# before these retries. The waits double from BUSY_FIRST_WAIT_SECONDS up to
+# BUSY_MAX_WAIT_SECONDS, about 2.5 s in all before the error is let through.
+BUSY_ATTEMPTS = 30
+BUSY_FIRST_WAIT_SECONDS = 0.002
+BUSY_MAX_WAIT_SECONDS = 0.1
+
+
+def retry_while_busy(action: Callable[[], T]) -> T:
+    """Runs a file read or replace, retrying briefly while Windows says busy.
+
+    Shared by save_pending/load_pending and webapp.submissions'
+    SubmissionStore, the two stores whose files are polled by readers that
+    do not hold the writer's lock.
+
+    Args:
+        action: The read or replace to attempt.
+
+    Returns:
+        Whatever action returns.
+
+    Raises:
+        PermissionError: If the file is still busy after BUSY_ATTEMPTS tries.
+    """
+    wait = BUSY_FIRST_WAIT_SECONDS
+    for _ in range(BUSY_ATTEMPTS - 1):
+        try:
+            return action()
+        except PermissionError:
+            time.sleep(wait)
+            wait = min(wait * 2, BUSY_MAX_WAIT_SECONDS)
+    return action()
 
 
 def slugify_filename(value: str) -> str:
@@ -93,6 +137,29 @@ def allocate_pending_name(record: MatchRecord, pending_dir: Path) -> str:
         suffix += 1
 
 
+def _fields_in_place(value: object) -> dict:
+    """json.dumps' fallback: a dataclass as its fields, without copying them.
+
+    Writes exactly what `MatchRecord.to_dict()` would (same keys, same
+    order), but `dataclasses.asdict` deep-copies every nested dict first -
+    on the real tracked match (a 5.8 MB staged file) that copy was over
+    half of each point confirmation's time.
+
+    Args:
+        value: An object json cannot serialize by itself.
+
+    Returns:
+        The dataclass's fields by name, values as they are.
+
+    Raises:
+        TypeError: If value is not a dataclass instance (as json.dumps
+            would for any value it cannot hold).
+    """
+    if dataclasses.is_dataclass(value) and not isinstance(value, type):
+        return {f.name: getattr(value, f.name) for f in dataclasses.fields(value)}
+    raise TypeError(f"Object of type {type(value).__name__} is not JSON serializable")
+
+
 def save_pending(record: MatchRecord, pending_dir: Path) -> Path:
     """Writes a MatchRecord to the pending-review JSON directory.
 
@@ -120,8 +187,9 @@ def save_pending(record: MatchRecord, pending_dir: Path) -> Path:
     # whole match lives in it).
     temporary = path.with_name(f"{path.name}.{os.getpid()}.{threading.get_ident()}.tmp")
     try:
-        temporary.write_text(json.dumps(record.to_dict(), indent=2), encoding="utf-8")
-        os.replace(temporary, path)
+        text = json.dumps(record, default=_fields_in_place, indent=2)
+        temporary.write_text(text, encoding="utf-8")
+        retry_while_busy(lambda: os.replace(temporary, path))
     finally:
         if temporary.exists():
             temporary.unlink()
@@ -201,9 +269,10 @@ def load_pending(path: Path) -> MatchRecord:
     Raises:
         ValueError: If the file is not valid JSON or not shaped like a
             staged match (json.JSONDecodeError is a ValueError too).
-        OSError: If the file cannot be read.
+        OSError: If the file cannot be read (a file briefly held by a save
+            is retried first; see retry_while_busy).
     """
-    data = json.loads(path.read_text(encoding="utf-8"))
+    data = json.loads(retry_while_busy(lambda: path.read_text(encoding="utf-8")))
     try:
         record = MatchRecord.from_dict(data)
     except (TypeError, AttributeError, KeyError) as exc:
@@ -512,8 +581,12 @@ def retally_sets(record: MatchRecord) -> MatchRecord:
       every set row follow, and points marked not played are left out.
     - A tracked match keeps its games (they come from the serving
       pattern, not from winners); a set whose tally the user entered is
-      left as entered, and any other set is counted from its finished
-      games - a game cut off before it finished counts for nobody.
+      left as entered, and any other set is counted again from its games
+      (`_retally_tracked`): every game but the match's very last goes to
+      whoever won more of its points, the last point deciding a tie, even
+      if its points do not finish it by the rules; only the last game of
+      the last set counts just when its points finish it by the rules, and
+      otherwise counts for nobody.
     - A direct (Pro) parse is returned untouched.
 
     Args:

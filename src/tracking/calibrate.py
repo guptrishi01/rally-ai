@@ -582,12 +582,30 @@ def calibrate_frame(frame: np.ndarray, config: TrackerConfig | None = None) -> C
         config: Tracker settings (its `court` and `calibration` parts).
 
     Returns:
-        A calibration, or an abstention with the reason.
+        A calibration, or an abstention with the reason. The search only
+        considers placements seen from behind the court's near baseline
+        (`CourtConfig.camera`) that a real camera could produce
+        (`court.plausible_camera`); the final fit, refitted to the
+        keypoints, is checked against both again and abstains, saying
+        why, when it has strayed outside them.
     """
     config = config or TrackerConfig()
     result = calibrate_detection(court_module.detect_court(frame, config.court), config.calibration)
     if not result.ok:
         return result
+    homography, size = result.calibration.homography, result.calibration.image_size
+    problem = court_module.camera_problem(homography, size, config.court.camera)
+    real = court_module.plausible_camera(homography[None], size, config.court)[0]
+    if problem is None and config.court.camera.enabled and not real:
+        problem = (
+            "The court refitted to the keypoints implies a camera no real lens could be (its "
+            "two axes no longer meet at a right angle for any focal length in range), so it is "
+            "not the court being filmed; another court's lines or other straight edges were "
+            "most likely fitted."
+        )
+    if problem is not None:
+        logger.info("Calibration abstained: %s", problem)
+        return CalibrationResult(None, problem, result.quality, result.detection)
     bow, line = line_bow_px(result.calibration, frame, config)
     if bow is None:
         return result

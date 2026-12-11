@@ -13,10 +13,13 @@ import type { SlotView, StagedSubmission, SubmissionView } from '../companion/ty
 
 export class PhoneApiError extends Error {
   status: number
+  /** The laptop's parsed JSON reply, or null when it sent none. */
+  body: Record<string, unknown> | null
 
-  constructor(message: string, status: number) {
+  constructor(message: string, status: number, body: Record<string, unknown> | null = null) {
     super(message)
     this.status = status
+    this.body = body
   }
 }
 
@@ -51,16 +54,19 @@ async function call<T>(
     window.clearTimeout(timer)
   }
   const contentType = response.headers.get('content-type') ?? ''
-  let body: { error?: string } | null = null
+  let body: Record<string, unknown> | null = null
   if (contentType.includes('application/json')) {
     try {
-      body = await response.json()
+      const parsed: unknown = await response.json()
+      body = parsed !== null && typeof parsed === 'object' ? (parsed as Record<string, unknown>) : null
     } catch {
       body = null
     }
   }
   if (!response.ok) {
-    throw new PhoneApiError(body?.error ?? `The laptop answered ${response.status}.`, response.status)
+    const message =
+      typeof body?.error === 'string' ? body.error : `The laptop answered ${response.status}.`
+    throw new PhoneApiError(message, response.status, body)
   }
   return body as T
 }
@@ -74,11 +80,21 @@ function json(method: string, payload: unknown): RequestInit {
 }
 
 export const phoneApi = {
-  pair: (code: string, deviceName: string) =>
-    call<{ token: string; device_name: string; paired_at: string }>(
-      '/api/pair',
-      json('POST', { code, device_name: deviceName }),
-    ),
+  /**
+   * Redeems a pairing code. A phone pairing again passes the token it
+   * already holds (as a Bearer header and a "replaces" field), so the
+   * laptop revokes it and keeps one entry per phone. A laptop that does not
+   * know about replacing simply ignores both.
+   */
+  pair: (code: string, deviceName: string, currentToken: string | null = null) =>
+    call<{ token: string; device_name: string; paired_at: string }>('/api/pair', {
+      ...json('POST', {
+        code,
+        device_name: deviceName,
+        ...(currentToken ? { replaces: currentToken } : {}),
+      }),
+      token: currentToken,
+    }),
 
   /** Best effort: revokes this token on the laptop when the server supports it. */
   unpair: (token: string) => call<unknown>('/api/pair', { method: 'DELETE', token }),
@@ -92,14 +108,20 @@ export const phoneApi = {
     }),
 
   /**
-   * Sends bytes start..end (inclusive) of a file of `total` bytes, with
-   * their SHA-256 so the laptop can refuse them (422) if they arrive damaged.
+   * Sends `bytes` as bytes start..start+size-1 of a file of `total` bytes,
+   * with their SHA-256 so the laptop can refuse them (422) if they arrive
+   * damaged.
+   *
+   * The body is a Blob, not a typed array: Chromium spent ~400 ms of the
+   * page's thread handing an 8 MB Uint8Array to fetch() against ~11 ms for
+   * a Blob. The Blob is a whole request body (no streaming request bodies,
+   * which iOS Safari lacks), and is reusable, so a retry sends it again.
    */
   putChunk: (
     token: string,
     id: string,
     slot: string,
-    bytes: Uint8Array<ArrayBuffer>,
+    bytes: Blob,
     start: number,
     total: number,
     sha256: string,
@@ -110,7 +132,7 @@ export const phoneApi = {
       timeoutMs: CHUNK_TIMEOUT_MS,
       headers: {
         'Content-Type': 'application/octet-stream',
-        'Content-Range': `bytes ${start}-${start + bytes.length - 1}/${total}`,
+        'Content-Range': `bytes ${start}-${start + bytes.size - 1}/${total}`,
         'X-Chunk-SHA256': sha256,
       },
       body: bytes,
@@ -143,6 +165,82 @@ export const phoneApi = {
 
   discard: (token: string, id: string) =>
     call<unknown>(`/api/submissions/${id}`, { method: 'DELETE', token }),
+}
+
+/**
+ * Whether a refusal from /complete means another staging of the same
+ * submission is already running on the laptop (a phone that timed out and
+ * retried, or "Stage now" pressed there). Every other 409 from /complete
+ * means bytes are missing, unverified or refused for disk space, which
+ * waiting does not fix; this one is fixed only by waiting. The laptop marks
+ * it with `staging: "in_progress"`, which is read first; the words are
+ * matched only for a laptop too old to send that field.
+ */
+export function isAlreadyStaging(error: unknown): boolean {
+  if (!(error instanceof PhoneApiError) || error.status !== 409) return false
+  if (error.body && 'staging' in error.body) return error.body.staging === 'in_progress'
+  return /already being staged/i.test(error.message)
+}
+
+/**
+ * Asks the laptop to stage a submission, waiting out a staging of it that is
+ * already running there.
+ *
+ * While the laptop answers "already being staged", this asks again with
+ * backoff (2s, 4s, 8s, 16s, then every 30s), for as long as it takes: staging
+ * a long recording takes minutes. Asking /complete again - rather than only
+ * reading the submission's state - is what makes the wait end correctly
+ * whichever way the other staging ends: once it is staged, /complete answers
+ * with the staged match and its flags; if it failed or stopped short (bytes
+ * missing, a file that did not verify), /complete either stages it afresh or
+ * gives the real reason, instead of the phone waiting on a state that will
+ * never change. Network trouble on any one ask is retried by withRetry.
+ *
+ * Args:
+ *   token: The device token.
+ *   id: The submission to stage.
+ *   onWaiting: Told when an ask is waiting on the network.
+ *   isCancelled: Stops the wait; the last refusal is then rethrown.
+ *   onStillStaging: Told each time the laptop says it is still staging.
+ *   sleep: How to wait between asks (replaceable for tests).
+ *
+ * Returns:
+ *   The staged submission as the laptop reports it. Its `flags` field may
+ *   be absent, which the caller must read as "unknown", never as "none".
+ *
+ * Throws:
+ *   PhoneApiError: Any refusal other than "already being staged", or that
+ *     one when cancelled.
+ *   NetworkError: Only when cancelled while the laptop was unreachable.
+ */
+export async function completeWhenFree(
+  token: string,
+  id: string,
+  onWaiting: (waiting: boolean) => void,
+  isCancelled: () => boolean = () => false,
+  onStillStaging: () => void = () => {},
+  sleep: (ms: number) => Promise<void> = sleepOrWake,
+): Promise<StagedSubmission> {
+  for (let attempt = 0; ; attempt += 1) {
+    try {
+      return await withRetry(() => phoneApi.complete(token, id), onWaiting, isCancelled)
+    } catch (error) {
+      if (!isAlreadyStaging(error) || isCancelled()) throw error
+      onStillStaging()
+      await sleep(Math.min(30_000, 2000 * 2 ** Math.min(attempt, 4)))
+      if (isCancelled()) throw error
+    }
+  }
+}
+
+/**
+ * How many points the laptop flagged for review, or null when its reply
+ * did not say. A missing or malformed `flags` field is unknown - a retry
+ * that lands on an already-staged submission gets the record without the
+ * staging payload - and must never be shown as "nothing was flagged".
+ */
+export function flagCount(staged: { flags?: unknown }): number | null {
+  return Array.isArray(staged.flags) ? staged.flags.length : null
 }
 
 /** Whether a failure is the kind that a later retry can fix. */

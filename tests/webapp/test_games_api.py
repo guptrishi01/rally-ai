@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import io
+import os
 from dataclasses import replace
 
 from swingvision_import import footage
@@ -117,9 +118,18 @@ def test_an_unreadable_final_score_is_a_form_error_before_anything_is_written(
 
 
 def test_game_footage_is_shown_only_from_a_full_length_recording(
-    client, xlsx_bytes, monkeypatch
+    client, xlsx_bytes, monkeypatch, webapp_config
 ):
     _upload(client, xlsx_bytes, video_files=(io.BytesIO(b"video"), "clip.mp4"))
+    video = webapp_config.media_dir / "2026-08-06_Alex" / "clip.mp4"
+
+    def changed_on_disk():
+        # The footage answer is cached on the files it is read from (path,
+        # mtime, size); each step below stands for a different file, so it
+        # is marked changed the way a new file would be.
+        stamp = video.stat()
+        os.utime(video, ns=(stamp.st_atime_ns, stamp.st_mtime_ns + 1_000_000_000))
+
     monkeypatch.setattr(footage, "ffmpeg_exe", lambda: "ffmpeg")
     monkeypatch.setattr(footage, "probe_duration", lambda *a, **k: 120.0)  # a condensed cut
     # The synthetic export has no Video Time column: said so.
@@ -136,10 +146,12 @@ def test_game_footage_is_shown_only_from_a_full_length_recording(
         }
 
     monkeypatch.setattr(SwingVisionImportPipeline, "shots_by_point", timed)
+    changed_on_disk()
     short = client.get(f"/api/pending/{PENDING}/games").get_json()["footage"]
     assert short["available"] is False and "only" in short["reason"]
 
     monkeypatch.setattr(footage, "probe_duration", lambda *a, **k: 10_000.0)
+    changed_on_disk()
     games = client.get(f"/api/pending/{PENDING}/games").get_json()
     assert games["footage"] == {
         "available": True,

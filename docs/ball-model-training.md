@@ -275,6 +275,12 @@ easy to convert.
 3. Re-export with `--corrections fixed.csv`. Human rows replace tracker rows, and
    frames you added are kept.
 
+The corrected CSV must stay in the folder of the export it was made from: that
+export's `manifest.json` is what says which recording (SHA-256) and split the rows
+belong to. A `--corrections` CSV with no `manifest.json` beside it, an unreadable
+one, or one naming another recording or another split is refused, and nothing is
+written (2026-12-10).
+
 Start with points you confirmed in review (`--confirmed-only`, or
 `confirmed_point = 1`).
 
@@ -282,6 +288,44 @@ Start with points you confirmed in review (`--confirmed-only`, or
 
 Use one split per **match**, never per frame: adjacent frames leak between splits.
 Keep at least one whole match, ideally at another venue or time of day, as `test`.
+
+**The split guard fails closed.** A recording's split lives in the benchmark split
+manifest (`splits.json` in `--labels-dir`), keyed by the video's SHA-256 and written
+only by `scripts/register_split.py` (an entry never changes split). Today: 2026-08-21,
+2026-12-01 and 2026-08-18 part 2 are **test**; 2026-08-18 part 1 is **train**. Every
+training input is identified by SHA-256 and looked up there, never by a file name:
+
+* `export_ball_dataset.py` - the recording itself (`benchmark.check_export_split`), a
+  `--human-labels` file by the recording SHA-256 it names
+  (`benchmark.check_label_file_split`; its own `split` field and its name are not
+  trusted, and a label file naming no recording is refused), and a `--corrections`
+  CSV by the export manifest beside it.
+* `train_stroke_model.py` - the run's recording (`video_checksum` in the work folder's
+  `manifest.json`) must be registered as train (`benchmark.check_recording_split`).
+* The labelling tool's TrackNet CSV download (`/api/label/<file>/tracknet.csv`) - only
+  for a recording the manifest holds in train or val.
+
+There is no override flag. The labelling tool records a new, unregistered match only
+as test; joining train or val is done with `register_split.py`.
+
+**Label files are bound to their recording.** Staged names collide - 2026-08-18 part 1
+(train) and part 2 (test) both stage as `2026-08-18_Elangovan_Shanmugam` - so a label
+file is opened only when the recording SHA-256 it names (`match.video.sha256`) is the
+staged match's own (`benchmark.open_labels`). When the plain
+`<match>.labels.json` already belongs to another recording, the match gets its own
+`<match>.<sha256[:12]>.labels.json` (and task file beside it). A label file that
+names another recording is refused by the labelling tool, the review modal's
+corrections, `ball_label_task.py make`/`make-test`/`score --pending`; a label file that
+names no recording (an older one) is opened for labelling and scoring with a note, and
+refused for training.
+
+**The pinned stroke model was trained on a test recording.** `stroke-logreg-v1`
+(`tracking.models.STROKE_LOGREG`) was fitted by `scripts/train_stroke_model.py` on the
+2026-08-21 match before the stroke script had a split guard, and 2026-08-21 is a test
+recording. The pinned file is unchanged; the script now refuses 2026-08-21, so the
+model cannot be refitted on it, and any stroke agreement measured on 2026-08-21 with
+that model is agreement on its own training match, not a held-out figure. Retraining
+it on a train recording is an open decision for the owner.
 
 ---
 
@@ -643,6 +687,114 @@ offline for any number of detectors - including one trained later.
   the net line and count as far), and by tag. Each detector is read on exactly the
   frame labelled, never a neighbour; a frame its track lacks is `not_covered` and
   outside its denominators. Unsure labels are set aside and counted.
+
+### 11.1 A blind task for any test recording: `make-test` (`tracking.blind_task`)
+
+The first task (`make`, above) was built around one match's named stretches, and
+showed three weaknesses once scored: too few no-ball frames to judge false balls
+(26-31, section 12), runs of four nearby frames scored as if independent, and no way
+to weight the hard-case oversampling back to a whole match. `make-test` is the
+sampling design that avoids them, for **any recording registered in the test split**
+and tracked once per detector:
+
+```
+python scripts/ball_label_task.py make-test \
+    --run hybrid=<hybrid staged.json> --run learned=<learned staged.json> \
+    --run classic=<classic staged.json> --labels-dir <outside the repo> \
+    [--work NAME=<work folder> ...] [--label-run hybrid] [--stretches stretches.json] \
+    [--frames 600] [--min-no-ball 150] [--control-fraction 0.25] \
+    [--run-length 3] [--run-stride 3] [--seed 2026]
+```
+
+- **Refusals** (`make_test` in `scripts/ball_label_task.py`): fewer than two `--run`s;
+  a run not staged by the tracker; a recording whose split is not `test`
+  (`blind_task.require_test_split` raises `NotATestRecording`; read-only, nothing is
+  written to the split manifest); runs of different recordings (their SHA-256s
+  differ); and a label file that already holds labels.
+- **Population and clusters** (`blind_task.clusters_of`): every `run_stride`-th frame
+  inside the stretches of play that *every* detector's track covers, grouped into
+  clusters of `run_length` consecutive lattice frames. The cluster is the sampling
+  unit, and each label carries its cluster's `run_id`, so scoring resamples clusters,
+  never frames.
+- **Strata, disjoint** (`blind_task.frame_strata`, `PRIORITY`): each frame gets one
+  primary stratum by priority - detectors disagree on whether there is a ball; all
+  have one but disagree on where (more than `disagree_px`, 10 px); near a hit or
+  bounce; far half; bridged; fast in the near half; no detector has a ball; other. A
+  cluster takes its frames' highest priority.
+- **Control and hard cases** (`blind_task.design`, `systematic`, `allocate`): a
+  systematic sample over all clusters in time order (`control_fraction` of the
+  frames), drawn independently of the strata, so its plain mean is an unbiased
+  reading; then systematic samples within each stratum sized by `DesignConfig.weights`
+  (`other` has weight 0 and is reached only through the control).
+- **No-ball minimum:** at least `min_no_ball_frames` (150) frames where some detector
+  says there is no ball, topped up from the `no_ball` then `presence_disagree` strata.
+  These are *candidate* frames chosen by the detectors; how many the person then
+  labels as having no ball is known only after labelling.
+- **`sampling_probability`:** each frame's cluster inclusion probability,
+  1 - (1 - p_control)(1 - p_stratum), is stored on every frame in the hidden task file
+  (task version 2, `blind_task.build`/`task_file`). `ball_task.score_task` uses it for
+  its `population` section: rates weighted by 1 / `sampling_probability`, an estimate
+  for the whole population the design sampled (None for a version-1 task).
+- **What stays hidden:** the label file is exactly what `make` writes (`"blind": true`,
+  no stratum); the design, every frame's reason and every detector's answer are only
+  in the task file.
+
+**Scoring changes** (`ball_task.score_task`, `score` command): detector pairs are
+compared with a **cluster bootstrap** of the paired difference over run ids
+(`ball_task.cluster_bootstrap`, `--resamples` 2000, `--seed` 0), replacing the
+frame-level z of section 12; no interval with fewer than two clusters. A false-ball
+rate is not reported below `--min-no-ball` no-ball labels (`MIN_NO_BALL_FRAMES`, 50) -
+section 12's 26-31 no-ball frames would now be refused.
+
+**No result yet:** this document reports no figure from a `make-test` task (whether one
+has been labelled was not checked when this was written). The three test recordings (2026-08-21, 2026-12-01, 2026-08-18 part 2)
+are never to be trained on.
+
+### 11.2 Visibility tiers (`visibility_tier`)
+
+A ball label may carry a finer state than visible / not visible
+(`benchmark.VISIBILITY_TIERS`, added without a label-format version bump; older files
+lack it). Each tier implies one `visibility`, and `benchmark` refuses a label whose
+tier and visibility disagree:
+
+| Tier | Key in the tool | Implies | Meaning |
+|---|---|---|---|
+| `visible` | 1 | visible | the ball is seen and placed |
+| `partly_hidden` | 2 | visible | partly covered, still placed |
+| `hidden` | 3 | not_visible | in play but cannot be placed (behind a player or the net tape) |
+| `absent` | N | not_visible | no ball in play in the frame |
+
+The labelling tool's tier buttons are in `frontend/src/label/LabelTool.tsx`. What the
+`hidden` tier changes (`benchmark.is_hidden`):
+
+- **Scoring** (`ball_task.score_task`): a hidden frame is not a no-ball frame, so it
+  never counts towards a false-ball rate; it is reported apart as "ball placed on N/M
+  frames where the ball was hidden". Labels with a tier also get a `tier:<tier>` group.
+- **Training** (`benchmark.ball_training_rows`): a hidden label becomes visibility -1
+  (nothing known) instead of a real negative, so an occluded ball never teaches a
+  model that the ball is absent, while still replacing the tracker's row for that
+  frame.
+
+### 11.3 Events by court end, with cluster-bootstrap intervals (`benchmark_eval.events_by_end`)
+
+`eval_tracker.py --benchmark labels.json` (`benchmark_eval`) also splits hit, bounce
+and net matching by court end - near / far, or unknown when neither the label nor the
+tracker says - with true positives, false positives, misses, timing median / P90 and
+uncertain labels set aside, per end. Each precision, recall and F1 carries a 95%
+**cluster-bootstrap** interval (`benchmark_eval.cluster_bootstrap`): the *complete
+windows* are resampled, not the events, because neighbouring shots of one rally are
+not independent. Settings are `BootstrapConfig` (`resamples` 2000, `seed` 0, `level`
+0.95, `min_windows` 3), on the command line `--bootstrap-resamples` and
+`--bootstrap-seed`.
+
+**Three-window minimum.** A statistic gets an interval only when at least
+`min_windows` (3) windows hold its terms (`_informative_windows`: for precision, a
+window with a tracker event; for recall, one with a labelled event; for F1, either);
+one window with events among several empty ones would otherwise give a zero-width
+interval that claims certainty the labels do not have. Below that the output gives no
+interval and a note naming the statistic and its window count. `BootstrapConfig`
+refuses `min_windows` below 2. These are scores against human labels on footage; this
+document reports no per-end figure yet.
 
 ## 12. First human-label result, and the 6.4.0 default (2026-11-29)
 

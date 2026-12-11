@@ -6,7 +6,11 @@ Thin wrappers, like the rest of `webapp/api.py`:
   start a match's label file (`tracking.benchmark.sample_match`), read the
   samples with the tracker's prefill, save ball and window labels, step
   through frames decoded from the video by timestamp, and score the
-  tracker against what is labelled so far. A *blind* label file (made by
+  tracker against what is labelled so far. A match's label file is bound
+  to its recording's SHA-256 (`benchmark.open_labels`): another
+  recording's file of the same staged name is never opened or written.
+  The TrackNet CSV (a training format) is served only for a recording the
+  split manifest holds in train or val. A *blind* label file (made by
   `scripts/ball_label_task.py`) is served with no prefill and no strata,
   and its scoring route is refused - it is scored offline afterwards.
 * `/api/pending/<file>/shots/<point>` - event corrections from the review
@@ -257,11 +261,13 @@ def create_benchmark_blueprint(
             else "The recording named in this match is not on disk, so frames cannot be shown.",
         }
 
-    def _state(record, view, data) -> dict:
+    def _state(record, view, data, note: str | None = None) -> dict:
         """Everything the labelling tool shows for a match.
 
         A blind label file (`tracking.ball_task`) sends no tracker answer
         and no stratum, so nothing on the page can anchor the labeller.
+        `recording_note` says when the file could not be confirmed to be
+        about this match's recording (`benchmark.check_label_file_for`).
         """
         blind = bool(data.get("blind"))
         labelled_ball = {b["sample"]: b for b in data["ball"]}
@@ -298,6 +304,7 @@ def create_benchmark_blueprint(
             "created": data["created"],
             "updated": data["updated"],
             "label_file": str(benchmark.label_path(benchmark_config, record)),
+            "recording_note": note,
             "progress": benchmark.progress(data),
             "blind": blind,
             "strata": {} if blind else data["sampling"]["strata"],
@@ -310,8 +317,13 @@ def create_benchmark_blueprint(
         }
 
     def _load_or_none(record):
-        path = benchmark.label_path(benchmark_config, record)
-        return benchmark.load_labels(path) if path.exists() else None
+        """The match's label file (or None), refused if it labels another recording."""
+        return _load_with_note(record)[0]
+
+    def _load_with_note(record):
+        """(label file or None, note) - `benchmark.open_labels`, bound to the recording."""
+        _, data, note = benchmark.open_labels(benchmark_config, record)
+        return data, note
 
     @api.get("/label")
     def label_matches():
@@ -347,7 +359,7 @@ def create_benchmark_blueprint(
         if error:
             return error
         try:
-            data = _load_or_none(record)
+            data, note = _load_with_note(record)
         except benchmark.LabelFileError as exc:
             return jsonify({"error": str(exc)}), 409
         if data is None or not data["samples"]:
@@ -360,7 +372,7 @@ def create_benchmark_blueprint(
                 }
             )
         view = views.get(json_path, record, build)
-        return jsonify(_state(record, view, data))
+        return jsonify(_state(record, view, data, note))
 
     @api.post("/label/<path:json_filename>/start")
     def label_start(json_filename: str):
@@ -371,9 +383,21 @@ def create_benchmark_blueprint(
         view = views.get(json_path, record, build)
         with file_lock:
             try:
-                data = _load_or_none(record)
+                data, note = _load_with_note(record)
                 if data is None or not data["samples"]:
-                    split = benchmark.assign_split(benchmark_config, record, body.get("split"))
+                    requested = body.get("split")
+                    if requested not in (None, "test") and (
+                        benchmark.lookup_split(benchmark_config, record) is None
+                    ):
+                        # Joining train or val is a deliberate act, never a
+                        # dropdown: an unregistered match is recorded as test.
+                        raise benchmark.LabelFileError(
+                            f"This recording is not registered, and the labelling tool records "
+                            f"a new match only as test. To use it for {requested}, register "
+                            "it deliberately first: python scripts/register_split.py <video> "
+                            f"--split {requested} --name <label> --labels-dir <folder>."
+                        )
+                    split = benchmark.assign_split(benchmark_config, record, requested)
                     samples = benchmark.sample_match(view, benchmark_config)
                     fresh = benchmark.new_label_file(
                         record, view, samples, split=split, config=benchmark_config
@@ -385,7 +409,7 @@ def create_benchmark_blueprint(
                     benchmark.save_labels(benchmark.label_path(benchmark_config, record), data)
             except benchmark.LabelFileError as exc:
                 return jsonify({"error": str(exc)}), 400
-        return jsonify(_state(record, view, data))
+        return jsonify(_state(record, view, data, note))
 
     @api.get("/label/<path:json_filename>/frame")
     def label_frame(json_filename: str):
@@ -459,6 +483,7 @@ def create_benchmark_blueprint(
                     frame=body.get("frame"),
                     uncertain=bool(body.get("uncertain")),
                     by=_who(body),
+                    visibility_tier=body.get("visibility_tier"),
                 ),
             )
         except (benchmark.LabelFileError, TypeError, ValueError) as exc:
@@ -494,7 +519,10 @@ def create_benchmark_blueprint(
         json_path, record, error = _open(json_filename)
         if error:
             return error
-        data = _load_or_none(record)
+        try:
+            data = _load_or_none(record)
+        except benchmark.LabelFileError as exc:
+            return jsonify({"error": str(exc)}), 409
         if data is None:
             return jsonify({"error": "Nothing is labelled for this match yet."}), 404
         if data.get("blind"):
@@ -517,9 +545,24 @@ def create_benchmark_blueprint(
         _, record, error = _open(json_filename)
         if error:
             return error
-        data = _load_or_none(record)
+        try:
+            data = _load_or_none(record)
+        except benchmark.LabelFileError as exc:
+            return jsonify({"error": str(exc)}), 409
         if data is None:
             return jsonify({"error": "Nothing is labelled for this match yet."}), 404
+        # TrackNet's CSV is a training format: like the dataset exporter, it is
+        # given only for a recording the split manifest - read by the label
+        # file's own SHA-256 - holds in train or val. Test labels never leave.
+        try:
+            if data["split"] == "test":
+                raise benchmark.LabelFileError(
+                    "These are test-split labels (a held-out benchmark); they are not exported "
+                    "in a training format."
+                )
+            benchmark.check_label_file_split(benchmark_config, data, data["split"])
+        except benchmark.LabelFileError as exc:
+            return jsonify({"error": str(exc)}), 409
         return Response(benchmark.tracknet_csv(data), mimetype="text/csv")
 
     def _point_view(record, number: int) -> dict:
@@ -579,8 +622,11 @@ def create_benchmark_blueprint(
         label_note = None
         try:
             with file_lock:
-                path = benchmark.label_path(benchmark_config, record)
-                data = benchmark.load_labels(path) if path.exists() else None
+                # Bound to the recording: another recording's file of the
+                # same staged name is refused, never written into.
+                path, data, unverified = benchmark.open_labels(benchmark_config, record)
+                if unverified:
+                    label_note = unverified
                 if data is None:
                     split = benchmark.assign_split(benchmark_config, record)
                     data = benchmark.new_label_file(

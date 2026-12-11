@@ -12,8 +12,10 @@ Usage:
 
 `--record` matters for a photo only (a photo cannot say how the video will be
 recorded); a clip's own resolution and frame rate are used. Exit status: 0
-when the setup needs no fix, 1 when something should be fixed first, 2 when
-the court could not be measured, 3 when the file could not be read.
+when the setup needs no fix, 1 when something should be fixed first (including
+a photo whose court only one reading found), 2 when the court could not be
+measured or its readings could not be confirmed, 3 when the file could not be
+read.
 """
 
 from __future__ import annotations
@@ -69,7 +71,11 @@ def render(result: setup_check.SetupCheck) -> str:
     """
     lines = []
     if not result.ok:
-        lines.append(f"Could not measure the setup. {result.reason}")
+        found = result.confirmation is not None and bool(result.confirmation.agreeing)
+        # A court found but not confirmed was measured - in more than one place,
+        # or by too few readings - so "could not measure" would be false.
+        heading = "Could not confirm the court." if found else "Could not measure the setup."
+        lines.append(f"{heading} {result.reason}")
         lines.extend(f"  - {hint}" for hint in result.hints)
         return "\n".join(lines)
     pose, view, source = result.pose, result.far_baseline, result.source

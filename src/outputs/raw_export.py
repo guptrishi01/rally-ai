@@ -641,8 +641,26 @@ def _game_rows(record: MatchRecord, views: Sequence[match_view.PointView]) -> li
     return rows
 
 
-def _set_rows(record: MatchRecord, finalized: bool) -> list[dict]:
-    """One row per set, with where its score came from."""
+def _set_rows(record: MatchRecord, finalized: bool, games: Sequence[dict]) -> list[dict]:
+    """One row per set, with where its score came from.
+
+    Staged, a tracked set's source, completeness and unknown games are the
+    tracker's score block's. Finalized, the tally is the database's: a set
+    whose score the user entered keeps it ("entered" - `review.retally_sets`
+    leaves an entered set alone), any other was recounted at finalize
+    ("database"). Its unknown games are then counted again from this
+    export's own games rows, since review has settled points the staging
+    block could not; `complete` (whether the set's end is known) is about
+    where the set's games stop, which review does not change, so it is kept.
+
+    Args:
+        record: The match.
+        finalized: Whether `record` came from the finalized database.
+        games: This export's games rows (`_game_rows`).
+
+    Returns:
+        The rows.
+    """
     score = {
         entry.get("set_number"): entry
         for entry in ((record.tracking or {}).get("score") or {}).get("sets") or ()
@@ -650,8 +668,14 @@ def _set_rows(record: MatchRecord, finalized: bool) -> list[dict]:
     rows = []
     for set_record in record.sets:
         entry = score.get(set_record.set_number) or {}
+        unknown = entry.get("unknown_games")
         if finalized:
-            source = "database"
+            source = "entered" if entry.get("source") == "entered" else "database"
+            unknown = sum(
+                1
+                for game in games
+                if game["set_number"] == set_record.set_number and game["winner"] is None
+            )
         elif entry:
             source = entry.get("source") or "tally"
         else:
@@ -664,7 +688,7 @@ def _set_rows(record: MatchRecord, finalized: bool) -> list[dict]:
                 "is_tiebreak_set": set_record.is_tiebreak_set,
                 "score_source": source,
                 "complete": entry.get("complete"),
-                "unknown_games": entry.get("unknown_games"),
+                "unknown_games": unknown,
             }
         )
     return rows
@@ -852,6 +876,7 @@ def build_export(
         )
     if not shots:
         notes.append("No shot-level data is available for this match.")
+    games = _game_rows(record, views)
     document = {
         "schema": SCHEMA_NAME,
         "schema_version": SCHEMA_VERSION,
@@ -896,8 +921,8 @@ def build_export(
         "import_notes": list(record.import_notes or []),
         "shots": shots,
         "points": [_point_row(view) for view in views],
-        "games": _game_rows(record, views),
-        "sets": _set_rows(record, finalized),
+        "games": games,
+        "sets": _set_rows(record, finalized, games),
         "events": _event_rows(shots, views, artifacts),
     }
     return json.loads(json.dumps(document))

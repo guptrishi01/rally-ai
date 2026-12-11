@@ -38,6 +38,11 @@
   overflow-wrap: anywhere;
 }
 
+/* A date such as 2026-10-05 is one word: never break it at its hyphens. */
+.m-date {
+  white-space: nowrap;
+}
+
 .m-banner {
   background: var(--color-paper-2);
   border: 1px solid var(--color-line);

@@ -386,6 +386,353 @@ def test_a_court_with_no_possible_camera_abstains(monkeypatch):
     assert result.quality is not None and result.pose is None
 
 
+def test_a_phone_beside_the_court_is_told_where_to_stand():
+    """9 m to the side: every fit implies a camera outside `CameraBounds`.
+
+    The detector's wording blames another court's lines - right for the
+    tracker, whose camera is in place, misleading for a phone being placed.
+    """
+    result = _check(make_camera(height=3.0, back=3.0, lateral=9.0, aim_y=9.0))
+
+    assert not result.ok and result.pose is None and result.score is None  # exit status 2
+    assert result.reason.startswith("The court could not be measured from where the phone")
+    assert "beside it or far behind it" in result.reason
+    assert "another court" not in result.reason
+    assert "Stand behind the middle of the near baseline" in result.hints[0]
+    assert result.hints[-1].startswith("Stand behind the middle")
+
+
+def test_a_measured_camera_position_is_kept_in_the_placement_reason(monkeypatch):
+    homography = ground_homography(make_camera(lateral=9.0, aim_y=9.0))
+    problem = court.camera_problem(homography, SIZE)
+    assert court.outside_camera_bounds(problem)
+    monkeypatch.setattr(
+        setup_check.calibrate,
+        "calibrate_frame",
+        lambda *args: setup_check.CalibrationResult(None, problem, None, None),
+    )
+
+    result = _check(make_camera())
+
+    assert not result.ok and "from where the phone stands" in result.reason
+    assert "9.0 m right of its centre line" in result.reason
+    assert "were fitted" not in result.reason
+    assert "near baseline" in result.hints[0]
+
+
+def test_only_camera_position_reasons_count_as_misplaced():
+    assert court.outside_camera_bounds(court.BESIDE_OR_FAR_BEHIND)
+    assert not court.outside_camera_bounds(None)
+    assert not court.outside_camera_bounds("Only 0 line(s) across the court could be confirmed.")
+    no_camera = "The court found cannot be seen by any real camera above it."
+    assert not court.outside_camera_bounds(no_camera + court.WRONG_COURT_TAIL)
+
+
+# --------------------------------------------------------------------------
+# Confirming the court (one reading can land on a neighbouring court)
+# --------------------------------------------------------------------------
+
+PHOTO = SourceInfo("photo", "synthetic", SIZE, SIZE, SIZE, None, True, 1)
+NO_COURT = setup_check.CalibrationResult(None, "No court here.")
+
+
+def _lift(pixels: float) -> np.ndarray:
+    """Moves a fit `pixels` up the picture (negative: down)."""
+    return np.array([[1.0, 0.0, 0.0], [0.0, 1.0, -pixels], [0.0, 0.0, 1.0]])
+
+
+def _scripted(monkeypatch, plan):
+    """Makes each reading's fit follow `plan`, in reading order.
+
+    Each entry is None (the reading abstains), "right" (the real fit of the
+    view) or a 3x3 matrix applied to the real fit in the view's pixels.
+    """
+    real = setup_check.calibrate.calibrate_frame
+    steps = iter(plan)
+
+    def fake(image, tracker):
+        step = next(steps)
+        if step is None:
+            return NO_COURT
+        if isinstance(step, setup_check.CalibrationResult):
+            return step
+        result = real(image, tracker)
+        if isinstance(step, str):
+            return result
+        moved = step @ result.calibration.homography
+        calibration = setup_check.replace(
+            result.calibration, homography=moved, inverse=np.linalg.inv(moved)
+        )
+        return setup_check.replace(result, calibration=calibration)
+
+    monkeypatch.setattr(setup_check.calibrate, "calibrate_frame", fake)
+
+
+def test_a_photo_is_read_three_ways_and_confirmed_when_they_agree():
+    result = _check(make_camera(), source=PHOTO)
+
+    confirmation = result.confirmation
+    assert result.ok and confirmation.method == "perturbations" and confirmation.confirmed
+    assert confirmation.tried == (
+        "the picture as it is",
+        "scaled to 80%",
+        "cropped by 3% at each edge",
+    )
+    assert confirmation.agreeing == confirmation.tried and confirmation.needed == 2
+    assert "One picture is still one moment" in confirmation.note
+    assert "confirm" not in _kinds(result)
+    assert any(limit.startswith("One photo cannot confirm") for limit in result.limits)
+    assert result.to_dict()["confirmation"]["agreeing"] == list(confirmation.tried)
+
+
+def test_a_clip_is_read_as_a_whole_and_as_interleaved_samplings():
+    frames = [render_court(make_camera(), seed=seed) for seed in range(4)]
+
+    result = setup_check.check_frames(frames, CLIP)
+
+    assert result.ok and result.confirmation.method == "samplings"
+    assert result.confirmation.tried == ("all 4 frames", "frames 1, 3", "frames 2, 4")
+    assert result.confirmation.confirmed and not result.confirmation.elsewhere
+    assert "within the" in result.confirmation.note
+
+
+def test_readings_on_two_different_courts_abstain_rather_than_pick_one(monkeypatch):
+    # The second reading lands 120 px lower: another court, as on 2026-08-18 part 2.
+    _scripted(monkeypatch, ["right", _lift(-120), "right"])
+
+    result = _check(make_camera(), source=PHOTO)
+
+    assert not result.ok and result.pose is None and result.score is None
+    assert result.reason.startswith("The court could not be confirmed. Two courts may be in view")
+    assert result.confirmation.elsewhere[0][0] == "scaled to 80%"
+    assert result.hints[0].startswith("Frame only the court you will play on")
+    assert result.hints[1].startswith("Take five seconds of video")
+    assert result.preview is not None
+
+
+def test_a_clip_found_by_one_sampling_only_is_not_reported(monkeypatch):
+    frames = [render_court(make_camera(), seed=seed) for seed in range(4)]
+    _scripted(monkeypatch, [None, "right", None])
+
+    result = setup_check.check_frames(frames, CLIP)
+
+    assert not result.ok and result.pose is None
+    assert "Only 1 of 3 readings found a court (frames 1, 3)" in result.reason
+    assert result.confirmation.agreeing == ("frames 1, 3",)
+    assert result.hints[0].startswith("Keep the phone mounted and still")
+
+
+def test_the_reading_tightest_on_the_paint_is_reported_from_an_agreeing_group():
+    frame = render_court(make_camera())
+    tracker = setup_check.TrackerConfig()
+    fit = setup_check.calibrate.calibrate_frame(frame, tracker)
+
+    def with_support(support):
+        return setup_check.replace(fit, quality=setup_check.replace(fit.quality, support=support))
+
+    readings = [
+        setup_check.Reading("loose", frame, with_support(0.5)),
+        setup_check.Reading("tight", frame, with_support(0.9)),
+        setup_check.Reading("unmeasured", frame, setup_check.replace(fit, quality=None)),
+    ]
+
+    confirmation, chosen = setup_check.confirm("samplings", readings, tracker)
+
+    assert confirmation.confirmed and len(confirmation.agreeing) == 3
+    assert chosen.label == "tight"
+
+
+def test_a_photo_found_by_one_reading_only_is_shown_but_must_be_confirmed(monkeypatch):
+    _scripted(monkeypatch, ["right", None, None])
+
+    result = _check(make_camera(), source=PHOTO)
+
+    assert result.pose is not None and not result.ready
+    assert result.headline.startswith("Court not confirmed: only 1 of 3 readings")
+    assert result.advice[0].kind == "confirm" and result.advice[0].severity == FIX
+    assert "One photo cannot confirm the court" in result.advice[0].text
+    assert "take five seconds of video" in result.advice[0].text
+
+
+def test_a_court_fitted_above_the_real_one_is_rejected(monkeypatch):
+    # Every reading puts the court 200 px up the picture - into the trees.
+    _scripted(monkeypatch, [_lift(200)] * 3)
+
+    result = _check(make_camera(), source=PHOTO)
+
+    assert not result.ok and result.pose is None
+    assert "nearer the camera than its own near baseline" in result.reason
+    assert "trees, a fence, a building or another court" in result.reason
+    assert not result.hints[0].startswith("The phone looks to be beside")
+    assert all(name for name, _ in result.confirmation.abstained)
+    assert result.preview is not None
+
+
+def test_a_court_set_aside_by_one_reading_is_named_when_the_others_found_none(monkeypatch):
+    _scripted(monkeypatch, [None, _lift(200), None])
+
+    result = _check(make_camera(), source=PHOTO)
+
+    assert not result.ok and result.pose is None
+    assert result.reason.startswith("The court could not be measured: No court here.")
+    assert "Reading scaled to 80% found a court but it was set aside" in result.reason
+    assert "could be believed" in result.confirmation.note
+    assert result.preview is not None
+
+
+@pytest.mark.parametrize(
+    "config",
+    [
+        SetupCheckConfig(front_margin_rows=10.0),  # judged on the court alone
+        SetupCheckConfig(front_margin_m=1e6),  # judged in the picture alone
+    ],
+)
+def test_either_measure_of_paint_in_front_rejects_a_court_above_the_real_one(monkeypatch, config):
+    _scripted(monkeypatch, [_lift(200)] * 3)
+
+    result = _check(make_camera(), source=PHOTO, config=config)
+
+    assert not result.ok and "nearer the camera than its own near baseline" in result.reason
+
+
+def test_no_paint_or_none_in_front_counts_nothing_against_a_fit():
+    frame = render_court(make_camera())
+    tracker = setup_check.TrackerConfig()
+    calibration = setup_check.calibrate.calibrate_frame(frame, tracker).require()
+    blank = np.full_like(frame, 80)
+
+    assert setup_check.paint_in_front(calibration, frame, tracker, SetupCheckConfig()) == 0.0
+    assert setup_check.paint_in_front(calibration, blank, tracker, SetupCheckConfig()) == 0.0
+
+
+def test_a_scaled_reading_reports_its_figures_in_the_full_frames_pixels():
+    # Review 2026-12-10: the scaled reading's quality was measured per pixel of
+    # the 80% image, so when it was the tightest it reported a far end 25%
+    # coarser (0.35 against 0.28 m/px on 2026-08-21 at 1800 s) and a lower score.
+    frame = render_court(make_camera())
+    tracker, config = setup_check.TrackerConfig(), SetupCheckConfig()
+    _, ways = setup_check.views([frame], config)
+    whole, scaled, cropped = (
+        setup_check.read_view(label, image, back, frame, tracker, config)
+        for label, image, back in ways
+    )
+
+    for reading in (scaled, cropped):
+        quality = reading.result.calibration.quality
+        reference = whole.result.calibration.quality
+        assert reading.result.quality == quality
+        assert quality.far_depth_m_per_px == pytest.approx(reference.far_depth_m_per_px, rel=0.02)
+        assert quality.near_depth_m_per_px == pytest.approx(reference.near_depth_m_per_px, rel=0.02)
+        assert quality.far_lateral_m_per_px == pytest.approx(
+            reference.far_lateral_m_per_px, rel=0.02
+        )
+        assert quality.setup_score == pytest.approx(reference.setup_score, abs=1.0)
+        assert quality.support == reading.result.quality.support
+    assert scaled.result.calibration.quality.residual_px_median == pytest.approx(
+        ways[1][2][0, 0] * _scaled_residual(ways, tracker)
+    )
+
+
+def _scaled_residual(ways, tracker):
+    """The scaled view's own median residual, in its own pixels."""
+    _, image, _ = ways[1]
+    return setup_check.calibrate.calibrate_frame(image, tracker).quality.residual_px_median
+
+
+def test_a_reading_with_no_line_count_or_bow_keeps_them_unmeasured():
+    frame = render_court(make_camera())
+    tracker = setup_check.TrackerConfig()
+    fit = setup_check.calibrate.calibrate_frame(frame, tracker).calibration
+    bare = setup_check.replace(
+        fit, quality=setup_check.replace(fit.quality, lines_found=None, line_bow_px=None)
+    )
+
+    moved = setup_check._onto_frame(bare, np.diag([2.0, 2.0, 1.0]), SIZE, tracker)
+
+    assert moved.quality.lines_found is None and moved.quality.line_bow_px is None
+    assert moved.quality.far_depth_m_per_px == pytest.approx(fit.quality.far_depth_m_per_px / 2)
+
+
+def test_identical_frames_are_one_picture_not_several_readings():
+    # Review 2026-12-10: a clip too short (or sampled past its end) gives the
+    # same frame several times; three "samplings" of one picture then agreed
+    # with each other by construction.
+    frame = render_court(make_camera())
+
+    result = setup_check.check_frames([frame] * 9, CLIP)
+
+    assert result.confirmation.method == "perturbations"
+    assert result.confirmation.tried[0] == "the picture as it is"
+    assert any("8 of the 9 sampled frames repeat" in note for note in result.source.notes)
+
+
+def test_distinct_frames_are_sampled_without_their_repeats():
+    frames = [render_court(make_camera(), seed=seed) for seed in range(4)]
+
+    result = setup_check.check_frames([frames[0], *frames, frames[3]], CLIP)
+
+    assert result.confirmation.tried == ("all 4 frames", "frames 1, 3", "frames 2, 4")
+
+
+def test_a_clip_read_as_one_picture_is_not_called_a_photo(monkeypatch):
+    _scripted(monkeypatch, ["right", None, None])
+
+    result = _check(make_camera(), source=CLIP)
+
+    assert result.headline.startswith("Court not confirmed: only 1 of 3 readings of this clip")
+    assert "photo" not in result.headline and "photo" not in result.advice[0].text
+    assert "A clip this short cannot confirm the court" in result.advice[0].text
+
+
+def test_a_clip_read_as_one_picture_is_told_to_take_longer_video(monkeypatch):
+    _scripted(monkeypatch, ["right", _lift(-120), "right"])
+
+    result = _check(make_camera(), source=CLIP)
+
+    assert not result.ok
+    assert result.hints[1] == "Take five seconds of video from the same spot."
+
+
+AMBIGUOUS = setup_check.CalibrationResult(
+    None,
+    "Two different court placements fit the lines almost equally well (the second scores "
+    "97% of the first), so neither is trusted.",
+)
+
+
+def test_two_placements_fitting_equally_well_says_to_frame_only_your_court(monkeypatch):
+    # Review 2026-12-10: on 2026-08-18 part 2 (a neighbouring court in view)
+    # 16 of 17 abstentions had this reason among their readings, but only the
+    # one whose readings disagreed was told to frame only the court.
+    _scripted(monkeypatch, [AMBIGUOUS, AMBIGUOUS, None])
+
+    result = _check(make_camera(), source=PHOTO)
+
+    assert not result.ok
+    assert result.hints[0].startswith("Frame only the court you will play on")
+    assert result.hints[-1].startswith("Stand behind the middle of a baseline")
+
+
+def test_a_clip_with_ambiguous_samplings_is_not_told_only_to_keep_still(monkeypatch):
+    frames = [render_court(make_camera(), seed=seed) for seed in range(4)]
+    _scripted(monkeypatch, [AMBIGUOUS, "right", None])
+
+    result = setup_check.check_frames(frames, CLIP)
+
+    assert not result.ok
+    assert result.hints[0].startswith("Frame only the court you will play on")
+    assert result.hints[1].startswith("Keep the phone mounted and still")
+
+
+def test_a_photo_can_be_read_once_only_when_perturbations_are_off():
+    frame = render_court(make_camera())
+    config = SetupCheckConfig(photo_scale=1.0, photo_crop=0.0)
+
+    method, ways = setup_check.views([frame], config)
+
+    assert method == "perturbations" and [label for label, _, _ in ways] == ["the picture as it is"]
+
+
 def test_the_preview_is_scaled_to_its_width():
     blank = np.full((SIZE[1], SIZE[0], 3), 80, dtype=np.uint8)
 

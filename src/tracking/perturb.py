@@ -58,6 +58,7 @@ EXPECT_ABSTAIN = "calibration_abstained"
 EXPECT_NO_AUDIO = "no_audio"
 EXPECT_LOW_RES = "conditions_resolution"
 EXPECT_LOW_FPS = "conditions_frame_rate"
+EXPECT_SMEAR = "conditions_smear"
 EXPECTATIONS = (
     EXPECT_DARK,
     EXPECT_COLOUR,
@@ -69,6 +70,7 @@ EXPECTATIONS = (
     EXPECT_NO_AUDIO,
     EXPECT_LOW_RES,
     EXPECT_LOW_FPS,
+    EXPECT_SMEAR,
 )
 
 
@@ -705,6 +707,7 @@ STANDARD_VARIANTS: dict[str, Perturbation] = {
             "blur",
             "A slow shutter: three consecutive frames blended (1/20 s exposure at 60 fps).",
             blur_frames=3,
+            expect=(EXPECT_SMEAR,),
         ),
         Perturbation(
             "crf38",

@@ -5,6 +5,7 @@ from __future__ import annotations
 import subprocess
 from pathlib import Path
 
+import numpy as np
 import pytest
 
 from outputs import media
@@ -157,3 +158,65 @@ def test_sha256(tmp_path):
     path = tmp_path / "f"
     path.write_bytes(b"abc")
     assert media.sha256(path).startswith("ba7816bf")
+
+
+class _Pipe:
+    """A stdin that has been closed by a dead ffmpeg."""
+
+    def write(self, data):
+        raise BrokenPipeError("pipe closed")
+
+    def close(self):
+        raise OSError("already closed")
+
+
+class _DeadFfmpeg:
+    """An ffmpeg process that complained and exited with an error."""
+
+    def __init__(self, *args, **kwargs):
+        self.stdin = _Pipe()
+        self.stderr = [b"Unknown encoder 'libx265'\n", b"Conversion failed!\n"]
+
+    def wait(self):
+        return 1
+
+    def poll(self):
+        return 1
+
+
+def _encoder(tmp_path):
+    settings = media.EncodeSettings("h264", "libx264", ())
+    encoder = media.FrameEncoder(tmp_path / "x.mp4", (4, 2), 30.0, settings)
+    encoder._reader.join(timeout=5)  # ffmpeg's complaints have been read
+    return encoder
+
+
+def test_an_encoder_that_cannot_start_ffmpeg_says_so(tmp_path, monkeypatch):
+    def missing(*args, **kwargs):
+        raise FileNotFoundError("no such file: ffmpeg")
+
+    monkeypatch.setattr(media.subprocess, "Popen", missing)
+    with pytest.raises(media.MediaError, match="Could not start ffmpeg: no such file"):
+        media.FrameEncoder(tmp_path / "x.mp4", (4, 2), 30.0, media.EncodeSettings("h264", "x", ()))
+
+
+def test_a_frame_written_to_a_dead_ffmpeg_reports_what_ffmpeg_said(tmp_path, monkeypatch):
+    monkeypatch.setattr(media.subprocess, "Popen", _DeadFfmpeg)
+    encoder = _encoder(tmp_path)
+    with pytest.raises(media.MediaError, match="ffmpeg stopped: Unknown encoder .* Conversion"):
+        encoder.write(np.zeros((2, 4, 3), dtype=np.uint8))
+    assert encoder.frames == 0
+
+
+def test_closing_an_encoder_whose_ffmpeg_failed_raises_its_message(tmp_path, monkeypatch):
+    monkeypatch.setattr(media.subprocess, "Popen", _DeadFfmpeg)
+    encoder = _encoder(tmp_path)
+    # The already-closed stdin is not the error; ffmpeg's exit status is.
+    with pytest.raises(media.MediaError, match="ffmpeg failed: .*Conversion failed!"):
+        encoder.close()
+
+
+def test_video_span_skips_packets_of_a_stream_with_no_time_base():
+    # Stream 1 has no "#tb" line: its ticks cannot be read as seconds.
+    unknown = FRAMECRC + "1,          0,          0,     1024,      300, 0x00000000\n"
+    assert media.parse_video_span(unknown) == pytest.approx((60793 - 59603) / 600)

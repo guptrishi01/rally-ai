@@ -14,6 +14,9 @@ honest thing to say is so, with the numbers. This module holds:
   measured, the tracker's own ball coverage on it. It is a JSON file
   (`REFERENCE_PATH`) a future retrain overwrites with its own training
   set's spread, so the flag always describes the model actually in use.
+* `crispness` / `sample_crispness` - how crisply moving things change
+  from one frame to the next (a slow shutter or motion blur smears them),
+  measured on short bursts of consecutive frames.
 * `compare` - how far a run's conditions sit outside the reference.
 
 How "far" is decided (see docs/ball-model-training.md for the measured
@@ -45,6 +48,7 @@ from collections.abc import Callable, Iterable, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 
+import cv2
 import numpy as np
 
 from . import video as video_stage
@@ -56,6 +60,16 @@ logger = logging.getLogger(__name__)
 
 REFERENCE_PATH = Path(__file__).resolve().parent / "models" / "ball_conditions_reference.json"
 REFERENCE_FORMAT = 1
+
+# The crispness measure itself. Fixed here, not configurable: a run is only
+# comparable with the reference if both were measured the same way.
+CRISPNESS_WIDTH = 960
+# A pixel whose brightness changed by more than this between two frames
+# (0-255) is "moving"; below it, sensor noise and compression dominate.
+CRISPNESS_MOTION_LEVEL = 12.0
+# A burst whose moving pixels are fewer than this share of all its pixel
+# pairs says nothing (nobody moved) and is skipped.
+CRISPNESS_MIN_MOVING = 1e-4
 
 
 def chromaticity(rgb: Sequence[float]) -> tuple[float, float, float]:
@@ -211,6 +225,151 @@ def sample_video(
     return samples, failed
 
 
+def _grey(image: np.ndarray) -> np.ndarray:
+    """One frame as float luminance at the crispness measure's width."""
+    grey = cv2.cvtColor(image, cv2.COLOR_RGB2GRAY) if image.ndim == 3 else image
+    if grey.shape[1] > CRISPNESS_WIDTH:
+        tall = max(1, round(grey.shape[0] * CRISPNESS_WIDTH / grey.shape[1]))
+        grey = cv2.resize(grey, (CRISPNESS_WIDTH, tall), interpolation=cv2.INTER_AREA)
+    return grey.astype(np.float32)
+
+
+def crispness(frames: Iterable[np.ndarray]) -> tuple[float | None, int]:
+    """How abruptly moving things change from one frame to the next.
+
+    For every pixel that moved between two consecutive frames (its
+    brightness changed by more than `CRISPNESS_MOTION_LEVEL`), the change
+    is compared with the change one frame earlier: the measure is the
+    energy of the second temporal difference over that of the first,
+
+        sum (d[t] - d[t-1])^2 / sum d[t]^2,   d[t] = frame[t] - frame[t-1],
+
+    taken over the moving pixels. A sharp picture of a fast ball or a
+    swinging arm changes abruptly - each frame shows it somewhere new, and
+    the change reverses from one frame to the next - so the ratio is high.
+    A smeared picture (a slow shutter, or frames blended together) spreads
+    each movement over several frames, the changes follow on from one
+    another, and the ratio falls. Brightness and contrast cancel out, so
+    a darker or flatter picture is not read as a softer one. Measured on
+    1 s bursts of the real recordings (2026-12-10): 0.93-2.44 on sharp
+    footage (day and night), 0.28-0.54 on the same bursts with three
+    consecutive frames blended (the robustness bench's `blur`).
+
+    Args:
+        frames: Consecutive (H, W, 3) RGB or (H, W) grey frames, in order.
+            Wider than `CRISPNESS_WIDTH` frames are reduced to it first.
+
+    Returns:
+        (crispness, moving pixels): the ratio, or None when fewer than
+        three frames came or too little moved (`CRISPNESS_MIN_MOVING`) to
+        say - nobody moved, not "sharp".
+    """
+    previous = change = None
+    num = den = 0.0
+    moving = pairs = 0
+    for image in frames:
+        grey = _grey(image)
+        if previous is not None:
+            if grey.shape != previous.shape:
+                raise ValueError("Frames of one burst must be the same size.")
+            step = grey - previous
+            if change is not None:
+                mask = np.abs(step) > CRISPNESS_MOTION_LEVEL
+                second = step[mask] - change[mask]
+                num += float(np.square(second).sum())
+                den += float(np.square(step[mask]).sum())
+                moving += int(mask.sum())
+                pairs += mask.size
+            change = step
+        previous = grey
+    if not pairs or moving < CRISPNESS_MIN_MOVING * pairs:
+        return None, moving
+    return num / den, moving
+
+
+@dataclass(frozen=True)
+class CrispnessReading:
+    """Crispness measured on several bursts of one recording.
+
+    Attributes:
+        values: One crispness per burst in which enough moved.
+        quiet: Starts of bursts in which too little moved to say.
+        failed: Starts of bursts that could not be decoded - reported,
+            never silently dropped.
+        seconds: Length of each burst.
+    """
+
+    values: tuple[float, ...]
+    quiet: tuple[float, ...] = ()
+    failed: tuple[float, ...] = ()
+    seconds: float = 1.0
+
+    @property
+    def median(self) -> float | None:
+        """The bursts' median crispness; None when no burst could say."""
+        return float(np.median(self.values)) if self.values else None
+
+    def to_dict(self) -> dict:
+        """Serialises to plain JSON-ready types.
+
+        Returns:
+            The median, the per-burst values and the bursts left out.
+        """
+        median = self.median
+        return {
+            "median": None if median is None else round(median, 4),
+            "values": [round(v, 4) for v in self.values],
+            "quiet": [round(t, 3) for t in self.quiet],
+            "failed": [round(t, 3) for t in self.failed],
+            "burst_seconds": self.seconds,
+        }
+
+
+def sample_crispness(
+    video: Path | str,
+    starts: Iterable[float],
+    seconds: float = 1.0,
+    config: VideoConfig | None = None,
+    reader: Callable[[Path, float, float], Iterable[np.ndarray]] | None = None,
+) -> CrispnessReading:
+    """Measures crispness on short bursts of consecutive frames.
+
+    Args:
+        video: The recording.
+        starts: Where each burst begins, seconds on its clock.
+        seconds: Each burst's length.
+        config: Decode settings.
+        reader: (video, start, end) -> the burst's frames in order;
+            `video.iter_frames` at `CRISPNESS_WIDTH` by default. Tests
+            inject one.
+
+    Returns:
+        The reading.
+    """
+
+    def decode(path: Path, start: float, end: float) -> Iterable[np.ndarray]:
+        """Streams a burst with the real decoder, reduced while decoding."""
+        for frame in video_stage.iter_frames(
+            path, start=start, end=end, width=CRISPNESS_WIDTH, config=config
+        ):
+            yield frame.image
+
+    read = reader or decode
+    values, quiet, failed = [], [], []
+    for start in starts:
+        try:
+            value, _ = crispness(read(Path(video), float(start), float(start) + seconds))
+        except video_stage.VideoError as error:
+            logger.warning("No frames for a crispness burst at %.1fs: %s", start, error)
+            failed.append(float(start))
+            continue
+        if value is None:
+            quiet.append(float(start))
+        else:
+            values.append(value)
+    return CrispnessReading(tuple(values), tuple(quiet), tuple(failed), float(seconds))
+
+
 @dataclass(frozen=True)
 class Spread:
     """How one measured value varied across a recording.
@@ -305,6 +464,8 @@ class ConditionsReference:
             (`rally_coverage`, `rally_mean_confidence`, where and how they
             were measured), or None when not measured.
         extra: Anything else a retrain wants to keep (e.g. its dataset).
+        crispness: Spread of `crispness` over bursts of the footage, or
+            None when not measured (smeared footage is then not flagged).
     """
 
     video: dict
@@ -320,6 +481,7 @@ class ConditionsReference:
     chroma_distance: Spread
     tracking: dict | None = None
     extra: dict = field(default_factory=dict)
+    crispness: Spread | None = None
 
     def to_dict(self) -> dict:
         """Serialises to plain JSON-ready types.
@@ -342,6 +504,7 @@ class ConditionsReference:
             "chroma_distance": self.chroma_distance.to_dict(),
             "tracking": self.tracking,
             "extra": dict(self.extra),
+            "crispness": None if self.crispness is None else self.crispness.to_dict(),
         }
 
     @classmethod
@@ -374,6 +537,7 @@ class ConditionsReference:
             chroma_distance=Spread.from_dict(data["chroma_distance"]),
             tracking=data.get("tracking"),
             extra=dict(data.get("extra") or {}),
+            crispness=Spread.from_dict(data["crispness"]) if data.get("crispness") else None,
         )
 
     def save(self, path: Path | str = REFERENCE_PATH) -> Path:
@@ -401,6 +565,7 @@ def build_reference(
     failed_samples: int = 0,
     tracking: dict | None = None,
     extra: dict | None = None,
+    crispness: Sequence[float] | None = None,
 ) -> ConditionsReference:
     """Summarises samples into a reference.
 
@@ -413,6 +578,7 @@ def build_reference(
         failed_samples: Moments that could not be decoded.
         tracking: The tracker's ball measures on it, if measured.
         extra: Anything else to keep.
+        crispness: Per-burst `crispness` values measured on it, if any.
 
     Returns:
         The reference.
@@ -439,6 +605,7 @@ def build_reference(
         chroma_distance=Spread.of(np.linalg.norm(chromas - centre, axis=1)),
         tracking=tracking,
         extra=dict(extra or {}),
+        crispness=Spread.of(crispness) if crispness else None,
     )
 
 
@@ -506,6 +673,7 @@ def compare(
     config: RetrainingConfig | None = None,
     image_size: tuple[int, int] | None = None,
     fps: float | None = None,
+    crispness: float | None = None,
 ) -> ConditionsCheck:
     """Says how a run's court looks against the reference footage.
 
@@ -524,6 +692,12 @@ def compare(
             names its own (`video["nominal_fps"]`), a much lower rate is
             flagged: the bench's 30 fps copy lost both serves and split
             a rally into two points.
+        crispness: The run's median `crispness`. When given, and the
+            reference has its own measured spread, footage below
+            `RetrainingConfig.min_crispness_ratio` of the reference's
+            median is flagged as smeared: the bench's three-frame blend
+            found 2 of 13 and 5 of 17 shots at the right moment, and
+            nothing else said why.
 
     Returns:
         The check. Without a scene or a reference nothing is compared and
@@ -583,6 +757,23 @@ def compare(
                 "ball detector was tuned on - a fast ball moves further between frames, and "
                 "short flights such as a serve can be missed"
             )
+    if crispness is not None:
+        measures["crispness"] = round(float(crispness), 3)
+        spread = reference.crispness
+        measures["crispness_compared"] = spread is not None
+        if spread is not None:
+            floor = config.min_crispness_ratio * spread.p50
+            measures["reference_crispness_median"] = spread.p50
+            measures["crispness_below"] = round(floor, 3)
+            if crispness < floor:
+                found.append(
+                    f"moving things smeared from frame to frame, unlike the footage the ball "
+                    f"detector was tuned on: crispness {crispness:.2f} against a median of "
+                    f"{spread.p50:.2f} on the reference recording ({crispness / spread.p50:.0%}) "
+                    "- a slow shutter (low light or an exposure setting) or blur added by the "
+                    "phone or an edit; the ball turns into a faint streak, so hits are timed "
+                    "late or missed (more light or a faster shutter helps more than retraining)"
+                )
     if distance > bounds["chroma_above"]:
         rgb = ", ".join(f"{v:.0f}" for v in scene.court_rgb)
         ref = ", ".join(f"{v:.0f}" for v in reference.court_rgb)

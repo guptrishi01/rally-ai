@@ -632,3 +632,36 @@ def test_setup_advice_names_bowed_lines():
     assert any("curve away from the fitted court by up to 12 px" in c for c in bowed.consequences)
     straight = calibrate.setup_advice(replace(_quality(66.0), line_bow_px=1.0))
     assert not any("curve away" in c for c in straight.consequences)
+
+
+# --------------------------------------------------------------------------
+# The final fit is checked for a camera behind the court, as the search was
+# --------------------------------------------------------------------------
+
+
+def test_a_final_fit_whose_camera_is_elsewhere_abstains_with_the_reason(monkeypatch):
+    image = render_court(make_camera())
+    monkeypatch.setattr(court, "camera_problem", lambda *args: "Not this court.")
+
+    result = calibrate.calibrate_frame(image, TrackerConfig())
+
+    assert not result.ok and result.reason == "Not this court."
+    assert result.quality is not None and result.detection is not None
+
+
+def test_a_final_fit_no_real_lens_could_make_abstains_unless_the_check_is_off(monkeypatch):
+    image = render_court(make_camera())
+    real = court.plausible_camera
+
+    def refuse_the_final_fit(homographies, *args):
+        # The search's thousands of candidates are judged as usual; the one
+        # final fit is refused.
+        return real(homographies, *args) & (len(homographies) > 1)
+
+    monkeypatch.setattr(court, "plausible_camera", refuse_the_final_fit)
+
+    result = calibrate.calibrate_frame(image, TrackerConfig())
+    assert not result.ok and "no real lens could be" in result.reason
+
+    off = TrackerConfig(court=replace(TrackerConfig().court, camera=court.CameraBounds(False)))
+    assert calibrate.calibrate_frame(image, off).ok

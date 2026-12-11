@@ -456,7 +456,7 @@ def _discrepancies(result: View, target_sets: list, target: dict | None) -> list
             if game.winner is None:
                 unknown = sum(p.point_won is None for p in game.points)
                 why = (
-                    f"{unknown} of its points have no winner yet"
+                    f"{unknown} of its points {'has' if unknown == 1 else 'have'} no winner yet"
                     if unknown
                     else "its points do not finish a game by the rules (one may be "
                     "missing from the recording, or a stray one included)"
@@ -471,7 +471,8 @@ def _discrepancies(result: View, target_sets: list, target: dict | None) -> list
                         "games": [game.game_number],
                         "message": (
                             f"{_where(game)} ({_points_text(game)}, {len(game.points)} "
-                            f"points) is unfinished: {why}."
+                            f"point{'' if len(game.points) == 1 else 's'}) is unfinished: "
+                            f"{why}."
                         ),
                         "suggestion": suggestions.get(game.first),
                     }
@@ -800,17 +801,23 @@ def summary_notes(record: MatchRecord) -> list[str]:
     mixed = sum(g.server == "mixed" and not g.tiebreak for g in games)
     unfinished = [d for d in current.discrepancies if d["kind"] == UNFINISHED_GAME]
     target = current.target
-    score = ""
+    # A set with no games exists only because the score names it (sets cut
+    # by the rules are never empty); the recording never reached it, so it
+    # is not counted as found and its 0-0 is not shown as a tally.
+    played = [s for s in current.sets if s.games]
+    score = expected = ""
     if target:
         named = "the score you entered" if target["source"] == "entered" else "the Sets sheet"
         score = " against " + named + " (" + ", ".join(
             f"{s['games_won']}-{s['games_lost']}" for s in target["sets"]
         ) + ")"
+        if len(played) < len(current.sets):
+            expected = f" ({named} has {len(target['sets'])})"
     notes = [
-        f"Games come from changes of server: {len(games)} game(s) in {len(current.sets)} "
-        f"set(s), {mixed} served by both players. Set tallies, counting only the games "
-        "whose points finish them with the winners as reconstructed (unreviewed): "
-        + ", ".join(f"{s.counted[0]}-{s.counted[1]}" for s in current.sets)
+        f"Games come from changes of server: {len(games)} game(s) in {len(played)} "
+        f"set(s){expected}, {mixed} served by both players. Set tallies, counting only the "
+        "games whose points finish them with the winners as reconstructed (unreviewed): "
+        + ", ".join(f"{s.counted[0]}-{s.counted[1]}" for s in played)
         + score
         + ". The \"Games & sets\" step in review must be cleared before finalize."
     ]

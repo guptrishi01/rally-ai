@@ -456,6 +456,10 @@ class ChunkResult:
             start rather than the one carried from before.
         alignment_px: (calibration in use, re-calibration) line alignment
             when a re-calibration was judged; None otherwise.
+        jump_px: How far a re-calibration refused as a different court
+            placement put the court from the calibration in use
+            (`PipelineConfig.max_recalibrate_jump`); None otherwise, and
+            for checkpoints written before such refusals existed.
         decoded_frames: Frames of its stretch that decoding produced.
         expected_frames: Frames of its stretch the timestamp index lists.
         decode_holes: (first, last, frames) for each run of listed frames
@@ -492,6 +496,7 @@ class ChunkResult:
     calibration: Any = None
     recalibrated: bool = False
     alignment_px: tuple[float | None, float | None] | None = None
+    jump_px: float | None = None
     decoded_frames: int | None = None
     expected_frames: int | None = None
     decode_holes: tuple[tuple[float, float, int], ...] = ()

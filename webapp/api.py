@@ -13,14 +13,17 @@ any needs_review=True point, exactly as before.
 
 from __future__ import annotations
 
+import hashlib
+import json
 import logging
 import sqlite3
 import threading
 from dataclasses import asdict
 from datetime import date as dates
 from pathlib import Path
+from urllib.parse import quote
 
-from flask import Blueprint, Flask, jsonify, request, send_from_directory
+from flask import Blueprint, Flask, jsonify, request, send_file, send_from_directory
 from werkzeug.utils import secure_filename
 
 from ai.config import AICoachConfig
@@ -45,19 +48,22 @@ from stats.queries import (
 from swingvision_import import corrections, footage, games_review
 from swingvision_import.config import ImportConfig
 from swingvision_import.db import get_connection
-from swingvision_import.parse import SwingVisionParser
+from swingvision_import.load import EmptyReconstructionError
+from swingvision_import.parse import SwingVisionParser, UnreadableExportError
 from swingvision_import.pipeline import SwingVisionImportPipeline
 from swingvision_import.records import MatchRecord, parse_footage_rally_count
 from swingvision_import.review import (
     ReviewInProgressError,
     find_loaded_pending,
     load_pending,
+    pending_lock,
+    save_pending,
     slugify_filename,
     unresolved_flags,
 )
-from tracking.rules import parse_score
+from swingvision_import.sources import source_names
 
-from .companion import register_companion_routes
+from .companion import is_loopback, laptop_only, register_companion_routes
 from .config import WebAppConfig
 from .integrity import (
     CHUNK_SHA256_HEADER,
@@ -70,19 +76,30 @@ from .integrity import (
     write_manifest,
 )
 from .jobs import JobRegistry
+from .match_video import NO_VIDEO_UPLOADED, VIDEO_TYPES, tracked_video
+from .match_video import media_folder as _media_folder
 from .output_routes import register_output_routes
-from .pairing import PairingStore
+from .pairing import PairingLocked, PairingStore
 from .submissions import (
+    InsufficientSpace,
     IntegrityMismatch,
     Submission,
     SubmissionConflict,
     SubmissionError,
     SubmissionStore,
     assembled_uploads,
+    check_final_score,
     parse_content_range,
     validate_metadata,
 )
-from .tracking_jobs import Launcher, TrackingJobConflict, TrackingJobError, TrackingJobs
+from .tracking_jobs import (
+    JOURNAL_FIELDS,
+    Launcher,
+    TrackingJobConflict,
+    TrackingJobError,
+    TrackingJobs,
+    clean_journal,
+)
 from .uploads import (
     match_slug,
     pair_uploads,
@@ -206,23 +223,62 @@ def _validate_match_fields(fields) -> tuple[str, str, str]:
     return date, opponent, result
 
 
-def _media_folder(record: MatchRecord) -> str:
-    """The media subdirectory a staged match's footage lives in.
+STAGING_OS_ERROR = (
+    "The laptop could not read or write one of this match's files - another upload of "
+    "the same match may have been using them. Nothing was staged; try again in a minute."
+)
 
-    Keyed on the staged file's stem, so a second match against the same
-    opponent on the same day ("..._2.json") keeps its own footage. For the
-    first match the stem equals the old "<date>_<opponent>" name, so
-    footage uploaded before this rule is still found.
+
+def _staging_failure_reason(exc: BaseException) -> str:
+    """The sentence a failed staging shows the uploader and stores.
+
+    An operating-system error's own text ("[Errno 13] Permission denied:
+    'C:\\Users\\...'") names a laptop path and means nothing on a phone,
+    so it is replaced by a plain sentence; the full error is still
+    logged. Any other error's message is already written for a person.
 
     Args:
-        record: The staged record.
+        exc: The exception staging raised.
 
     Returns:
-        The folder name under media_dir.
+        A plain-English reason that names no path for an OSError, else the
+        exception's own message (or its class name when it has none).
     """
-    if record.pending_name:
-        return slugify_filename(Path(record.pending_name).stem)
-    return match_slug(record.date, record.opponent)
+    if isinstance(exc, OSError):
+        return STAGING_OS_ERROR
+    return str(exc) or exc.__class__.__name__
+
+
+def _remove_new_files(
+    new_exports: list[Path], match_media: Path, media_before: set[Path], *, remove_dir: bool
+) -> None:
+    """Removes what a failed staging wrote, and nothing else.
+
+    Best effort: a file that cannot be removed is logged, never raised, so
+    the caller's own error (the one the uploader needs to see) still wins.
+
+    Args:
+        new_exports: Export copies this staging saved that did not exist
+            before it.
+        match_media: The match's media folder.
+        media_before: The files that folder held before this staging.
+        remove_dir: True if this staging created the folder, so it goes
+            too once empty.
+    """
+    leftovers = list(new_exports)
+    if match_media.is_dir():
+        leftovers += [path for path in match_media.iterdir() if path not in media_before]
+    for path in leftovers:
+        try:
+            path.unlink(missing_ok=True)
+        except OSError as exc:
+            logger.warning("Could not remove %s after a failed import: %s", path, exc)
+    if remove_dir:
+        try:
+            match_media.rmdir()
+        except OSError:
+            # Absent, or something else is in it: leave it be either way.
+            pass
 
 
 def _strict_int(body: dict, field: str) -> int:
@@ -325,6 +381,54 @@ _TRACK_EXTRA_FIELDS = (
 )
 
 
+# The ball detectors the tracking form and the laptop's Start button may ask
+# for, and the track_match.py arguments each one means. Anything else is
+# refused: the value becomes a command-line argument. "default" passes
+# nothing, so it is always whatever scripts/track_match.py's own default is
+# (6.4.0 on: ball-heatmap-v2 with classic).
+TRACK_DETECTORS: dict[str, tuple[str, ...]] = {
+    "default": (),
+    "classic": ("--ball-detector=classic",),
+}
+
+
+def _detector_args(value: object) -> list[str]:
+    """The track_match.py arguments for a ball-detector choice.
+
+    Args:
+        value: The submitted choice; missing or blank means the default.
+
+    Returns:
+        The arguments to append.
+
+    Raises:
+        ValueError: With a sentence for the user, for anything not in
+            TRACK_DETECTORS.
+    """
+    if value in (None, ""):
+        return []
+    if not isinstance(value, str) or value not in TRACK_DETECTORS:
+        raise ValueError(
+            "Unknown ball detector - choose one of: " + ", ".join(TRACK_DETECTORS) + "."
+        )
+    return list(TRACK_DETECTORS[value])
+
+
+def _wants_tracking(metadata: dict) -> bool:
+    """Whether a phone's metadata carries the tracker's answers.
+
+    The phone sends them only for a video with no export, so their
+    presence means "track this" and they are checked at once.
+
+    Args:
+        metadata: validate_metadata's result.
+
+    Returns:
+        True when the player's name or starting end was given.
+    """
+    return bool(metadata.get("host_name") or metadata.get("host_starts"))
+
+
 def _parse_track_fields(form) -> dict:
     """Validates the "no export - track the video" intake answers.
 
@@ -338,8 +442,13 @@ def _parse_track_fields(form) -> dict:
     Returns:
         date, opponent, result, host, guest, host_starts, host_hand,
         guest_hand, first_server_by_set (or None), score (the final
-        score as typed, "" when not given), no_ad, and `extra`: the
-        optional intake fields the tracker CLI accepts.
+        score as typed, "" when not given), no_ad, `extra`: the
+        optional intake fields the tracker CLI accepts,
+        `detector_args`: the ball-detector choice as CLI arguments
+        (TRACK_DETECTORS; none for the default), and `journal`: pros, cons
+        and notes with text - never passed to the tracker (it has no
+        options for them), kept with the job and written onto the staged
+        match instead.
 
     Raises:
         ValueError: With a sentence for the user, on any bad answer.
@@ -375,7 +484,7 @@ def _parse_track_fields(form) -> dict:
         raise ValueError("Who served first must be me or opponent.")
     score = (form.get("final_score") or "").strip()
     try:
-        parse_score(score)
+        check_final_score(score, result)
     except ValueError as exc:
         raise ValueError(f"Final score: {exc}") from exc
     overrides = _parse_match_overrides(form)
@@ -389,8 +498,11 @@ def _parse_track_fields(form) -> dict:
         **hands,
         "first_server_by_set": first_server_by_set,
         "score": score,
-        "no_ad": form.get("no_ad") in ("on", "true", "1"),
+        # A phone's metadata carries the box as a JSON true; the form as "on".
+        "no_ad": str(form.get("no_ad") or "").lower() in ("on", "true", "1"),
         "extra": {k: overrides[k] for k in _TRACK_EXTRA_FIELDS if k in overrides},
+        "detector_args": _detector_args(form.get("ball_detector")),
+        "journal": clean_journal({k: overrides.get(k) for k in JOURNAL_FIELDS}),
     }
 
 
@@ -429,6 +541,7 @@ def _track_argv(video: Path, fields: dict, pending_dir: Path) -> list[str]:
         argv.append(f"--score={fields['score']}")
     if fields.get("no_ad"):
         argv.append("--no-ad")
+    argv.extend(fields.get("detector_args") or [])
     return argv
 
 
@@ -584,30 +697,91 @@ def create_api_blueprint(
         )
         return jsonify(asdict(feedback))
 
-    @api.get("/matches/<int:match_id>/media")
-    def media(match_id: int):
+    def _match_footage(match_id: int):
+        """Film Review's footage for one finalized match, or why there is none.
+
+        A tracked match plays exactly the recording its staged record names
+        (`match_video.tracked_video`): (a) a phone upload and (b) the track
+        form save it in a media folder every same-day match against that
+        opponent shares, and (c) `track_match.py` leaves it where it was, so
+        listing the folder would show another match's video in the first
+        cases and nothing in the last. Any other match lists its own media
+        folder, as before.
+
+        Args:
+            match_id: The match row's id.
+
+        Returns:
+            None for an unknown match, else (videos, reason, tracked file):
+            the URLs to play, a sentence when there are none, and the
+            tracked recording's path when it is one.
+        """
         connection = _connection()
         try:
             try:
                 stats = match_stats(connection, match_id)
             except ValueError:
-                return jsonify({"error": "Match not found."}), 404
+                return None
         finally:
             connection.close()
 
         staged = find_loaded_pending(match_id, import_config.pending_dir)
+        if staged is not None and staged.tracking:
+            path, reason = tracked_video(staged, webapp_config.media_dir)
+            if path is None:
+                return [], reason, None
+            media_root = webapp_config.media_dir.resolve()
+            resolved = path.resolve()
+            if media_root in resolved.parents:
+                url = "/media/" + quote(resolved.relative_to(media_root).as_posix())
+            else:
+                url = f"/api/matches/{match_id}/video"
+            return [url], None, path
         folder = (
             _media_folder(staged) if staged is not None else match_slug(stats.date, stats.opponent)
         )
         match_dir = webapp_config.media_dir / folder
-        if not match_dir.is_dir():
-            return jsonify({"videos": []})
-        videos = sorted(
-            f"/media/{match_dir.name}/{path.name}"
-            for path in match_dir.iterdir()
-            if path.is_file()
+        videos = (
+            sorted(
+                f"/media/{match_dir.name}/{path.name}"
+                for path in match_dir.iterdir()
+                if path.is_file()
+            )
+            if match_dir.is_dir()
+            else []
         )
-        return jsonify({"videos": videos})
+        return videos, (None if videos else NO_VIDEO_UPLOADED), None
+
+    @api.get("/matches/<int:match_id>/media")
+    def media(match_id: int):
+        """The match's footage URLs, with a reason when there are none."""
+        found = _match_footage(match_id)
+        if found is None:
+            return jsonify({"error": "Match not found."}), 404
+        videos, reason, _ = found
+        return jsonify({"videos": videos, "reason": reason})
+
+    @api.get("/matches/<int:match_id>/video")
+    def tracked_match_video(match_id: int):
+        """Streams a tracked match's own recording, wherever it was tracked from.
+
+        The file is the one the match's staged record names, never a path
+        from the request, and only a video file (`match_video.VIDEO_TYPES`).
+        Range requests are honoured so the player can seek a multi-GB file
+        without the server reading it whole.
+        """
+        found = _match_footage(match_id)
+        if found is None:
+            return jsonify({"error": "Match not found."}), 404
+        _, reason, path = found
+        if path is None:
+            return jsonify({"error": reason or "This match has no tracked recording."}), 404
+        return send_file(
+            path,
+            mimetype=VIDEO_TYPES[path.suffix.lower()],
+            conditional=True,
+            max_age=0,
+        )
 
     @api.get("/shots/embeddings")
     def shot_embeddings():
@@ -681,6 +855,72 @@ def create_api_blueprint(
             return jsonify({"error": "Match not found."}), 404
         return jsonify(found.to_dict())
 
+    def _review_summary(record) -> dict[str, object]:
+        """What a staged match still needs, read from its pending record.
+
+        Shared by staging and by a repeated /complete, so both answer with
+        the same flags and import notes. Read from the record as it is now,
+        so a retry after some review shows what is still open.
+
+        Args:
+            record: The staged MatchRecord.
+
+        Returns:
+            date, opponent, flags, games_remaining and import_notes.
+        """
+        return {
+            "date": record.date,
+            "opponent": record.opponent,
+            "flags": unresolved_flags(record),
+            "games_remaining": len(games_review.unresolved(record)),
+            "import_notes": record.import_notes,
+        }
+
+    def _save_and_ingest(pairing, date, opponent, folder, fields, ingest_kwargs) -> Path:
+        """Saves one pairing's exports and footage, then stages the match.
+
+        _stage_match's writing half, kept apart so it can undo exactly
+        this when staging fails.
+
+        Args:
+            pairing: The result of pair_uploads.
+            date: The validated match date.
+            opponent: The validated opponent.
+            folder: The match's media folder (the staged file's stem).
+            fields: The intake fields, for the optional per-set first server
+                and tracked identity.
+            ingest_kwargs: The rest of ingest()'s keyword arguments.
+
+        Returns:
+            The staged JSON's path.
+        """
+        xlsx_paths = [
+            save_uploaded_xlsx(
+                part.xlsx, date=date, opponent=opponent, uploads_dir=webapp_config.uploads_dir
+            )
+            for part in pairing.parts
+        ]
+        save_paired_videos(
+            pairing,
+            date=date,
+            opponent=opponent,
+            media_dir=webapp_config.media_dir,
+            folder=folder,
+        )
+        ingest_kwargs = dict(
+            ingest_kwargs,
+            first_server_by_set=_parse_first_server_by_set(fields),
+            tracked_identity=fields.get("tracked_identity") or None,
+        )
+        # Two or more exports are one interrupted recording, not two
+        # matches: merged into a single continuous reconstruction so a
+        # set spanning the file boundary gets one correct score.
+        return (
+            pipeline.ingest_multi_part(xlsx_paths, **ingest_kwargs)
+            if pairing.is_multi_part
+            else pipeline.ingest(xlsx_paths[0], **ingest_kwargs)
+        )
+
     def _stage_match(xlsx_files, video_files, fields) -> tuple[Path, dict]:
         """Saves uploaded files, stages the match, and archives the exports.
 
@@ -704,8 +944,15 @@ def create_api_blueprint(
         Raises:
             ReviewInProgressError: If this would overwrite a match that is
                 under review or already loaded - checked before any write.
+            UnreadableExportError: (a ValueError) If an export is not a
+                SwingVision .xlsx at all; its message names the file as the
+                uploader named it, not the saved copy.
             ValueError: If a field is invalid or the export can't be parsed
                 or reconstructed; each caller decides what to answer.
+
+        Nothing is left behind by a refusal: the export copies and footage
+        this call saved are removed again if staging fails, so a wrong file
+        picked at the court leaves no orphans in uploads or media.
         """
         # Parsed before anything is written: a bad answer is a form error,
         # and rejecting it after the uploads were saved would leave files
@@ -716,7 +963,7 @@ def create_api_blueprint(
         final_score = (fields.get("final_score") or "").strip() or None
         if final_score is not None:
             try:
-                parse_score(final_score)
+                check_final_score(final_score, result)
             except ValueError as exc:
                 raise ValueError(f"Final score: {exc}") from exc
 
@@ -741,39 +988,49 @@ def create_api_blueprint(
         pipeline.guard_overwrite(probe, replace_reviewed)
         folder = Path(pending_name).stem
 
-        xlsx_paths = [
-            save_uploaded_xlsx(
-                part.xlsx, date=date, opponent=opponent, uploads_dir=webapp_config.uploads_dir
+        # What existed before this call, so a refusal removes only what it
+        # wrote itself - never footage or an export someone saved earlier.
+        planned_xlsx = [webapp_config.uploads_dir / name for name in upload_names]
+        xlsx_existed = {path for path in planned_xlsx if path.exists()}
+        match_media = webapp_config.media_dir / slugify_filename(folder)
+        media_existed = match_media.is_dir()
+        media_before = set(match_media.iterdir()) if media_existed else set()
+        # The saved copy's name -> the name the uploader picked, so an
+        # unreadable export is named the way they will recognise it.
+        original_names = {
+            path.name: part.xlsx.filename or path.name
+            for path, part in zip(planned_xlsx, pairing.parts)
+        }
+        try:
+            json_path = _save_and_ingest(
+                pairing,
+                date,
+                opponent,
+                folder,
+                fields,
+                {
+                    "date": date,
+                    "opponent": opponent,
+                    "result": result,
+                    "pending_name": pending_name,
+                    "replace_reviewed": replace_reviewed,
+                    "final_score": final_score,
+                    **overrides,
+                },
             )
-            for part in pairing.parts
-        ]
-        save_paired_videos(
-            pairing,
-            date=date,
-            opponent=opponent,
-            media_dir=webapp_config.media_dir,
-            folder=folder,
-        )
+        except BaseException as exc:
+            _remove_new_files(
+                [path for path in planned_xlsx if path not in xlsx_existed],
+                match_media,
+                media_before,
+                remove_dir=not media_existed,
+            )
+            if isinstance(exc, UnreadableExportError):
+                raise UnreadableExportError(
+                    original_names.get(exc.source, exc.source), exc.reason
+                ) from exc
+            raise
 
-        ingest_kwargs = dict(
-            date=date,
-            opponent=opponent,
-            result=result,
-            pending_name=pending_name,
-            replace_reviewed=replace_reviewed,
-            first_server_by_set=_parse_first_server_by_set(fields),
-            tracked_identity=fields.get("tracked_identity") or None,
-            final_score=final_score,
-            **overrides,
-        )
-        # Two or more exports are one interrupted recording, not two
-        # matches: merged into a single continuous reconstruction so a
-        # set spanning the file boundary gets one correct score.
-        json_path = (
-            pipeline.ingest_multi_part(xlsx_paths, **ingest_kwargs)
-            if pairing.is_multi_part
-            else pipeline.ingest(xlsx_paths[0], **ingest_kwargs)
-        )
 
         # Staging succeeded, so the loose .xlsx copies in data/uploads/ have
         # done their job: pack them into one zip (measured ~40% smaller) and
@@ -791,11 +1048,7 @@ def create_api_blueprint(
         return json_path, {
             "json_filename": json_path.name,
             "staged_label": staged_label,
-            "date": record.date,
-            "opponent": record.opponent,
-            "flags": unresolved_flags(record),
-            "games_remaining": len(games_review.unresolved(record)),
-            "import_notes": record.import_notes,
+            **_review_summary(record),
             "parts": [
                 {
                     "index": part.index,
@@ -821,15 +1074,218 @@ def create_api_blueprint(
             return jsonify({"error": "Please choose at least one SwingVision .xlsx export."}), 400
 
         video_files = [f for f in request.files.getlist("video_files") if f and f.filename]
+        # The same per-match rule as the phone's /complete: a phone upload
+        # of this match staging now writes the same files.
+        target = _staging_target(request.form)
+        if not _claim_target(target):
+            return _staging_in_progress_response(same_submission=False)
         try:
             _, payload = _stage_match(xlsx_files, video_files, request.form)
         except ReviewInProgressError as exc:
             return jsonify({"error": str(exc), "review_in_progress": True}), 409
+        except UnreadableExportError as exc:
+            # "export": "unreadable" tells a client that sending the same
+            # file again cannot help - another export has to be picked.
+            return jsonify({"error": str(exc), "export": "unreadable"}), 400
         except ValueError as exc:
             return jsonify({"error": str(exc)}), 400
+        finally:
+            _release_target(target)
         return jsonify(payload)
 
     # --- No export: track the video -------------------------------------
+
+    class _TrackRefused(Exception):
+        """A tracking registration refused before or while saving footage.
+
+        Attributes:
+            status: The HTTP status to answer with.
+            body: The JSON body (always has "error").
+        """
+
+        def __init__(self, status: int, message: str, **extra):
+            super().__init__(message)
+            self.status = status
+            self.body = {"error": message, **extra}
+
+    def _register_tracking(videos, fields: dict, *, start_now: bool,
+                           prepared_by: str | None = None) -> tuple[dict, list[Path]]:
+        """Saves one video and registers it with the tracking job store.
+
+        The one path from footage to a tracking job, shared by the
+        dashboard's "No export - track the video" form (which starts at
+        once) and a phone submission with a video and no export (which is
+        only prepared, and waits for Start on the laptop).
+
+        Args:
+            videos: Exactly one uploaded video (FileStorage, or the phone's
+                VerifiedUpload, whose save() checks the copy's SHA-256).
+            fields: `_parse_track_fields`'s result, already validated.
+            start_now: Launch the tracker now (the dashboard) or only
+                prepare the job (the phone).
+            prepared_by: Recorded on a prepared job ("phone").
+
+        Returns:
+            (the job's status, the saved footage paths).
+
+        Raises:
+            _TrackRefused: When the video is already staged or registered,
+                another video holds the same predicted staged name, or
+                another match is being tracked - before anything is
+                written, except for a launch race, whose copy is removed.
+        """
+        filename = secure_filename(videos[0].filename)
+        if not filename:
+            raise _TrackRefused(400, "That video's filename has nothing usable in it.")
+
+        destination = (
+            webapp_config.media_dir / match_slug(fields["date"], fields["opponent"]) / filename
+        )
+        # Imported here rather than at the top: it brings in OpenCV, which
+        # the server otherwise never loads.
+        from tracking.pipeline import TrackerPipeline
+
+        staged = TrackerPipeline(import_config=import_config).staged_path(
+            destination, date=fields["date"], opponent=fields["opponent"], result=fields["result"]
+        )
+        if staged.exists():
+            raise _TrackRefused(
+                409,
+                f"This video is already staged as {staged.name}. Open it from "
+                "'Staged, not yet loaded' to review it.",
+                json_filename=staged.name,
+            )
+        # Checked before the upload is written, so a refusal costs nothing.
+        current = tracking_jobs.status(staged.name)
+        if current is not None and current.get("video") not in (None, filename):
+            # Another match against this opponent that day, registered but
+            # not staged yet, so both predict the same staged name: going on
+            # would replace that job (and, from the form, track this video
+            # under that match's name).
+            raise _TrackRefused(
+                409,
+                f"Another video against {fields['opponent']} that day ({current['video']}) is "
+                "registered for tracking and not staged yet, and the two would be staged under "
+                "one name. Track this one once that one is staged, or dismiss that one under "
+                "Tracking on the Overview first.",
+                json_filename=staged.name,
+            )
+        if not start_now and current is not None:
+            raise _TrackRefused(
+                409,
+                "This video is already waiting to be tracked, or has been tracked, on the "
+                "laptop - see Tracking on the Overview.",
+                json_filename=staged.name,
+            )
+        if start_now and current is not None and current["state"] == "ready":
+            # Sent from the phone and waiting: its copy is verified against
+            # the phone's SHA-256 and its journal is kept with the job.
+            # Saving this upload over it (same folder and name) and starting
+            # afresh would replace both.
+            raise _TrackRefused(
+                409,
+                "This video is already waiting to be tracked on the laptop - press Start tracking "
+                "on its card under Tracking on the Overview.",
+                json_filename=staged.name,
+            )
+        if start_now and tracking_jobs.running():
+            message = (
+                "This match is already being tracked."
+                if current is not None and current["alive"]
+                else "Another match is being tracked right now. Tracking holds about 730 MB "
+                "of memory and every core it can get for hours, so one runs at a time - "
+                "start this one when that finishes."
+            )
+            raise _TrackRefused(409, message)
+
+        # The staged file's own folder, as an import's footage is saved: a
+        # second match against that opponent that day ("..._2.json") then
+        # keeps its video and manifest apart from the first match's.
+        saved = save_uploaded_videos(
+            videos,
+            date=fields["date"],
+            opponent=fields["opponent"],
+            media_dir=webapp_config.media_dir,
+            folder=staged.stem,
+        )
+        try:
+            if start_now:
+                status = tracking_jobs.start(
+                    staged.name,
+                    _track_argv(saved[0], fields, import_config.pending_dir),
+                    date=fields["date"],
+                    opponent=fields["opponent"],
+                    video=saved[0].name,
+                    journal=fields.get("journal"),
+                )
+            else:
+                # The detector is chosen when the laptop presses Start.
+                status = tracking_jobs.prepare(
+                    staged.name,
+                    _track_argv(
+                        saved[0], {**fields, "detector_args": []}, import_config.pending_dir
+                    ),
+                    date=fields["date"],
+                    opponent=fields["opponent"],
+                    video=saved[0].name,
+                    prepared_by=prepared_by,
+                    journal=fields.get("journal"),
+                )
+        except TrackingJobConflict as exc:  # another request got there meanwhile
+            # Not left behind: nothing will ever track this copy.
+            for path in saved:
+                path.unlink(missing_ok=True)
+            raise _TrackRefused(409, str(exc)) from exc
+        return status, saved
+
+    def _carry_journal(json_filename: str) -> None:
+        """Writes a tracking job's pros, cons and notes onto its staged match.
+
+        Typed with the video (on the phone or the dashboard's track form),
+        they are kept with the job because the tracker's command line has
+        no options for them. Once the tracker has staged the match they are
+        written into the staged JSON, and finalize puts them on the match
+        row as it does for an imported match. Only a field the staged match
+        leaves empty is filled - text typed there since is never replaced -
+        and a match already loaded is left alone (its Journal is the place
+        then). Run whenever the web app looks at a staged job and before
+        finalize, so a re-stage (`--restage` writes the file afresh) gets
+        them back. Under the file's pending lock and saved atomically, like
+        every other write to a staged match.
+
+        Args:
+            json_filename: The job's staged JSON filename.
+        """
+        journal = tracking_jobs.journal(json_filename)
+        if not journal:
+            return
+        json_path = _resolve_pending_path(json_filename)
+        if json_path is None:
+            return
+        with pending_lock(json_path):
+            try:
+                record = load_pending(json_path)
+            except (OSError, ValueError):
+                return  # not a staged match (yet); the next look tries again
+            if record.loaded_match_id is not None or not record.tracking:
+                # Not the tracker's staging: another match against that
+                # opponent that day, imported from an export before the
+                # tracker finished, took the name the job was keyed on.
+                return
+            missing = {key: text for key, text in journal.items() if not getattr(record, key)}
+            if not missing:
+                return
+            for key, text in missing.items():
+                setattr(record, key, text)
+            record.pending_name = json_path.name
+            save_pending(record, json_path.parent)
+        logger.info("Carried %s into %s", ", ".join(missing), json_path.name)
+
+    def _job_status(status: dict | None) -> dict | None:
+        """A job's status, its journal carried first when it is staged."""
+        if status is not None and status["state"] == "staged":
+            _carry_journal(status["json_filename"])
+        return status
 
     @api.post("/track")
     def start_tracking():
@@ -845,66 +1301,50 @@ def create_api_blueprint(
             fields = _parse_track_fields(request.form)
         except ValueError as exc:
             return jsonify({"error": str(exc)}), 400
-        filename = secure_filename(videos[0].filename)
-        if not filename:
-            return jsonify({"error": "That video's filename has nothing usable in it."}), 400
-
-        destination = (
-            webapp_config.media_dir / match_slug(fields["date"], fields["opponent"]) / filename
-        )
-        # Imported here rather than at the top: it brings in OpenCV, which
-        # the server otherwise never loads.
-        from tracking.pipeline import TrackerPipeline
-
-        staged = TrackerPipeline(import_config=import_config).staged_path(
-            destination, date=fields["date"], opponent=fields["opponent"], result=fields["result"]
-        )
-        if staged.exists():
-            message = (
-                f"This video is already staged as {staged.name}. Open it from "
-                "'Staged, not yet loaded' to review it."
-            )
-            return jsonify({"error": message, "json_filename": staged.name}), 409
-        # Checked before the upload is written, so a refusal costs nothing.
-        if tracking_jobs.running():
-            current = tracking_jobs.status(staged.name)
-            message = (
-                "This match is already being tracked."
-                if current is not None and current["alive"]
-                else "Another match is being tracked right now. Tracking holds about 730 MB "
-                "of memory and every core it can get for hours, so one runs at a time - "
-                "start this one when that finishes."
-            )
-            return jsonify({"error": message}), 409
-
-        saved = save_uploaded_videos(
-            videos,
-            date=fields["date"],
-            opponent=fields["opponent"],
-            media_dir=webapp_config.media_dir,
-        )
+        # Claimed like a staging, before anything is written: two
+        # registrations of one match save to the same path, and the one that
+        # lost the job store's race used to unlink that path - the winner's
+        # copy. A phone's video-only /complete claims the same target.
+        target = match_slug(fields["date"], fields["opponent"])
+        if not _claim_target(target):
+            return _staging_in_progress_response(same_submission=False)
         try:
-            status = tracking_jobs.start(
-                staged.name,
-                _track_argv(saved[0], fields, import_config.pending_dir),
-                date=fields["date"],
-                opponent=fields["opponent"],
-                video=saved[0].name,
-            )
-        except TrackingJobConflict as exc:  # another request started one meanwhile
-            # Not left behind: nothing will ever track this copy.
-            for path in saved:
-                path.unlink(missing_ok=True)
+            status, _ = _register_tracking(videos, fields, start_now=True)
+        except _TrackRefused as exc:
+            return jsonify(exc.body), exc.status
+        finally:
+            _release_target(target)
+        return jsonify(status), 202
+
+    @api.post("/tracking/<path:json_filename>/start")
+    @laptop_only
+    def tracking_start(json_filename: str):
+        """Starts a job prepared from the phone, with the detector chosen here.
+
+        Laptop only: hours of CPU are committed by someone at the laptop,
+        never from a phone. Body: {"ball_detector": one of TRACK_DETECTORS}
+        (optional; the default otherwise).
+        """
+        body = request.get_json(force=True, silent=True) or {}
+        try:
+            extra = _detector_args(body.get("ball_detector"))
+        except ValueError as exc:
+            return jsonify({"error": str(exc)}), 400
+        try:
+            status = tracking_jobs.launch_ready(Path(json_filename).name, extra)
+        except TrackingJobConflict as exc:
             return jsonify({"error": str(exc)}), 409
+        except TrackingJobError as exc:
+            return jsonify({"error": str(exc)}), 404
         return jsonify(status), 202
 
     @api.get("/tracking")
     def tracking_list():
-        return jsonify(tracking_jobs.list())
+        return jsonify([_job_status(status) for status in tracking_jobs.list()])
 
     @api.get("/tracking/<path:json_filename>")
     def tracking_status(json_filename: str):
-        status = tracking_jobs.status(Path(json_filename).name)
+        status = _job_status(tracking_jobs.status(Path(json_filename).name))
         if status is None:
             return jsonify({"error": "No tracking job for that match."}), 404
         return jsonify(status)
@@ -941,6 +1381,23 @@ def create_api_blueprint(
         scheme, _, token = header.partition(" ")
         return token.strip() if scheme.lower() == "bearer" else ""
 
+    def _unknown_submission():
+        return jsonify({"error": "Unknown submission."}), 404
+
+    def _sees_submission(submission_id: str) -> bool:
+        """Whether this request may see and act on one submission.
+
+        The laptop (loopback) sees every submission; a phone sees only
+        the ones its device created (PairingStore.submission_owner). A
+        submission with no recorded owner - made before ownership was kept
+        - is the laptop's alone until its phone claims it back by its
+        idempotency key (create_submission).
+        """
+        if is_loopback(request.remote_addr):
+            return True
+        owner = pairings.submission_owner(submission_id)
+        return owner is not None and owner == pairings.owner_of(_bearer_token())
+
     @api.before_request
     def require_paired_device():
         """Rejects any /submissions call that isn't from a paired device.
@@ -950,21 +1407,99 @@ def create_api_blueprint(
         itself off depending on the interface is a gate nobody can reason
         about. /pair itself is how a device gets a token, so it is exempt;
         every other route here predates the LAN flag and is unaffected.
+
+        Every route under /submissions/<submission_id> - present and
+        future - is also held to ownership here, in one place: another
+        phone's submission answers exactly as an unknown id does (404), so
+        a phone cannot even learn that it exists. And while a submission
+        is being staged, nothing but /complete (which answers "already
+        being staged") may change or remove it: staging reads its files
+        for minutes, and a delete or reset under it used to leave a
+        half-removed folder and a staged match with no submission.
         """
         if not request.path.startswith("/api/submissions"):
             return None
-        if pairings.is_paired(_bearer_token()):
-            return None
-        return jsonify({"error": "This device isn't paired. Pair it with a code first."}), 401
+        if not pairings.is_paired(_bearer_token()):
+            return (
+                jsonify({"error": "This device isn't paired. Pair it with a code first."}),
+                401,
+            )
+        submission_id = (request.view_args or {}).get("submission_id")
+        if submission_id is not None and not _sees_submission(str(submission_id)):
+            return _unknown_submission()
+        if (
+            submission_id is not None
+            and request.method != "GET"
+            and request.endpoint != f"{api.name}.complete_submission"
+            and _is_staging(str(submission_id))
+        ):
+            return _changing_while_staging_response()
+        return None
+
+    def _minutes(seconds: int) -> str:
+        """Seconds as plain words, rounded up to whole minutes ("1 minute")."""
+        minutes = max(1, -(-int(seconds) // 60))
+        return f"{minutes} minute" if minutes == 1 else f"{minutes} minutes"
 
     @api.post("/pair")
     def pair():
-        body = request.get_json(force=True, silent=True) or {}
-        device = pairings.redeem(
-            str(body.get("code", "")).strip(), str(body.get("device_name", "") or "phone")
-        )
+        """Redeems a pairing code for a device token.
+
+        A phone pairing again sends the token it already holds - as a
+        Bearer header, or as a "replaces" field - and that token is revoked
+        once the code is accepted, so one phone is one entry on the laptop.
+        The store revokes only a token that is actually paired and only
+        when the code is valid, so this route cannot be used to revoke
+        anything without both.
+        """
+        body = request.get_json(force=True, silent=True)
+        body = body if isinstance(body, dict) else {}
+        replaces = body.get("replaces")
+        replaced = (_bearer_token(), replaces.strip() if isinstance(replaces, str) else "")
+        # Wrong guesses are limited per address and in total
+        # (pairing.PairingLimits); the laptop itself is never limited.
+        address = None if is_loopback(request.remote_addr) else str(request.remote_addr or "")
+        try:
+            device = pairings.redeem(
+                str(body.get("code", "")).strip(),
+                str(body.get("device_name", "") or "phone"),
+                replaces=replaced,
+                address=address,
+            )
+        except PairingLocked as locked:
+            wait = _minutes(locked.retry_after_seconds)
+            error = (
+                "Too many wrong pairing codes have been tried on this network. Make a new "
+                f"code on the laptop and use it, or wait {wait}."
+                if locked.everyone
+                else f"Too many wrong codes from this phone. Wait {wait}, then try again "
+                "with the code on the laptop."
+            )
+            response = jsonify(
+                {
+                    "error": error,
+                    "pairing": "locked",
+                    "retry_after_seconds": locked.retry_after_seconds,
+                }
+            )
+            response.headers["Retry-After"] = str(locked.retry_after_seconds)
+            return response, 429
         if device is None:
-            return jsonify({"error": "That pairing code isn't valid any more."}), 401
+            # Mistyped, used and expired codes answer alike on purpose; the
+            # lifetime is the configured one, not a hardcoded "five minutes".
+            lifetime = _minutes(pairings.code_ttl_seconds)
+            return (
+                jsonify(
+                    {
+                        "error": (
+                            "That code didn't work - check the 8 digits, or make a new one "
+                            f"on the laptop (a code works once, for {lifetime})."
+                        ),
+                        "code_ttl_seconds": pairings.code_ttl_seconds,
+                    }
+                ),
+                401,
+            )
         return jsonify(
             {"token": device.token, "device_name": device.name, "paired_at": device.paired_at}
         )
@@ -988,20 +1523,128 @@ def create_api_blueprint(
 
     staging_guard = threading.Lock()
     staging_now: set[str] = set()
+    # Staging targets in use: two different submissions (or a phone
+    # submission and the web form) for the same date and opponent write the
+    # same data/uploads/ and data/media/ files, so only one may stage at a
+    # time. Keyed on match_slug, the prefix every one of those names shares.
+    targets_now: set[str] = set()
+
+    def _staging_target(fields) -> str | None:
+        """The match a staging call would write to, or None if it can't say.
+
+        Args:
+            fields: Anything with .get() carrying the intake fields.
+
+        Returns:
+            match_slug(date, opponent), or None when the fields don't
+            validate - staging then refuses before writing anything, so
+            there is nothing to serialise.
+        """
+        try:
+            date, opponent, _ = _validate_match_fields(fields)
+        except ValueError:
+            return None
+        return match_slug(date, opponent)
+
+    def _claim_target(target: str | None) -> bool:
+        """Marks a staging target as in use; False if it already was."""
+        if target is None:
+            return True
+        with staging_guard:
+            if target in targets_now:
+                return False
+            targets_now.add(target)
+            return True
+
+    def _release_target(target: str | None) -> None:
+        """Frees a staging target claimed by _claim_target."""
+        if target is not None:
+            with staging_guard:
+                targets_now.discard(target)
+
+    def _is_staging(submission_id: str) -> bool:
+        """Whether /complete is staging this submission right now."""
+        with staging_guard:
+            return submission_id in staging_now
+
+    def _changing_while_staging_response():
+        """The 409 for changing or removing a submission while it stages.
+
+        Marked like /complete's own "already being staged" answer, so the
+        phone reads it the same way: wait, then look again.
+        """
+        return (
+            jsonify(
+                {
+                    "error": (
+                        "This upload is being staged on the laptop right now, so it can't be "
+                        "changed or removed until that finishes. Try again in a few minutes."
+                    ),
+                    "staging": "in_progress",
+                }
+            ),
+            409,
+        )
+
+    def _staging_in_progress_response(same_submission: bool):
+        """The 409 a /complete or /import gets while the same match stages.
+
+        "staging" lets the phone tell this 409 apart from the disk-space
+        and missing-bytes ones without matching words.
+        """
+        error = (
+            "This is already being staged on the laptop. Try again in a few minutes."
+            if same_submission
+            else "Another upload of this match is being staged on the laptop right now. "
+            "Try again in a few minutes."
+        )
+        return jsonify({"error": error, "staging": "in_progress"}), 409
 
     @api.get("/submissions")
     def list_submissions():
-        return jsonify([submission.to_dict() for submission in submissions.list()])
+        # The phone-facing list: no laptop paths (Submission.phone_view),
+        # and only this phone's own submissions (the laptop sees all).
+        return jsonify(
+            [
+                submission.phone_view()
+                for submission in submissions.list()
+                if _sees_submission(submission.submission_id)
+            ]
+        )
 
     @api.post("/submissions")
     def create_submission():
+        """Records a submission, owned by the device that sent it.
+
+        A retry with the same idempotency key answers with the original -
+        but only to the device that owns it. The key is the phone's own
+        random UUID, so a submission with no recorded owner (made before
+        ownership was kept) is claimed by the first device to send its key;
+        another device sending a key already owned gets 409 and nothing.
+        """
         body = request.get_json(force=True, silent=True) or {}
         try:
             metadata = validate_metadata(body.get("metadata", {}))
+            if _wants_tracking(metadata):
+                # A video with no export: the tracker's answers are checked
+                # now, while the phone still holds the form, by the same
+                # validator as the dashboard's tracking form.
+                _parse_track_fields(metadata)
             submission, created = submissions.create(metadata, body.get("idempotency_key", ""))
-        except SubmissionError as exc:
+        except ValueError as exc:  # SubmissionError is one
             return jsonify({"error": str(exc)}), 400
-        return jsonify(submission.to_dict()), 201 if created else 200
+        caller = pairings.owner_of(_bearer_token())
+        owner = (
+            pairings.claim_submission(submission.submission_id, caller)
+            if caller is not None
+            else None
+        )
+        if owner != caller:
+            return (
+                jsonify({"error": "That idempotency key belongs to another device's upload."}),
+                409,
+            )
+        return jsonify(submission.phone_view()), 201 if created else 200
 
     @api.put("/submissions/<submission_id>/files/<slot>")
     def upload_chunk(submission_id: str, slot: str):
@@ -1027,6 +1670,11 @@ def create_api_blueprint(
         except IntegrityMismatch as exc:
             # Nothing was recorded: the phone resends this chunk.
             return jsonify({"error": str(exc), "integrity": "chunk_mismatch"}), 422
+        except InsufficientSpace as exc:
+            # Refused before a byte was written. 409, not 507: the phone
+            # retries every 5xx silently as a network wait, so a 507 would
+            # never show these words; a 409 is shown to the person.
+            return jsonify({"error": str(exc), "disk": "insufficient"}), 409
         except SubmissionConflict as exc:
             return jsonify({"error": str(exc)}), 409
         except SubmissionError as exc:
@@ -1103,12 +1751,49 @@ def create_api_blueprint(
                 copy no longer matches.
         """
         record = load_pending(json_path)
-        archive = Path(record.source_archive) if record.source_archive else None
+        return _write_upload_manifest(
+            submission,
+            uploads,
+            json_filename=json_path.name,
+            media_folder=_media_folder(record),
+            archive=Path(record.source_archive) if record.source_archive else None,
+        )
+
+    def _write_upload_manifest(
+        submission: Submission,
+        uploads: list[VerifiedUpload],
+        *,
+        json_filename: str,
+        media_folder: str,
+        archive: Path | None,
+    ) -> tuple[Path, dict]:
+        """_upload_manifest's body, for a match that may not be staged yet.
+
+        A video sent for tracking has no pending JSON until the tracker
+        finishes, so its caller names the staged file and folder itself.
+
+        Args:
+            submission: The submission as verified.
+            uploads: The VerifiedUpload objects staging saved.
+            json_filename: The staged JSON's filename (now or to come).
+            media_folder: The match's media folder; the manifest is
+                written beside it as <folder>.upload-manifest.json.
+            archive: The exports' zip, when there is one.
+
+        Returns:
+            (manifest path, manifest dict).
+
+        Raises:
+            UploadIntegrityError: If a file was not staged, or a staged
+                copy no longer matches.
+        """
         files = []
         for upload in uploads:
             state = submission.slots[str(upload.filename)]
             if upload.saved_to is None:
                 raise UploadIntegrityError(f"{upload.filename} was never staged.")
+            # The full staged location goes in the manifest on disk (and the
+            # loopback-only inbox); phone-facing replies use phone_view().
             entry = {
                 "slot": state.slot,
                 "kind": "export" if state.slot.lower().endswith(".xlsx") else "video",
@@ -1130,8 +1815,15 @@ def create_api_blueprint(
                 entry["archived_verified_at"] = now()
                 entry["staged_as"] = f"{archive}::{upload.saved_to.name}"
             else:
+                # The error text reaches the phone and is stored as the
+                # submission's reason, so it names no laptop folder; the
+                # full location is logged here on the laptop.
+                logger.error(
+                    "Staged copy of %s missing from %s", upload.filename, upload.saved_to
+                )
                 raise UploadIntegrityError(
-                    f"{upload.filename}'s staged copy is missing from {upload.saved_to}."
+                    f"{upload.filename}'s staged copy is missing from the laptop's "
+                    "staging folders."
                 )
             files.append(entry)
         manifest = {
@@ -1139,7 +1831,7 @@ def create_api_blueprint(
             "version": MANIFEST_VERSION,
             "submission_id": submission.submission_id,
             "idempotency_key": submission.idempotency_key,
-            "json_filename": json_path.name,
+            "json_filename": json_filename,
             "staged_at": now(),
             "hash": "sha256",
             "all_verified": True,
@@ -1151,9 +1843,92 @@ def create_api_blueprint(
             ),
             "files": files,
         }
-        path = webapp_config.media_dir / f"{_media_folder(record)}.upload-manifest.json"
+        path = webapp_config.media_dir / f"{media_folder}.upload-manifest.json"
         write_manifest(path, manifest)
         return path, manifest
+
+    def _same_export_notes(manifest: dict, json_path: Path) -> list[str]:
+        """Notes naming earlier phone uploads whose export bytes are identical.
+
+        A typo in the date or opponent on the phone stages the same export
+        again under another name, silently. Every phone upload's manifest
+        already records each export's phone_sha256, so a repeat is found by
+        comparing digests. Informational only, like every other upload note:
+        it never blocks staging. Only matches still staged are named; a
+        manifest that can't be read is skipped.
+
+        Args:
+            manifest: This upload's manifest, as _upload_manifest wrote it.
+            json_path: This upload's staged pending JSON.
+
+        Returns:
+            At most one note. It names every earlier staged match with the
+            same export, in name order, and gives the advice once - the
+            same export uploaded eight times must not become seven notes
+            repeating each other and hiding every other note.
+        """
+        exports = {
+            str(entry.get("phone_sha256")): str(entry.get("slot"))
+            for entry in manifest.get("files", [])
+            if entry.get("kind") == "export" and entry.get("phone_sha256")
+        }
+        if not exports:
+            return []
+        repeats: dict[str, str] = {}
+        for path in sorted(webapp_config.media_dir.glob("*.upload-manifest.json")):
+            try:
+                earlier = json.loads(path.read_text(encoding="utf-8"))
+                earlier_name = str(earlier["json_filename"])
+                earlier_files = list(earlier.get("files", []))
+            except (OSError, ValueError, KeyError, TypeError, AttributeError) as exc:
+                logger.warning("Skipping unreadable upload manifest %s: %s", path.name, exc)
+                continue
+            if earlier_name == json_path.name or _resolve_pending_path(earlier_name) is None:
+                continue
+            for entry in earlier_files:
+                if not isinstance(entry, dict) or entry.get("kind") != "export":
+                    continue
+                slot = exports.get(str(entry.get("phone_sha256")))
+                if slot is not None:
+                    repeats.setdefault(earlier_name, slot)
+        if not repeats:
+            return []
+        if len(repeats) == 1:
+            ((name, slot),) = repeats.items()
+            return [
+                f"{slot} is the same export, byte for byte, as the one already staged as "
+                f"{name}. If both are meant to be the same match, the date or opponent may "
+                "have been mistyped on the phone - check before finalizing either one."
+            ]
+        by_slot: dict[str, list[str]] = {}
+        for name, slot in sorted(repeats.items()):
+            by_slot.setdefault(slot, []).append(name)
+        clauses = [
+            f"{slot} is the same export, byte for byte, as the "
+            + (
+                f"one already staged as {names[0]}"
+                if len(names) == 1
+                else f"{len(names)} already staged as {_join_names(names)}"
+            )
+            for slot, names in sorted(by_slot.items())
+        ]
+        return [
+            "; ".join(clauses)
+            + f". That is {len(repeats)} earlier matches. If they are all meant to be the "
+            "same match, the date or opponent may have been mistyped on the phone - check "
+            "before finalizing any of them."
+        ]
+
+    def _join_names(names: list[str]) -> str:
+        """Joins two or more file names as plain English: "a and b", "a, b and c".
+
+        Args:
+            names: The names, at least two, in the order to list them.
+
+        Returns:
+            The names joined with commas and a final "and".
+        """
+        return f"{', '.join(names[:-1])} and {names[-1]}"
 
     @api.post("/submissions/<submission_id>/complete")
     def complete_submission(submission_id: str):
@@ -1162,35 +1937,93 @@ def create_api_blueprint(
             return jsonify({"error": "Unknown submission."}), 404
         if submission.json_filename:
             # Already staged. A retry must not re-run ingest() and
-            # overwrite the pending JSON someone may be reviewing.
-            return jsonify(submission.to_dict())
+            # overwrite the pending JSON someone may be reviewing - but it
+            # must still answer like the first call did (the phone retries
+            # when iOS suspended the page mid-staging, and would otherwise
+            # report no flags).
+            return jsonify(_already_staged(submission))
         # Staging a 10 GB recording takes minutes (hash, copy, re-read). A
         # phone that timed out and retried, or the laptop's "Stage now"
         # pressed meanwhile, must not start a second copy over the first.
         with staging_guard:
             if submission_id in staging_now:
-                return (
-                    jsonify({"error": "This is already being staged on the laptop. Try again "
-                             "in a few minutes."}),
-                    409,
-                )
+                return _staging_in_progress_response(same_submission=True)
             staging_now.add(submission_id)
         try:
-            return _complete_submission(submission_id, submission)
+            # Another submission for the same match writes the same files:
+            # refused while one stages, instead of both failing part-way on
+            # files the other holds open. Nothing is marked failed - the
+            # phone simply sends /complete again.
+            target = _staging_target(submission.metadata)
+            if not _claim_target(target):
+                return _staging_in_progress_response(same_submission=False)
+            try:
+                return _complete_submission(submission_id, submission)
+            finally:
+                _release_target(target)
         finally:
             with staging_guard:
                 staging_now.discard(submission_id)
+
+    def _already_staged(submission: Submission) -> dict[str, object]:
+        """A repeated /complete's answer for a submission already staged.
+
+        The pairing details come from what the first call stored on the
+        submission; flags and import notes are re-read from the pending
+        JSON. If that file can no longer be read, they are left out rather
+        than reported as none.
+
+        Args:
+            submission: A submission with json_filename set.
+
+        Returns:
+            The submission, its stored staging summary and its review summary.
+        """
+        payload = submission.phone_view() | (submission.staged_summary or {})
+        if "tracking" in payload:
+            # Registered for tracking: say where the job is now, not where
+            # it was when the phone first asked.
+            live = _job_status(tracking_jobs.status(str(submission.json_filename)))
+            if live is not None:
+                payload["tracking"] = _tracking_summary(live)
+        json_path = _resolve_pending_path(str(submission.json_filename))
+        if json_path is None:
+            logger.warning(
+                "Submission %s: staged file %s is gone", submission.submission_id,
+                submission.json_filename,
+            )
+            return payload
+        try:
+            record = load_pending(json_path)
+        except (OSError, ValueError) as exc:
+            logger.warning("Unreadable staged match %s: %s", json_path.name, exc)
+            return payload
+        return payload | _review_summary(record)
 
     def _complete_submission(submission_id: str, submission: Submission):
         """complete_submission's body, run with that submission marked as staging."""
         if submission.incomplete_slots:
             waiting = ", ".join(submission.incomplete_slots)
             return jsonify({"error": f"Still waiting on bytes for: {waiting}"}), 409
+        track_fields = None
         if not submission.export_slots:
-            return (
-                jsonify({"error": "A submission needs at least one SwingVision .xlsx export."}),
-                409,
-            )
+            # No export: a single video is tracked on the laptop instead.
+            if len(submission.video_slots) != 1:
+                return (
+                    jsonify(
+                        {
+                            "error": (
+                                "Send a SwingVision .xlsx export, or exactly one video to "
+                                "track on the laptop - the tracker reads one video at a time."
+                            )
+                        }
+                    ),
+                    409,
+                )
+            try:
+                track_fields = _parse_track_fields(submission.metadata)
+            except ValueError as exc:
+                return jsonify({"error": str(exc)}), 400
         # "Not one byte lost or altered" is the requirement, so a file whose
         # whole-file SHA-256 the phone never declared (an older phone page)
         # is not staged at all - there would be nothing to check it against.
@@ -1220,6 +2053,17 @@ def create_api_blueprint(
         if submission.unverified_slots:
             waiting = ", ".join(submission.unverified_slots)
             return jsonify({"error": f"Not verified yet: {waiting}. Send again."}), 409
+        # Staging copies every file while the submission's copy still
+        # exists. Refused here, the submission stays as it is (not failed):
+        # once space is freed, /complete is simply sent again.
+        try:
+            submissions.check_free_space(submission)
+        except InsufficientSpace as exc:
+            # 409 so the phone shows the words (it retries any 5xx silently).
+            return jsonify({"error": str(exc), "disk": "insufficient"}), 409
+
+        if track_fields is not None:
+            return _register_submission_for_tracking(submission_id, submission, track_fields)
 
         try:
             with assembled_uploads(submissions, submission) as (xlsx_files, video_files):
@@ -1238,20 +2082,153 @@ def create_api_blueprint(
             # it 500 would leave the submission stuck in `uploading`
             # with nothing to show the user.
             logger.exception("Staging submission %s failed", submission_id)
-            submissions.mark_failed(submission_id, str(exc) or exc.__class__.__name__)
-            return jsonify({"error": str(exc) or exc.__class__.__name__}), 400
+            reason = _staging_failure_reason(exc)
+            submissions.mark_failed(submission_id, reason)
+            body: dict[str, object] = {"error": reason}
+            if isinstance(exc, UnreadableExportError):
+                # Staging the same bytes again would fail the same way: the
+                # phone offers to start over with another export instead.
+                body["export"] = "unreadable"
+            return jsonify(body), 400
 
         # The files now live in data/uploads/ (archived) and data/media/,
         # where the existing rules own them, so the staging copies go.
         submissions.clear_files(submission_id)
+        payload["upload_notes"] = [
+            *payload["upload_notes"],
+            *_same_export_notes(manifest, json_path),
+        ]
         manifest = {**manifest, "path": str(manifest_path)}
-        staged = submissions.mark_staged(submission_id, payload["json_filename"], manifest)
-        return jsonify(staged.to_dict() | payload)
+        staged_summary = {
+            key: payload[key] for key in ("staged_label", "parts", "upload_notes")
+        }
+        staged = submissions.mark_staged(
+            submission_id, payload["json_filename"], manifest, staged_summary
+        )
+        return jsonify(staged.phone_view() | payload)
+
+    def _tracking_summary(status: dict) -> dict[str, object]:
+        """The part of a tracking job's status a phone is shown."""
+        return {
+            key: status.get(key)
+            for key in ("json_filename", "state", "video", "loaded_match_id")
+        }
+
+    def _undo_tracking_registration(registered: tuple[str, list[Path]] | None) -> None:
+        """Removes a job this /complete prepared, and the copy it saved.
+
+        Only what this call wrote: `_register_tracking` refuses before
+        writing when a job for the match exists, and /complete holds the
+        match's staging claim, so no other request saved these paths. A job
+        already started meanwhile (Start pressed on the laptop in that
+        moment) is left alone with its video - the server never pulls the
+        footage from under a run.
+
+        Args:
+            registered: (the job's staged JSON filename, the saved paths),
+                or None when the job was never prepared.
+        """
+        if registered is None:
+            return
+        json_filename, saved = registered
+        try:
+            tracking_jobs.dismiss(json_filename)
+        except TrackingJobConflict:
+            logger.error(
+                "Tracking of %s started while its registration failed; left as it is",
+                json_filename,
+            )
+            return
+        for path in saved:
+            path.unlink(missing_ok=True)
+
+    def _register_submission_for_tracking(
+        submission_id: str, submission: Submission, fields: dict
+    ):
+        """A verified video-only submission, registered for tracking.
+
+        Saved and registered through `_register_tracking` - the dashboard
+        form's own path - but only prepared: it waits on the laptop's
+        Overview for someone to press Start. The submission is marked
+        staged (its files have moved to the media folder), naming the
+        staged file the tracker will write.
+
+        All or nothing: if anything fails once the job is prepared (the
+        manifest write on a full disk, a staged copy that no longer
+        verifies), the job and the copy this call saved are removed again
+        before the submission is marked failed. Otherwise the job waited
+        while the submission said failed, and every repeat /complete was
+        refused as "already waiting"; now a repeat simply runs again.
+        """
+        registered: tuple[str, list[Path]] | None = None
+        try:
+            with assembled_uploads(submissions, submission) as (_, video_files):
+                status, saved = _register_tracking(
+                    video_files, fields, start_now=False, prepared_by="phone"
+                )
+                registered = (status["json_filename"], saved)
+                uploads = list(video_files)
+            manifest_path, manifest = _write_upload_manifest(
+                submission,
+                uploads,
+                json_filename=status["json_filename"],
+                media_folder=saved[0].parent.name,
+                archive=None,
+            )
+        except _TrackRefused as exc:
+            # Nothing was written; the submission stays as it is.
+            return jsonify(exc.body), exc.status
+        except UploadIntegrityError as exc:
+            logger.error("Submission %s: a staged copy did not verify: %s", submission_id, exc)
+            _undo_tracking_registration(registered)
+            submissions.mark_failed(submission_id, str(exc))
+            return jsonify({"error": str(exc), "integrity": "staged_copy_mismatch"}), 422
+        except Exception as exc:  # noqa: BLE001 - recorded on the submission, as for an export
+            logger.exception("Registering submission %s for tracking failed", submission_id)
+            _undo_tracking_registration(registered)
+            reason = _staging_failure_reason(exc)
+            submissions.mark_failed(submission_id, reason)
+            return jsonify({"error": reason}), 400
+
+        notes = [
+            "No export was sent, so this match is tracked from the video on the laptop. "
+            "It waits there: press Start under Tracking on the laptop's Overview. Tracking "
+            "takes hours (most of a night for a whole match), and the match is ready to "
+            "review when it finishes."
+        ]
+        if fields.get("journal"):
+            notes.append(
+                "Your pros, cons and notes are kept with the video and added to the match "
+                "when tracking stages it."
+            )
+        summary = {
+            "staged_label": None,
+            "parts": [{"index": 1, "export": None, "videos": [status["video"]]}],
+            "upload_notes": notes,
+            "tracking": _tracking_summary(status),
+        }
+        manifest = {**manifest, "path": str(manifest_path)}
+        try:
+            staged = submissions.mark_staged(
+                submission_id, status["json_filename"], manifest, summary
+            )
+        except Exception:
+            # Undone like a failed manifest write: the submission still
+            # holds its verified files (they are cleared only below), so a
+            # repeat /complete registers it again from the start.
+            _undo_tracking_registration(registered)
+            manifest_path.unlink(missing_ok=True)
+            raise
+        # Only once the submission says staged: until then a repeat
+        # /complete needs these copies to register it again.
+        submissions.clear_files(submission_id)
+        return jsonify(staged.phone_view() | summary | {"json_filename": status["json_filename"]})
 
     @api.delete("/submissions/<submission_id>")
     def delete_submission(submission_id: str):
         if not submissions.delete(submission_id):
-            return jsonify({"error": "Unknown submission."}), 404
+            return _unknown_submission()
+        pairings.forget_submission(submission_id)
         return jsonify({"deleted": submission_id})
 
     # The laptop's side of the same stores: pairing QR, inbox, stage.
@@ -1261,6 +2238,8 @@ def create_api_blueprint(
         submissions=submissions,
         complete=complete_submission,
         webapp_config=webapp_config,
+        is_staging=_is_staging,
+        refuse_while_staging=_changing_while_staging_response,
     )
 
     @api.get("/pending")
@@ -1435,6 +2414,11 @@ def create_api_blueprint(
             (videos, reason). `videos` is empty when a check isn't possible,
             and `reason` then says why in one sentence.
         """
+        if record.tracking:
+            # Exactly the recording the tracker read, as Film Review plays
+            # it - never another same-day match's video sharing a folder.
+            video, reason = tracked_video(record, webapp_config.media_dir)
+            return ([video], None) if video is not None else ([], reason)
         match_dir = webapp_config.media_dir / _media_folder(record)
         if not match_dir.is_dir():
             return [], "No footage has been uploaded for this match."
@@ -1459,6 +2443,81 @@ def create_api_blueprint(
                 )
             videos.append(matching[0])
         return videos, None
+
+    # Whether a staged match's footage lines up with its export, per
+    # (purpose, what it depends on). The review modal polls the footage
+    # status every 2 s while a check runs; each poll used to re-parse the
+    # export and probe every video. Process-local on purpose: a lost cache
+    # costs one re-parse, never a wrong answer, because the key holds
+    # everything the answer is computed from.
+    alignment_cache: dict[tuple, str | None] = {}
+    alignment_guard = threading.Lock()
+    alignment_cache_limit = 64
+
+    def _file_stamp(path) -> tuple:
+        """(path, mtime in ns, size) - or (path, None, None) when unreadable."""
+        try:
+            info = Path(path).stat()
+        except OSError:
+            return (str(path), None, None)
+        return (str(path), info.st_mtime_ns, info.st_size)
+
+    def _alignment_key(purpose: str, record, videos: list[Path], exe: str) -> tuple:
+        """Everything an alignment answer depends on, as a hashable key.
+
+        The shots come from the export(s) (loose files, or members of the
+        exports' zip) or, for a tracked match, from the record's own
+        `tracking` block - hashed, since it lives in the pending JSON,
+        which a footage run rewrites after every verdict. The durations
+        come from the videos. A change to any of them changes the key.
+
+        Args:
+            purpose: Which caller ("points" or "games"): they read
+                different times off the same shots.
+            record: The staged match record.
+            videos: The match's videos, in part order.
+            exe: The ffmpeg used to probe them.
+
+        Returns:
+            The cache key.
+        """
+        block = record.tracking
+        if block and block.get("shots") is not None:
+            text = json.dumps(block, sort_keys=True, default=str)
+            shots = ("tracker", hashlib.sha256(text.encode("utf-8")).hexdigest())
+        elif record.source_archive:
+            shots = ("archive", _file_stamp(record.source_archive), tuple(source_names(record)))
+        else:
+            shots = ("files", tuple(_file_stamp(name) for name in source_names(record)))
+        return (purpose, exe, shots, tuple(_file_stamp(video) for video in videos))
+
+    def _cached_alignment(purpose: str, record, videos: list[Path], compute) -> str | None:
+        """An alignment answer, computed once per unchanged inputs.
+
+        Args:
+            purpose: See `_alignment_key`.
+            record: The staged match record.
+            videos: Its videos, in part order.
+            compute: `compute(exe) -> reason or None`, run on a miss.
+
+        Returns:
+            Why the footage cannot be used, or None when it lines up.
+
+        Raises:
+            footage.FootageError: When no ffmpeg is found (not cached: one
+                may be installed meanwhile).
+        """
+        exe = footage.ffmpeg_exe()
+        key = _alignment_key(purpose, record, videos, exe)
+        with alignment_guard:
+            if key in alignment_cache:
+                return alignment_cache[key]
+        reason = compute(exe)
+        with alignment_guard:
+            if len(alignment_cache) >= alignment_cache_limit:
+                alignment_cache.clear()
+            alignment_cache[key] = reason
+        return reason
 
     def _footage_status(record, json_path: Path) -> dict:
         """Describes whether this match can be checked against footage.
@@ -1525,28 +2584,34 @@ def create_api_blueprint(
             status["reason"] = reason
             return status
 
+        def points_alignment(exe: str) -> str | None:
+            try:
+                durations = [footage.probe_duration(video, exe) for video in videos]
+                shots_by_point = pipeline.shots_by_point(record) or {}
+                host_name = pipeline._host_name(record)
+                latest: dict[int, float] = {}
+                for shots in shots_by_point.values():
+                    window = footage.plan_point(shots, host_name)
+                    if window is not None:
+                        latest[window.part] = max(
+                            latest.get(window.part, 0.0), window.last_shot
+                        )
+                if not latest:
+                    return (
+                        "This export has no per-shot video timestamps, so points can't be "
+                        "located in the footage."
+                    )
+                footage.check_alignment(latest, durations)
+            except footage.FootageError as exc:  # FootageAlignmentError included
+                return str(exc)
+            return None
+
         try:
-            exe = footage.ffmpeg_exe()
-            durations = [footage.probe_duration(video, exe) for video in videos]
-            shots_by_point = pipeline.shots_by_point(record) or {}
-            host_name = pipeline._host_name(record)
-            latest: dict[int, float] = {}
-            for shots in shots_by_point.values():
-                window = footage.plan_point(shots, host_name)
-                if window is not None:
-                    latest[window.part] = max(latest.get(window.part, 0.0), window.last_shot)
-            if not latest:
-                status["reason"] = (
-                    "This export has no per-shot video timestamps, so points can't be "
-                    "located in the footage."
-                )
-                return status
-            footage.check_alignment(latest, durations)
-        except footage.FootageAlignmentError as exc:
-            status["reason"] = str(exc)
-            return status
+            reason = _cached_alignment("points", record, videos, points_alignment)
         except footage.FootageError as exc:
-            status["reason"] = str(exc)
+            reason = str(exc)
+        if reason is not None:
+            status["reason"] = reason
             return status
 
         remaining = max(0, eligible - already)
@@ -1688,26 +2753,32 @@ def create_api_blueprint(
         videos, reason = _match_videos(record)
         if reason:
             return {"available": False, "reason": reason, "videos": []}
+        def games_alignment(exe: str) -> str | None:
+            try:
+                durations = [footage.probe_duration(video, exe) for video in videos]
+                latest: dict[int, float] = {}
+                for shots in (pipeline.shots_by_point(record) or {}).values():
+                    for shot in shots:
+                        if shot.video_time is not None:
+                            latest[shot.source_part] = max(
+                                latest.get(shot.source_part, 0.0), shot.video_time
+                            )
+                if not latest:
+                    return (
+                        "This export has no per-shot video times, so games cannot be "
+                        "found in the footage."
+                    )
+                footage.check_alignment(latest, durations)
+            except footage.FootageError as exc:
+                return str(exc)
+            return None
+
         try:
-            exe = footage.ffmpeg_exe()
-            durations = [footage.probe_duration(video, exe) for video in videos]
-            latest: dict[int, float] = {}
-            for shots in (pipeline.shots_by_point(record) or {}).values():
-                for shot in shots:
-                    if shot.video_time is not None:
-                        latest[shot.source_part] = max(
-                            latest.get(shot.source_part, 0.0), shot.video_time
-                        )
-            if not latest:
-                return {
-                    "available": False,
-                    "reason": "This export has no per-shot video times, so games cannot be "
-                    "found in the footage.",
-                    "videos": [],
-                }
-            footage.check_alignment(latest, durations)
+            reason = _cached_alignment("games", record, videos, games_alignment)
         except footage.FootageError as exc:
-            return {"available": False, "reason": str(exc), "videos": []}
+            reason = str(exc)
+        if reason is not None:
+            return {"available": False, "reason": reason, "videos": []}
         folder = _media_folder(record)
         return {
             "available": True,
@@ -1751,15 +2822,70 @@ def create_api_blueprint(
             return jsonify({"error": str(exc)}), 400
         return jsonify(_games_response(record))
 
+    @api.get("/pending/<path:json_filename>/points/<int:source_point_number>/replay")
+    def point_replay(json_filename: str, source_point_number: int):
+        """The 3D replay of one tracked point, for the review modal only.
+
+        A read-only view of what the tracker staged for the point
+        (`tracking.point_replay`), the reviewer's corrections applied. A
+        point with no tracking (a SwingVision import) has no replay: 404
+        with `available: false`, never an empty court.
+        """
+        json_path = _resolve_pending_path(json_filename)
+        if json_path is None:
+            return jsonify({"error": "Pending match not found."}), 404
+        record, failure = _load(json_path)
+        if failure:
+            return failure
+        point = next(
+            (
+                p
+                for s in record.sets
+                for p in s.points
+                if p.source_point_number == source_point_number
+            ),
+            None,
+        )
+        if point is None:
+            return jsonify({"error": "No such point in this match."}), 404
+        if not record.tracking or not point.tracking:
+            return jsonify(
+                {
+                    "available": False,
+                    "error": "This point was not tracked from the video, so there is no replay.",
+                }
+            ), 404
+        # Imported only for a tracked match: it brings in the tracker.
+        from tracking.point_replay import point_replay as build_replay
+
+        current = [
+            shot.to_dict()
+            for shot in corrections.current_shots(record.tracking, source_point_number)
+        ]
+        body = build_replay(point.tracking, current, record.tracking)
+        body["available"] = True
+        body["source_point_number"] = source_point_number
+        return jsonify(body)
+
     @api.post("/pending/<path:json_filename>/finalize")
     def finalize(json_filename: str):
         json_path = _resolve_pending_path(json_filename)
         if json_path is None:
             return jsonify({"error": "Pending match not found."}), 404
 
+        # A tracked match's pros, cons and notes, if nothing looked at the
+        # job since the tracker staged it.
+        _carry_journal(json_path.name)
         record, failure = _load(json_path)
         if failure:
             return failure
+        # An export with shots that reconstructed into no points at all is
+        # refused for that reason first, before the point and games gates:
+        # with a score entered, the Games & sets step could otherwise speak
+        # for it and hide the real cause (load.finalize_and_load's own gate).
+        if record.source_shot_count and not any(s.points for s in record.sets):
+            empty = EmptyReconstructionError(record.source_shot_count)
+            return jsonify({"error": str(empty), "flags": empty.flags}), 409
         flags = unresolved_flags(record)
         if flags:
             return jsonify({"error": "Unresolved review flags remain.", "flags": flags}), 409

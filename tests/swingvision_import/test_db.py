@@ -42,3 +42,23 @@ def test_get_connection_enables_foreign_key_enforcement(tmp_path: Path):
     connection.close()
 
     assert fk_status == 1
+
+
+def test_an_older_database_gains_the_scoring_format_and_keeps_its_matches(tmp_path: Path):
+    import sqlite3
+
+    db_path = tmp_path / "rallyai.db"
+    old = sqlite3.connect(db_path)
+    old.execute(
+        "CREATE TABLE match (match_id INTEGER PRIMARY KEY, date TEXT, opponent TEXT, result TEXT)"
+    )
+    old.execute("INSERT INTO match (date, opponent, result) VALUES ('2026-08-06', 'Alex', 'W')")
+    old.commit()
+    old.close()
+
+    connection = get_connection(db_path, _SCHEMA_PATH)
+    rows = connection.execute("SELECT opponent, ad_scoring FROM match").fetchall()
+    connection.close()
+
+    # Stored before the column existed: advantage scoring, as it was scored then.
+    assert rows == [("Alex", 1)]

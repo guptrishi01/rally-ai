@@ -9,8 +9,19 @@ from pathlib import Path
 
 import pytest
 
-from tracking import models
+from tracking import models, timing
 from tracking.config import ModelConfig
+
+
+@pytest.fixture(autouse=True)
+def _no_onnxruntime_environment(monkeypatch):
+    """Keeps every test independent of the caller's onnxruntime variables.
+
+    `RALLYAI_ORT_PROVIDERS` and `RALLYAI_ORT_NO_SPIN` change how the v2 ball
+    model is opened; a test that needs one sets it itself.
+    """
+    monkeypatch.delenv(models.ORT_PROVIDERS_ENV, raising=False)
+    monkeypatch.delenv(models.ORT_NO_SPIN_ENV, raising=False)
 
 
 def _fake_backend(created: list, payload: bytes | None = None):
@@ -103,6 +114,67 @@ def test_the_default_folder_is_outside_the_repository():
     repo = Path(__file__).resolve().parents[2]
 
     assert repo not in models.default_weights_dir().resolve().parents
+
+
+@pytest.fixture
+def opencv_threads():
+    """OpenCV's thread count, set to a known value and put back afterwards."""
+    import cv2
+
+    before = cv2.getNumThreads()
+    cv2.setNumThreads(3)
+    yield cv2
+    cv2.setNumThreads(before)
+
+
+def _backend_that_resets_opencv(created: list, cv2):
+    """A stand-in for ultralytics, whose import calls `cv2.setNumThreads(0)`."""
+    cv2.setNumThreads(0)
+    return _fake_backend(created, b"weights")
+
+
+def test_opencv_threads_are_restored_after_the_backend_import(
+    monkeypatch, tmp_path, opencv_threads
+):
+    created: list = []
+    config = _register(monkeypatch, b"weights")
+    monkeypatch.setattr(
+        models, "import_backend", lambda name: _backend_that_resets_opencv(created, opencv_threads)
+    )
+
+    config = ModelConfig(person_model=config.person_model, weights_dir=tmp_path)
+
+    loaded = models.load_person_model(config)
+
+    assert opencv_threads.getNumThreads() == 3
+    # Nothing about threads reaches the provenance name the fingerprint uses.
+    assert loaded.source == "fake-person@fake_backend-9.9.9"
+
+
+def test_opencv_threads_are_restored_even_when_loading_fails(
+    monkeypatch, tmp_path, opencv_threads
+):
+    def broken(name):
+        opencv_threads.setNumThreads(0)
+        raise models.BackendMissingError("no backend")
+
+    monkeypatch.setattr(models, "import_backend", broken)
+
+    with pytest.raises(models.BackendMissingError):
+        models.load_person_model(ModelConfig(weights_dir=tmp_path))
+    assert opencv_threads.getNumThreads() == 3
+
+
+def test_opencv_threads_left_alone_are_not_touched(monkeypatch, tmp_path, opencv_threads):
+    calls: list = []
+    real_set = opencv_threads.setNumThreads
+    monkeypatch.setattr(opencv_threads, "setNumThreads", lambda n: calls.append(n) or real_set(n))
+    config = _register(monkeypatch, b"weights")
+    monkeypatch.setattr(models, "import_backend", lambda name: _fake_backend([], b"weights"))
+
+    models.load_person_model(ModelConfig(person_model=config.person_model, weights_dir=tmp_path))
+
+    assert calls == [] and opencv_threads.getNumThreads() == 3
 
 
 def test_loading_downloads_to_an_absolute_path_and_names_the_version(monkeypatch, tmp_path):
@@ -429,10 +501,23 @@ class _Node:
 
 
 class _FakeSession:
-    def __init__(self, path, options, providers, inputs=("frames", "background"), shape=(3, 4, 3)):
+    def __init__(
+        self,
+        path,
+        options,
+        providers,
+        inputs=("frames", "background"),
+        shape=(3, 4, 3),
+        used=None,
+    ):
         self.path, self.options, self.providers = path, options, providers
         self._inputs, self._shape = inputs, shape
+        # What the session reports it runs on; onnxruntime may drop a provider.
+        self._used = used
         self.fed = []
+
+    def get_providers(self):
+        return list(self.providers if self._used is None else self._used)
 
     def get_inputs(self):
         return [_Node(name) for name in self._inputs]
@@ -444,18 +529,25 @@ class _FakeSession:
         return [np.full(self._shape, 0.5, dtype=np.float32)]
 
 
-def _fake_onnxruntime(opened: list, **session):
-    class Options:
-        intra_op_num_threads = 0
-        graph_optimization_level = None
+class _ConfigurableOptions:
+    intra_op_num_threads = 0
+    graph_optimization_level = None
 
+    def __init__(self):
+        self.entries = {}
+
+    def add_session_config_entry(self, key, value):
+        self.entries[key] = value
+
+
+def _fake_onnxruntime(opened: list, **session):
     def open_session(path, options, providers):
         made = _FakeSession(path, options, providers, **session)
         opened.append(made)
         return made
 
     return types.SimpleNamespace(
-        SessionOptions=Options,
+        SessionOptions=_ConfigurableOptions,
         GraphOptimizationLevel=types.SimpleNamespace(ORT_ENABLE_ALL="all"),
         InferenceSession=open_session,
         __version__="9.9",
@@ -567,3 +659,137 @@ def test_v2_is_registered_pinned_fp32_only():
     assert not any("int8" in (s.weights or "") for s in models.REGISTRY.values())
     compat = models.model_spec("ball-heatmap-v2-compat")
     assert compat.task == "ball_heatmap" and compat.backend == "torch"
+
+
+def _runtime_with(opened, available=None, **session):
+    runtime = _fake_onnxruntime(opened, **session)
+    if available is not None:
+        runtime.get_available_providers = lambda: list(available)
+    return runtime
+
+
+_NO_SPIN = {
+    "session.intra_op.allow_spinning": "0",
+    "session.inter_op.allow_spinning": "0",
+}
+
+
+def test_v2_runs_on_the_cpu_with_sleeping_threads_by_default(monkeypatch, tmp_path):
+    name = _v2_specs(monkeypatch)
+    _v2_files(tmp_path)
+    opened = []
+    runtime = _runtime_with(opened, available=["CPUExecutionProvider", "CUDAExecutionProvider"])
+    monkeypatch.setattr(models, "import_backend", lambda backend: runtime)
+
+    loaded = models.load_ball_peaks(ModelConfig(ball_model=name, weights_dir=tmp_path))
+
+    assert [s.providers for s in opened] == [["CPUExecutionProvider"]] * 2
+    assert opened[0].options.entries == _NO_SPIN
+    # Sleeping threads never enter the provenance name either.
+    assert loaded.source == "v2-test@r"
+
+
+@pytest.mark.parametrize(
+    ("value", "spins"), [("0", True), (" 0 ", True), ("1", False), ("", False)]
+)
+def test_no_spin_variable_zero_turns_spinning_back_on(monkeypatch, tmp_path, value, spins):
+    monkeypatch.setenv(models.ORT_NO_SPIN_ENV, value)
+    name = _v2_specs(monkeypatch)
+    _v2_files(tmp_path)
+    opened = []
+    monkeypatch.setattr(models, "import_backend", lambda backend: _runtime_with(opened))
+
+    models.load_ball_peaks(ModelConfig(ball_model=name, weights_dir=tmp_path))
+
+    assert models.ort_threads_spin() is spins
+    assert opened[0].options.entries == ({} if spins else _NO_SPIN)
+
+
+def test_v2_runs_on_the_providers_asked_for_with_the_cpu_kept_last(monkeypatch, tmp_path):
+    monkeypatch.setenv(models.ORT_PROVIDERS_ENV, " CUDAExecutionProvider ")
+    monkeypatch.setenv(models.ORT_NO_SPIN_ENV, "1")
+    name = _v2_specs(monkeypatch)
+    _v2_files(tmp_path)
+    opened = []
+    runtime = _runtime_with(opened, available=["CUDAExecutionProvider", "CPUExecutionProvider"])
+    monkeypatch.setattr(models, "import_backend", lambda backend: runtime)
+
+    loaded = models.load_ball_peaks(ModelConfig(ball_model=name, weights_dir=tmp_path))
+
+    assert [s.providers for s in opened] == [["CUDAExecutionProvider", "CPUExecutionProvider"]] * 2
+    assert opened[0].options.entries == _NO_SPIN
+    # The provider never enters the provenance name, so checkpoints restage anywhere.
+    assert loaded.source == "v2-test@r"
+    # The timing file reads what the sessions themselves report.
+    assert timing.onnx_providers(loaded.model) == [
+        "CUDAExecutionProvider",
+        "CPUExecutionProvider",
+    ]
+
+
+def test_a_gpu_session_that_silently_fell_back_to_the_cpu_is_an_error(monkeypatch, tmp_path):
+    # onnxruntime lists CUDA as available but opens the session on the CPU
+    # when the CUDA/cuDNN libraries cannot be loaded.
+    monkeypatch.setenv(models.ORT_PROVIDERS_ENV, "CUDAExecutionProvider")
+    name = _v2_specs(monkeypatch)
+    _v2_files(tmp_path)
+    opened = []
+    runtime = _runtime_with(
+        opened,
+        available=["CUDAExecutionProvider", "CPUExecutionProvider"],
+        used=["CPUExecutionProvider"],
+    )
+    monkeypatch.setattr(models, "import_backend", lambda backend: runtime)
+
+    with pytest.raises(models.ModelError) as raised:
+        models.load_ball_peaks(ModelConfig(ball_model=name, weights_dir=tmp_path))
+
+    message = str(raised.value)
+    assert "asked for CUDAExecutionProvider" in message
+    assert "c.onnx on CPUExecutionProvider" in message
+    assert "cuDNN" in message and models.ORT_PROVIDERS_ENV in message
+    assert len(opened) == 1  # refused at the first stage, the second never opened
+
+
+def test_a_session_reporting_no_providers_cannot_pass_for_a_gpu_one(monkeypatch, tmp_path):
+    monkeypatch.setenv(models.ORT_PROVIDERS_ENV, "CUDAExecutionProvider")
+    name = _v2_specs(monkeypatch)
+    _v2_files(tmp_path)
+    runtime = _runtime_with([], available=["CUDAExecutionProvider", "CPUExecutionProvider"])
+
+    def silent_session(path, options, providers):
+        session = _FakeSession(path, options, providers)
+        session.get_providers = None
+        return session
+
+    runtime.InferenceSession = silent_session
+    monkeypatch.setattr(models, "import_backend", lambda backend: runtime)
+
+    with pytest.raises(models.ModelError, match="no reported provider"):
+        models.load_ball_peaks(ModelConfig(ball_model=name, weights_dir=tmp_path))
+
+
+def test_the_cpu_asked_for_by_name_needs_no_gpu_check(monkeypatch, tmp_path):
+    monkeypatch.setenv(models.ORT_PROVIDERS_ENV, "CPUExecutionProvider")
+    name = _v2_specs(monkeypatch)
+    _v2_files(tmp_path)
+    opened = []
+    runtime = _runtime_with(opened, available=["CPUExecutionProvider"])
+    monkeypatch.setattr(models, "import_backend", lambda backend: runtime)
+
+    loaded = models.load_ball_peaks(ModelConfig(ball_model=name, weights_dir=tmp_path))
+
+    assert timing.onnx_providers(loaded.model) == ["CPUExecutionProvider"]
+
+
+def test_a_provider_this_build_lacks_is_an_error_not_a_silent_cpu_run(monkeypatch, tmp_path):
+    monkeypatch.setenv(models.ORT_PROVIDERS_ENV, "CUDAExecutionProvider")
+    name = _v2_specs(monkeypatch)
+    _v2_files(tmp_path)
+    opened = []
+    runtime = _runtime_with(opened, available=["CPUExecutionProvider"])
+    monkeypatch.setattr(models, "import_backend", lambda backend: runtime)
+
+    with pytest.raises(models.BackendMissingError, match="CUDAExecutionProvider"):
+        models.load_ball_peaks(ModelConfig(ball_model=name, weights_dir=tmp_path))
+    assert opened == []

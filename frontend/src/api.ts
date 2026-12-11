@@ -10,11 +10,13 @@ import type {
   GamesAction,
   GamesReview,
   HighlightStatus,
+  MatchMedia,
   ImportResult,
   JournalFeedback,
   Landscape,
   MatchStats,
   PendingDetail,
+  PointReplay,
   Placement,
   SetupCheckResult,
   ShotPoint,
@@ -77,7 +79,7 @@ export const api = {
       json({ journal_text: journalText, force }),
     ),
 
-  media: (matchId: number) => request<{ videos: string[] }>(`/api/matches/${matchId}/media`),
+  media: (matchId: number) => request<MatchMedia>(`/api/matches/${matchId}/media`),
 
   placement: (matchId: number) => request<Placement>(`/api/matches/${matchId}/placement`),
 
@@ -100,6 +102,13 @@ export const api = {
     request<TrackingJob>('/api/track', { method: 'POST', body: formData }),
 
   trackingJobs: () => request<TrackingJob[]>('/api/tracking'),
+
+  /** Starts a video sent from the phone; laptop only, detector chosen here. */
+  startReadyTracking: (jsonFilename: string, ballDetector: string) =>
+    request<TrackingJob>(
+      `/api/tracking/${encodeURIComponent(jsonFilename)}/start`,
+      json({ ball_detector: ballDetector }),
+    ),
 
   resumeTracking: (jsonFilename: string) =>
     request<TrackingJob>(`/api/tracking/${encodeURIComponent(jsonFilename)}/resume`, {
@@ -162,6 +171,12 @@ export const api = {
     request<{ match_id: number }>(
       `/api/pending/${encodeURIComponent(jsonFilename)}/finalize`,
       { method: 'POST' },
+    ),
+
+  /** The review modal's 3D replay of one tracked point (404 for an untracked one). */
+  pointReplay: (jsonFilename: string, point: number) =>
+    request<PointReplay>(
+      `/api/pending/${encodeURIComponent(jsonFilename)}/points/${point}/replay`,
     ),
 
   pointShots: (jsonFilename: string, point: number) =>

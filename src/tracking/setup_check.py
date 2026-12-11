@@ -62,12 +62,14 @@ import numpy as np
 
 from . import calibrate, conditions
 from . import court as court_module
+from . import pipeline as pipeline_stage
 from . import video as video_stage
 from .ball import SceneSampler
 from .calibrate import Calibration, CalibrationResult
 from .config import TrackerConfig
 from .court import (
     COURT_LENGTH_M,
+    DOUBLES_WIDTH_M,
     NET_HEIGHT_CENTRE_M,
     NET_HEIGHT_POST_M,
     NET_Y_M,
@@ -138,12 +140,37 @@ class SetupCheckConfig:
         min_line_share: Share of line-like pixels below which it says the
             court is hardly in view.
         preview_width: Width of the annotated preview image.
+        min_sampled_frames: A clip with at least this many decoded frames
+            is confirmed by reading it several ways (all frames blended,
+            and each of `clip_samplings` interleaved subsets blended on its
+            own); fewer, and it is confirmed like a photo.
+        clip_samplings: Interleaved subsets of a clip's frames read on their
+            own, besides all of them together.
+        photo_scale: A photo is read again scaled to this size...
+        photo_crop: ...and again with this share of its width and height
+            cropped off each edge. Neither changes what is in view; a fit
+            that moves with them was balanced between two placements.
+        front_margin_m: Painted line counts against a fit when it lies this
+            far in front of the fit's near baseline on the court (towards
+            the camera)...
+        front_margin_rows: ...or this share of the frame height below that
+            baseline in the picture - the court measure alone misses a fit
+            so magnified that the real court's lines are under a metre in
+            front of it (2026-08-18 part 2 at 2300 s)...
+        max_front_paint: ...and the longest such painted segment, as a
+            share of the frame width, a fit may leave unexplained. A court
+            fitted to trees, a fence or a building leaves the real court's
+            long lines below its own near baseline, where only run-off
+            ground can be. Measured on 52 photo readings from three
+            recordings (setup-check.md, 2026-12-09): the six fits far from
+            the court left 0.39-0.64; right fits left at most 0.15 (a
+            player in white, a sunlit strip between shadows).
     """
 
     record_size: tuple[int, int] = (1920, 1080)
     record_fps: float | None = None
     clip_seconds: float = 5.0
-    clip_frames: int = 7
+    clip_frames: int = 9
     min_far_clear_px: float = 3.0
     target_far_row: float = 0.15
     far_row_band: tuple[float, float] = (0.07, 0.30)
@@ -157,6 +184,13 @@ class SetupCheckConfig:
     blur_variance: float = 15.0
     min_line_share: float = 0.0005
     preview_width: int = 1280
+    min_sampled_frames: int = 4
+    clip_samplings: int = 2
+    photo_scale: float = 0.8
+    photo_crop: float = 0.03
+    front_margin_m: float = 1.5
+    front_margin_rows: float = 0.12
+    max_front_paint: float = 0.25
 
 
 @dataclass(frozen=True)
@@ -351,6 +385,55 @@ class Prediction:
 
 
 @dataclass(frozen=True)
+class Confirmation:
+    """Whether the court was found in the same place when read more than one way.
+
+    One reading of one picture can land on the wrong court: with a
+    neighbouring court in view, which placement wins can flip with the
+    exact frames blended (2026-08-18 part 2). So the picture is read
+    several ways and the court is compared between readings with the rule
+    the tracker uses to confirm its own calibration
+    (`pipeline.same_placement`, `PipelineConfig.calibration_confirmations`).
+
+    Attributes:
+        method: "samplings" (a clip: all frames blended, then interleaved
+            subsets) or "perturbations" (a photo, or a clip with too few
+            frames: the picture as it is, scaled down, cropped).
+        tried: Every reading, in order.
+        agreeing: The readings that put the court where the reported one is.
+        elsewhere: Readings that put it somewhere else, as (reading, pixels
+            from the reported court).
+        abstained: Readings that found no court (or one that failed the
+            plausibility check), as (reading, reason).
+        needed: Readings that must agree (`calibration_confirmations`).
+        confirmed: True when at least `needed` agree and none disagree.
+        note: One plain sentence for the person checking.
+    """
+
+    method: str
+    tried: tuple[str, ...]
+    agreeing: tuple[str, ...]
+    elsewhere: tuple[tuple[str, float], ...]
+    abstained: tuple[tuple[str, str], ...]
+    needed: int
+    confirmed: bool
+    note: str
+
+    def to_dict(self) -> dict:
+        """Serialises to plain JSON-ready types."""
+        return {
+            "method": self.method,
+            "tried": list(self.tried),
+            "agreeing": list(self.agreeing),
+            "elsewhere": [{"reading": name, "px": round(px, 1)} for name, px in self.elsewhere],
+            "abstained": [{"reading": name, "reason": why} for name, why in self.abstained],
+            "needed": self.needed,
+            "confirmed": self.confirmed,
+            "note": self.note,
+        }
+
+
+@dataclass(frozen=True)
 class SetupCheck:
     """The camera check's verdict - or why there is none.
 
@@ -372,6 +455,8 @@ class SetupCheck:
             cumulative, each labelled as predicted.
         conditions: Lighting/colour remarks (`conditions.compare`).
         limits: What this check cannot know, one sentence each.
+        confirmation: How the court was confirmed (or why it could not
+            be); None when the picture was not read at all (upright).
         preview: Annotated RGB preview, or None.
     """
 
@@ -390,6 +475,7 @@ class SetupCheck:
     predictions: tuple[Prediction, ...] = ()
     conditions: tuple[str, ...] = ()
     limits: tuple[str, ...] = ()
+    confirmation: Confirmation | None = None
     preview: np.ndarray | None = field(default=None, repr=False, compare=False)
 
     @property
@@ -420,6 +506,7 @@ class SetupCheck:
             "predictions": [item.to_dict() for item in self.predictions],
             "conditions": list(self.conditions),
             "limits": list(self.limits),
+            "confirmation": None if self.confirmation is None else self.confirmation.to_dict(),
         }
 
     def preview_jpeg(self, quality: int = 85) -> bytes | None:
@@ -871,7 +958,10 @@ def load_input(
 
 
 def abstention_hints(
-    frame: np.ndarray, tracker: TrackerConfig, config: SetupCheckConfig
+    frame: np.ndarray,
+    tracker: TrackerConfig,
+    config: SetupCheckConfig,
+    misplaced: bool = False,
 ) -> tuple[str, ...]:
     """Says what the picture itself suggests went wrong.
 
@@ -882,11 +972,20 @@ def abstention_hints(
         frame: The analysed RGB frame.
         tracker: Supplies the line-detection settings.
         config: Supplies the thresholds.
+        misplaced: The detector found lines that fit a court only from a
+            camera beside it or far behind it (`court.outside_camera_bounds`);
+            the first hint then says where to stand.
 
     Returns:
         Hints, most likely first; always ends with the setup basics.
     """
     hints = []
+    if misplaced:
+        hints.append(
+            "The phone looks to be beside the court or far behind it. Stand behind the middle "
+            "of the near baseline - the end you will film from - and point the phone straight "
+            "down the court."
+        )
     height, width = frame.shape[:2]
     grey = cv2.cvtColor(np.ascontiguousarray(frame), cv2.COLOR_RGB2GRAY)
     brightness = float(grey.mean())
@@ -1208,7 +1307,472 @@ def _limits(source: SourceInfo) -> tuple[str, ...]:
             "A photo's framing can differ from video mode (video crops the sensor, more with "
             "stabilisation on). Five seconds of video in the recording mode is more exact."
         )
+        limits.append(
+            "One photo cannot confirm the court: with a neighbouring court or other straight "
+            "edges in view, one moment can fit the wrong place. Five seconds of video is read "
+            "several ways and a court is reported only when the readings agree."
+        )
     return tuple(limits)
+
+
+def _placement_reason(reason: str) -> str:
+    """Rewords a camera-position abstention for a camera still being placed.
+
+    The detector's wording is written for the tracker, whose camera is
+    already in place, so it blames another court's lines. Before a match the
+    likelier cause is the phone itself standing beside the court or far
+    behind it, so that is said instead; any camera position the detector
+    measured is kept.
+
+    Args:
+        reason: A reason `court.outside_camera_bounds` accepts.
+
+    Returns:
+        The reason to show.
+    """
+    found = (
+        ""
+        if reason == court_module.BESIDE_OR_FAR_BEHIND
+        else " " + reason.removesuffix(court_module.WRONG_COURT_TAIL)
+    )
+    return (
+        "The court could not be measured from where the phone stands: the lines in view fit "
+        "a court only as seen from beside it or far behind it, not from behind its near "
+        "baseline." + found
+    )
+
+
+# --------------------------------------------------------------------------
+# Confirming the court
+# --------------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class Reading:
+    """One reading of the picture and the court it found.
+
+    Attributes:
+        label: What was read, for the person ("all 9 frames", "scaled to 80%").
+        image: The analysed frame the reading stands for, full size.
+        result: Its calibration, mapped to `image`'s pixels, or the
+            abstention.
+        rejected: Why a calibration that was found is not believed
+            (`paint_in_front`); None when it is, or when there is none.
+    """
+
+    label: str
+    image: np.ndarray = field(repr=False)
+    result: CalibrationResult
+    rejected: str | None = None
+
+    @property
+    def ok(self) -> bool:
+        """Whether this reading found a court that is believed."""
+        return self.result.ok and self.rejected is None
+
+    @property
+    def reason(self) -> str | None:
+        """Why this reading has no court; None when it has one."""
+        return None if self.ok else (self.rejected or self.result.reason)
+
+
+def views(
+    frames: list[np.ndarray], config: SetupCheckConfig
+) -> tuple[str, list[tuple[str, np.ndarray, np.ndarray | None]]]:
+    """The ways the picture is read.
+
+    A clip with enough frames is read as all of them blended and as each
+    interleaved subset blended on its own - the frame choice is exactly
+    what flipped the fit between courts on 2026-08-18 part 2. A photo (or
+    a clip with too few frames) is read as it is, scaled down and cropped:
+    none of these changes what is in view, so a fit that moves with them
+    was balanced between two placements.
+
+    Args:
+        frames: Same-sized RGB frames (one for a photo).
+        config: Supplies the samplings and the perturbations.
+
+    Returns:
+        (method, [(label, image to fit, 3x3 map from its pixels to the
+        full frame's, or None when they are the same)]). The first view is
+        always the whole picture.
+    """
+    full = court_module.median_frame(frames)
+    if len(frames) >= max(2, config.min_sampled_frames):
+        found = [(f"all {len(frames)} frames", full, None)]
+        step = max(1, config.clip_samplings)
+        for first in range(min(step, len(frames))):
+            subset = frames[first::step]
+            numbers = ", ".join(str(first + 1 + step * k) for k in range(len(subset)))
+            found.append((f"frames {numbers}", court_module.median_frame(subset), None))
+        return "samplings", found
+    height, width = full.shape[:2]
+    found = [("the picture as it is", full, None)]
+    if 0.0 < config.photo_scale < 1.0:
+        size = (round(width * config.photo_scale), round(height * config.photo_scale))
+        small = cv2.resize(full, size, interpolation=cv2.INTER_AREA)
+        back = np.diag([width / size[0], height / size[1], 1.0])
+        found.append((f"scaled to {config.photo_scale:.0%}", small, back))
+    if 0.0 < config.photo_crop < 0.5:
+        dx, dy = round(width * config.photo_crop), round(height * config.photo_crop)
+        cut = np.ascontiguousarray(full[dy : height - dy, dx : width - dx])
+        back = np.array([[1.0, 0.0, dx], [0.0, 1.0, dy], [0.0, 0.0, 1.0]])
+        found.append((f"cropped by {config.photo_crop:.0%} at each edge", cut, back))
+    return "perturbations", found
+
+
+def _onto_frame(
+    calibration: Calibration, back: np.ndarray, size: tuple[int, int], tracker: TrackerConfig
+) -> Calibration:
+    """Re-expresses a calibration of a scaled or cropped view in the full frame's pixels.
+
+    The homography is mapped, and so is every figure of its quality that is
+    counted in pixels: the metres one pixel covers are measured again on the
+    mapped homography, the residuals and the line bow scaled, and the setup
+    score recombined against the full frame's residual limit - otherwise a
+    scaled reading reported as the tightest would show a far end coarser by
+    the scale (0.35 against 0.28 m/px at 80%). Shares (support, lines found)
+    and metres on the court do not depend on the pixel size and are kept.
+
+    Args:
+        calibration: The view's calibration, in the view's pixels.
+        back: 3x3 map from the view's pixels to the full frame's.
+        size: The full frame's (width, height).
+        tracker: Supplies the residual limit and the far-depth scale of the score.
+
+    Returns:
+        The calibration in the full frame's pixels.
+    """
+    homography = back @ calibration.homography
+    moved = replace(
+        calibration, homography=homography, inverse=np.linalg.inv(homography), image_size=size
+    )
+    quality = calibration.quality
+    scale = math.sqrt(abs(float(np.linalg.det(back[:2, :2]))))
+
+    def metres_per_pixel(at: tuple[float, float], toward: tuple[float, float]) -> float:
+        here, there = moved.to_image([at, (at[0] + toward[0], at[1] + toward[1])])
+        return math.hypot(*toward) / float(np.linalg.norm(there - here))
+
+    far = metres_per_pixel((0.0, COURT_LENGTH_M), (0.0, -0.5))
+    residual = quality.residual_px_median * scale
+    lines = quality.lines_found
+    share = None if lines is None else len(lines) / len(court_template(moved.template_kind).lines)
+    settings = tracker.calibration
+    score = calibrate._setup_score(
+        far,
+        residual,
+        settings.max_residual_px * math.hypot(*size),
+        share,
+        settings.max_far_depth_m_per_px,
+    )
+    bow = quality.line_bow_px
+    return replace(
+        moved,
+        quality=replace(
+            quality,
+            residual_px_median=residual,
+            residual_px_max=quality.residual_px_max * scale,
+            near_depth_m_per_px=metres_per_pixel((0.0, 0.0), (0.0, 0.5)),
+            far_depth_m_per_px=far,
+            far_lateral_m_per_px=metres_per_pixel((0.0, COURT_LENGTH_M), (0.5, 0.0)),
+            setup_score=score,
+            line_bow_px=None if bow is None else bow * scale,
+        ),
+    )
+
+
+def _ground_side(calibration: Calibration, points: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    """Court positions of image points, and whether each is on the court's side of the horizon."""
+    lifted = np.hstack([points, np.ones((len(points), 1))]) @ calibration.inverse.T
+    centre = calibration.to_image([(0.0, NET_Y_M)])[0]
+    sign = np.sign((calibration.inverse @ np.append(centre, 1.0))[2])
+    ground = np.sign(lifted[:, 2]) == sign
+    with np.errstate(divide="ignore", invalid="ignore"):
+        on_court = lifted[:, :2] / lifted[:, 2:3]
+    return on_court, ground
+
+
+def paint_in_front(
+    calibration: Calibration,
+    frame: np.ndarray,
+    tracker: TrackerConfig,
+    config: SetupCheckConfig,
+) -> float:
+    """The longest painted line a fit puts between the camera and its near baseline.
+
+    The camera stands behind the near baseline, so in a right fit the
+    picture below that line shows run-off ground and nothing painted. A
+    court fitted to trees, sky, a fence or a building puts its near
+    baseline high in the picture, leaving the real court's long lines
+    "in front" of it - which no court can have. "In front" is judged on
+    the court (`front_margin_m`) and in the picture (`front_margin_rows`
+    below the near baseline), because a wildly magnified fit can put the
+    real lines a picture's width away yet under a metre in front of it.
+    Uses the detector's own line mask and segment finder, unchanged.
+
+    Args:
+        calibration: The fit, in `frame`'s pixels.
+        frame: The analysed RGB frame.
+        tracker: Supplies the line-detection settings.
+        config: Supplies `front_margin_m` and `front_margin_rows`.
+
+    Returns:
+        The longest such segment as a share of the frame width; 0 when
+        there is none.
+    """
+    segments = court_module.find_segments(
+        court_module.line_mask(frame, tracker.court), tracker.court
+    )
+    if not len(segments):
+        return 0.0
+    points = segments.reshape(-1, 2)
+    on_court, ground = _ground_side(calibration, points)
+    front = (ground & (on_court[:, 1] < -config.front_margin_m)).reshape(-1, 2).all(axis=1)
+    half = DOUBLES_WIDTH_M / 2
+    left, right = calibration.to_image([(-half, 0.0), (half, 0.0)])
+    net = calibration.to_image([(0.0, NET_Y_M)])[0]
+    along = right - left
+    normal = np.array([-along[1], along[0]]) / np.hypot(*along)
+    towards_camera = normal * np.sign(np.dot(left - net, normal))
+    below = ((points - left) @ towards_camera).reshape(-1, 2)
+    front |= (below > config.front_margin_rows * frame.shape[0]).all(axis=1)
+    if not front.any():
+        return 0.0
+    lengths = np.hypot(segments[:, 2] - segments[:, 0], segments[:, 3] - segments[:, 1])
+    return float(lengths[front].max() / frame.shape[1])
+
+
+def read_view(
+    label: str,
+    image: np.ndarray,
+    back: np.ndarray | None,
+    frame: np.ndarray,
+    tracker: TrackerConfig,
+    config: SetupCheckConfig,
+) -> Reading:
+    """Fits the court to one view and checks the fit is somewhere a court can be.
+
+    Args:
+        label: The view's name.
+        image: What is fitted.
+        back: Map from `image`'s pixels to `frame`'s, or None when `image`
+            is a full frame itself.
+        frame: The full frame the reading stands for.
+        tracker: Court detection and calibration settings (unchanged).
+        config: Supplies the plausibility limits.
+
+    Returns:
+        The reading.
+    """
+    result: CalibrationResult = calibrate.calibrate_frame(image, tracker)
+    target = image if back is None else frame
+    if not result.ok:
+        return Reading(label, target, result)
+    if back is not None:
+        size = (frame.shape[1], frame.shape[0])
+        calibration = _onto_frame(result.calibration, back, size, tracker)
+        result = replace(result, calibration=calibration, quality=calibration.quality)
+    share = paint_in_front(result.calibration, target, tracker, config)
+    rejected = None
+    if share > config.max_front_paint:
+        rejected = (
+            "The court that fitted best lies above painted lines nearer the camera than its "
+            f"own near baseline (one {share:.0%} of the frame wide, where only run-off ground "
+            "can be), so it was fitted to straight edges higher in the picture - trees, a "
+            "fence, a building or another court - not to the court in front of the phone."
+        )
+        logger.info("Setup check: %s rejected: %s", label, rejected)
+    return Reading(label, target, result, rejected)
+
+
+def confirm(
+    method: str, readings: list[Reading], tracker: TrackerConfig
+) -> tuple[Confirmation, Reading | None]:
+    """Groups the readings' courts by the tracker's own same-placement rule.
+
+    The reading of the whole picture anchors the group when it found a
+    court; otherwise the largest group does (the earliest on a tie). Of the
+    readings in the group, the one whose court lies most on painted line
+    (`CalibrationQuality.support`) is reported: readings inside the jump
+    limit are the same court, but not equally tight on it.
+
+    Args:
+        method: "samplings" or "perturbations" (see `views`).
+        readings: Every reading, the whole picture first.
+        tracker: Supplies `PipelineConfig.max_recalibrate_jump` and
+            `calibration_confirmations`.
+
+    Returns:
+        (the confirmation, the reading to report - None when no reading
+        found a court).
+    """
+    fraction = tracker.pipeline.max_recalibrate_jump
+    needed = max(1, tracker.pipeline.calibration_confirmations)
+    found = [(index, reading.result) for index, reading in enumerate(readings) if reading.ok]
+    abstained = tuple((r.label, str(r.reason)) for r in readings if not r.ok)
+    tried = tuple(r.label for r in readings)
+    if not found:
+        note = (
+            f"None of the {len(readings)} readings of the picture found a court that "
+            "could be believed."
+        )
+        return Confirmation(method, tried, (), (), abstained, needed, False, note), None
+    groups = [pipeline_stage.same_placement(found, item[1].calibration, fraction) for item in found]
+    group = groups[0] if found[0][0] == 0 else max(groups, key=len)
+    anchor = readings[group[0][0]]
+    members = {index for index, _ in group}
+    elsewhere = tuple(
+        (readings[index].label, calibrate.drift_px(anchor.result.calibration, result.calibration))
+        for index, result in found
+        if index not in members
+    )
+    agreeing = tuple(readings[index].label for index in sorted(members))
+    confirmed = len(agreeing) >= needed and not elsewhere
+    limit = pipeline_stage.jump_limit_px(anchor.result.calibration, fraction)
+    if elsewhere:
+        far = max(elsewhere, key=lambda item: item[1])
+        note = (
+            f"Two courts may be in view, or straight edges elsewhere fit as well as the court: "
+            f"reading {far[0]} put the court {far[1]:.0f} px from where {anchor.label} put it - "
+            f"more than the {limit:.0f} px the tracker allows for the same court."
+        )
+    elif confirmed:
+        note = (
+            f"The same court was found in {len(agreeing)} of {len(readings)} readings "
+            f"({'; '.join(agreeing)}), within the {limit:.0f} px the tracker allows."
+        )
+        if method == "perturbations":
+            note += (
+                " One picture is still one moment: five seconds of video can confirm the court "
+                "across frames."
+            )
+    else:
+        note = (
+            f"Only {len(agreeing)} of {len(readings)} readings found a court "
+            f"({'; '.join(agreeing)}) and the tracker wants {needed} to agree before it "
+            "trusts one."
+        )
+    confirmation = Confirmation(
+        method, tried, agreeing, elsewhere, abstained, needed, confirmed, note
+    )
+    best = max(group, key=lambda item: _support(item[1]))
+    return confirmation, readings[best[0]]
+
+
+def _support(result: CalibrationResult) -> float:
+    """How much of a fit's in-frame court lies on painted line; 0 when unmeasured."""
+    quality = result.quality
+    return 0.0 if quality is None or quality.support is None else float(quality.support)
+
+
+READING_RGB = ((40, 205, 140), (240, 110, 80), (80, 160, 255), (255, 214, 0))
+
+
+def readings_preview(readings: list[Reading], config: SetupCheckConfig) -> np.ndarray:
+    """Draws each reading's court in its own colour over the whole picture.
+
+    Shown when the readings disagree or cannot confirm each other, so the
+    person can see which lines were taken for the court.
+
+    Args:
+        readings: Every reading, the whole picture first.
+        config: Supplies the preview width.
+
+    Returns:
+        A new RGB image, `preview_width` wide at most.
+    """
+    canvas = np.ascontiguousarray(readings[0].image).copy()
+    height, width = canvas.shape[:2]
+    thick = max(1, round(width / 640))
+    scale = 0.6 * width / 960
+    row = round(40 * width / 960)
+    for index, reading in enumerate(readings):
+        colour = READING_RGB[index % len(READING_RGB)]
+        if reading.ok or reading.rejected is not None:
+            calibration = reading.result.calibration
+            for line in court_template(calibration.template_kind).lines:
+                points = np.linspace(line.start, line.end, 80)
+                path = calibration.to_image(points)
+                _, ground = _ground_side(calibration, path)
+                keep = ground & np.isfinite(path).all(axis=1) & (np.abs(path) < 1e5).all(axis=1)
+                if keep.sum() >= 2:
+                    cv2.polylines(
+                        canvas, [np.round(path[keep]).astype(np.int32)], False, colour, thick
+                    )
+        state = (
+            "abstained"
+            if reading.result.calibration is None
+            else ("rejected" if reading.rejected else "court")
+        )
+        y = row * (index + 1)
+        cv2.rectangle(canvas, (8, y - row // 2), (8 + row // 2, y), colour, -1)
+        _label(canvas, f"{reading.label}: {state}", (16 + row // 2, y), scale)
+    return _plain_preview(canvas, config)
+
+
+def _distinct(frames: list[np.ndarray]) -> list[np.ndarray]:
+    """The frames with exact repeats left out, in order.
+
+    A clip shorter than the span sampled (or sampled near its end) gives the
+    same decoded frame more than once; blending subsets of repeats would
+    read one picture several times and count it as agreement.
+
+    Args:
+        frames: Decoded frames.
+
+    Returns:
+        Each different frame once, first occurrence kept.
+    """
+    kept: list[np.ndarray] = []
+    for frame in frames:
+        if not any(np.array_equal(frame, seen) for seen in kept):
+            kept.append(frame)
+    return kept
+
+
+AMBIGUOUS_FIT = "Two different court placements fit"
+"""How the detector's abstention begins when two placements score almost alike
+(`court.detect_court`) - the sign of a neighbouring court or other straight
+edges in view, not of a phone that moved."""
+
+
+def _ambiguous(abstained: tuple[tuple[str, str], ...]) -> bool:
+    """Whether any reading abstained because two placements fit almost equally well."""
+    return any(why.startswith(AMBIGUOUS_FIT) for _, why in abstained)
+
+
+FRAME_ONLY_YOUR_COURT = (
+    "Frame only the court you will play on: stand behind the middle of its near "
+    "baseline and aim straight down it, so a neighbouring court's lines sit at the "
+    "edge of the picture or out of it."
+)
+
+
+def _unconfirmed_hints(confirmation: Confirmation, method: str, noun: str) -> list[str]:
+    """What to do when the readings disagree or too few found the court.
+
+    Args:
+        confirmation: The readings' confirmation.
+        method: "samplings" or "perturbations".
+        noun: "photo" or "clip" - what the person sent.
+
+    Returns:
+        Hints, most likely first.
+    """
+    hints = []
+    if confirmation.elsewhere or _ambiguous(confirmation.abstained):
+        hints.append(FRAME_ONLY_YOUR_COURT)
+    if method == "samplings":
+        hints.append(
+            "Keep the phone mounted and still for the whole clip, with nobody standing on the "
+            "lines, and try again."
+        )
+    elif noun == "photo":
+        hints.append("Take five seconds of video from the same spot instead of a photo.")
+    else:
+        hints.append("Take five seconds of video from the same spot.")
+    return hints
 
 
 def check_frames(
@@ -1230,6 +1794,19 @@ def check_frames(
     """
     config = config or SetupCheckConfig()
     tracker = tracker or TrackerConfig()
+    distinct = _distinct(frames)
+    if len(distinct) < len(frames):
+        source = replace(
+            source,
+            frames=len(distinct),
+            notes=(
+                *source.notes,
+                f"{len(frames) - len(distinct)} of the {len(frames)} sampled frames repeat "
+                f"an earlier one exactly, so {len(distinct)} different frame(s) were read - "
+                "a repeat is not a second look at the court.",
+            ),
+        )
+    frames = distinct
     frame = court_module.median_frame(frames)
     height, width = frame.shape[:2]
     if height > width:
@@ -1240,15 +1817,55 @@ def check_frames(
             limits=_limits(source),
             preview=_plain_preview(frame, config),
         )
-    result: CalibrationResult = calibrate.calibrate_frame(frame, tracker)
-    if not result.ok:
+    noun = "photo" if source.kind == "photo" else "clip"
+    method, ways = views(frames, config)
+    readings = [
+        read_view(label, image, back, frame, tracker, config) for label, image, back in ways
+    ]
+    confirmation, chosen = confirm(method, readings, tracker)
+    if chosen is None:
+        whole = readings[0]
+        misplaced = whole.rejected is None and court_module.outside_camera_bounds(
+            whole.result.reason
+        )
+        reason = f"The court could not be measured: {whole.reason}"
+        set_aside = next((r for r in readings[1:] if r.rejected is not None), None)
+        if whole.rejected is None and set_aside is not None:
+            reason += (
+                f" Reading {set_aside.label} found a court but it was set aside: "
+                f"{set_aside.rejected}"
+            )
+        rejected = whole.rejected is not None or set_aside is not None
         return SetupCheck(
-            reason=f"The court could not be measured: {result.reason}",
-            hints=abstention_hints(frame, tracker, config),
+            reason=_placement_reason(whole.result.reason) if misplaced else reason,
+            hints=(
+                *([FRAME_ONLY_YOUR_COURT] if _ambiguous(confirmation.abstained) else []),
+                *abstention_hints(frame, tracker, config, misplaced),
+            ),
             source=source,
             limits=_limits(source),
-            preview=_plain_preview(frame, config),
+            confirmation=confirmation,
+            preview=(
+                readings_preview(readings, config) if rejected else _plain_preview(frame, config)
+            ),
         )
+    if confirmation.elsewhere or (method == "samplings" and not confirmation.confirmed):
+        return SetupCheck(
+            reason=(
+                f"The court could not be confirmed. {confirmation.note} Rather than guess, no "
+                "court is reported; the preview draws each reading's court in its own colour."
+            ),
+            hints=(
+                *_unconfirmed_hints(confirmation, method, noun),
+                *abstention_hints(frame, tracker, config),
+            ),
+            source=source,
+            limits=_limits(source),
+            confirmation=confirmation,
+            preview=readings_preview(readings, config),
+        )
+    frame, result = chosen.image, chosen.result
+    height, width = frame.shape[:2]
     calibration = result.require()
     size = calibration.image_size
     recovered = recover_pose(calibration.homography, size)
@@ -1346,10 +1963,28 @@ def check_frames(
     ).conditions
     for remark in remarks:
         advice.append(Advice("light", IMPROVE, remark[0].upper() + remark[1:] + "."))
+    if not confirmation.confirmed:
+        advice.insert(
+            0,
+            Advice(
+                "confirm",
+                FIX,
+                f"{confirmation.note} "
+                + ("One photo" if noun == "photo" else "A clip this short")
+                + " cannot confirm the court: take five seconds of video from the same spot "
+                "and check again before you trust this.",
+            ),
+        )
     summary = calibrate.setup_advice(quality, tracker.calibration)
     ready = not any(item.severity == FIX for item in advice)
     headline = summary.headline
-    if ready and summary.reshoot:
+    if not confirmation.confirmed:
+        headline = (
+            f"Court not confirmed: only {len(confirmation.agreeing)} of "
+            f"{len(confirmation.tried)} readings of this {noun} found it. Take five seconds of "
+            "video from the same spot before you trust this check."
+        )
+    elif ready and summary.reshoot:
         headline += " Nothing here must change, but see the suggestions."
     elif not ready:
         headline += " Adjust the camera before you record."
@@ -1368,6 +2003,7 @@ def check_frames(
         predictions=tuple(predictions),
         conditions=tuple(remarks),
         limits=_limits(source),
+        confirmation=confirmation,
         preview=annotate(
             frame, calibration, camera, found_lines, view, quality.setup_score, config
         ),

@@ -37,6 +37,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import logging
 import os
 import re
 import zipfile
@@ -50,6 +51,8 @@ MANIFEST_FORMAT = "rally-ai/upload-manifest"
 MANIFEST_VERSION = 1
 _BLOCK = 8 * 1024 * 1024
 _SHA256_HEX = re.compile(r"^[0-9a-f]{64}$")
+
+logger = logging.getLogger(__name__)
 
 
 class UploadIntegrityError(ValueError):
@@ -127,13 +130,23 @@ def verify_zip_member(archive: Path, member: str, expected_sha256: str) -> str:
         The member's digest (equal to expected_sha256).
 
     Raises:
-        UploadIntegrityError: If the member is missing or differs.
+        UploadIntegrityError: If the member is missing or differs. Its text
+            names the member and the archive's bare file name only: it is
+            sent to the phone and kept on the submission, so it never carries
+            the underlying exception, whose text (an OSError's above all)
+            can hold the laptop's full path. That exception goes to the
+            laptop's log instead.
     """
     try:
         with zipfile.ZipFile(archive) as bundle, bundle.open(member) as stream:
             digest, _ = sha256_stream(stream)
     except (KeyError, OSError, zipfile.BadZipFile) as exc:
-        raise UploadIntegrityError(f"{member} could not be read back from {archive.name}: {exc}")
+        logger.error(
+            "Could not read %s back from %s: %s: %s", member, archive, type(exc).__name__, exc
+        )
+        raise UploadIntegrityError(
+            f"{member} could not be read back from the laptop's staged archive ({archive.name})."
+        ) from exc
     if digest != expected_sha256:
         raise UploadIntegrityError(
             f"{member} in {archive.name} does not match what the phone sent "

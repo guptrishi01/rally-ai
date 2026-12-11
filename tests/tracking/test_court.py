@@ -543,8 +543,8 @@ def test_a_search_with_no_candidates_or_no_evidence_finds_nothing():
     nothing = np.zeros((2, SIZE[1], SIZE[0]), dtype=bool)
     config = CourtConfig()
 
-    assert court._best_fit(_families(_ACROSS[:1], _ALONG), template, nothing, config) is None
-    assert court._best_fit(_families(_ACROSS, _ALONG), template, nothing, config) is None
+    assert court._best_fit(_families(_ACROSS[:1], _ALONG), template, nothing, config) == (None, 0)
+    assert court._best_fit(_families(_ACROSS, _ALONG), template, nothing, config)[0] is None
 
 
 def test_clipping_a_segment_to_the_frame():
@@ -629,3 +629,155 @@ def test_refinement_stops_if_the_lines_stop_fixing_a_court(court_image, monkeypa
 
     assert found.ok  # the search's own fit stands, refitted once
     assert len(found.lines) >= 8
+
+
+# --------------------------------------------------------------------------
+# Where the camera stands: placements a camera behind this court can see
+# --------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "camera",
+    [
+        dict(),
+        dict(lateral=3.0, back=10.0, height=5.0),
+        dict(lateral=-20.0, back=50.0),
+        dict(height=2.47, back=5.0, aim_y=6.0),
+    ],
+)
+def test_the_camera_is_recovered_where_it_was_put(camera):
+    from tracking import setup_check
+
+    homography = ground_homography(make_camera(**camera))
+    centres, yaw = court.camera_geometry(np.stack([homography, -2.0 * homography]), SIZE)
+    pose, _ = setup_check.recover_pose(homography, SIZE)
+
+    expected = [camera.get("lateral", 0.0), -camera.get("back", 6.0), camera.get("height", 3.0)]
+    assert centres == pytest.approx(np.array([expected, expected]), abs=1e-6)
+    assert yaw == pytest.approx([pose.yaw_deg, pose.yaw_deg], abs=1e-6)
+
+
+def test_no_camera_is_recovered_where_none_could_be():
+    below = ground_homography(make_camera(height=-3.0, aim_y=9.0))
+    centres, yaw = court.camera_geometry(np.stack([np.eye(3), below]), SIZE)
+
+    assert np.isnan(centres).all() and np.isnan(yaw).all()
+    assert not court.camera_fits(np.eye(3), SIZE).any()
+    assert court.camera_problem(np.eye(3), SIZE).startswith(
+        "The court found cannot be seen by any real camera above it."
+    )
+
+
+def test_a_camera_behind_the_court_fits_and_one_elsewhere_does_not():
+    behind = ground_homography(make_camera())
+    beside = ground_homography(make_camera(lateral=9.0, aim_y=9.0))
+    far_back = ground_homography(make_camera(back=40.0, height=8.0, focal=2.5))
+
+    assert court.camera_fits(np.stack([behind, beside, far_back]), SIZE).tolist() == [
+        True,
+        False,
+        False,
+    ]
+    assert court.camera_problem(behind, SIZE) is None
+    off = court.CameraBounds(enabled=False)
+    assert court.camera_fits(np.stack([beside, far_back]), SIZE, off).all()
+    assert court.camera_problem(beside, SIZE, off) is None
+
+
+@pytest.mark.parametrize(
+    "bounds, words",
+    [
+        (dict(max_lateral_m=0.5), "1.0 m right of its centre line (at most 0.5 m)"),
+        (dict(max_lateral_m=0.5, max_centre_offset=0.3), "right of its centre line"),
+        (dict(max_setback_m=3.0), "6.0 m behind its near baseline (-2 to 3 m)"),
+        (dict(min_height_m=4.0), "3.0 m up (4.0 to 12 m)"),
+        (dict(max_yaw_deg=1.0), "degrees off its length (at most 1)"),
+        (dict(min_baseline_share=1.5), "of the picture's width (a court filmed"),
+        (dict(max_centre_offset=0.01), "its centre line is not in the middle of the picture"),
+    ],
+)
+def test_each_limit_says_what_is_wrong(bounds, words):
+    homography = ground_homography(make_camera(lateral=1.0, aim_y=9.0))
+    if "max_yaw_deg" in bounds:
+        homography = ground_homography(make_camera(lateral=1.0, aim_y=2.0))
+    problem = court.camera_problem(homography, SIZE, court.CameraBounds(**bounds))
+
+    assert problem.startswith("The court found is not one the camera stands behind: ")
+    assert words in problem
+    assert problem.endswith("were fitted instead of this court's.")
+
+
+def test_a_far_centre_mark_out_of_the_picture_fails_the_centre_check():
+    # Aimed at the near service line from up high: the far end is above the frame.
+    homography = ground_homography(make_camera(height=12.0, back=1.0, aim_y=4.0))
+    sideways, inside = court._centre_offsets(homography[None], SIZE)
+
+    assert not inside[0]
+    assert "or the far one is above or below the frame" in court.camera_problem(homography, SIZE)
+
+
+def test_a_search_drops_placements_whose_camera_is_elsewhere():
+    image = render_court(make_camera())
+    config = CourtConfig(camera=court.CameraBounds(max_lateral_m=0.0, max_centre_offset=0.0))
+
+    detection = court.detect_court(image, config)
+
+    assert not detection.ok
+    assert detection.reason.startswith("The lines found fit a court only from a camera beside it")
+
+
+def test_every_vanishing_point_is_a_hypothesis_and_the_first_is_the_classic_one():
+    lines = [
+        court.ImageLine.through((100, 520), (400, 200), support=300),
+        court.ImageLine.through((860, 520), (560, 200), support=300),
+        court.ImageLine.through((0, 300), (200, 100), support=500),
+        court.ImageLine.through((300, 300), (220, 100), support=500),
+        court.ImageLine.through((0, 480), (960, 480)),
+        court.ImageLine.through((0, 400), (960, 402)),
+    ]
+    config = CourtConfig()
+
+    found = court.line_family_hypotheses(lines, SIZE, config)
+    classic = court.classify_lines(lines, SIZE, config)
+
+    assert len(found) == 2
+    assert found[0] == classic
+    assert {ln.support for ln in found[1].longitudinal} == {300}
+    assert court.line_family_hypotheses(lines, SIZE, CourtConfig(vanishing_hypotheses=1)) == [
+        classic
+    ]
+    assert court.line_family_hypotheses(lines[4:], SIZE, config) == []
+
+
+def test_clutter_converging_elsewhere_no_longer_hides_the_court():
+    camera = make_camera()
+    image = render_court(camera)
+    for x in range(-400, 1400, 60):  # bright lines all running to a point in the sky
+        cv2.line(image, (x, 540), (900, -200), (250, 250, 250), 2)
+    marks = np.array([[0.0, 0.0], [0.0, 23.77], [-4.115, 0.0], [4.115, 23.77]])
+    truth = court.project(ground_homography(camera), marks)
+
+    def found(hypotheses):
+        detection = court.detect_court(image, CourtConfig(vanishing_hypotheses=hypotheses))
+        if not detection.ok:
+            return False
+        return np.allclose(court.project(detection.homography, marks), truth, atol=5)
+
+    assert not found(1)
+    assert found(3)
+
+
+def test_a_different_placement_from_another_hypothesis_counts_as_a_rival():
+    template = court.court_template()
+    homography = ground_homography(make_camera())
+    fit = court._Fit(homography, template, 4.0, 0.9, 0.1)
+    same = court._Fit(homography, template, 3.9, 0.9, 0.0)
+    moved = court._Fit(ground_homography(make_camera(lateral=-3.0)), template, 3.0, 0.9, 0.0)
+    config = CourtConfig()
+
+    assert court._rival_share(fit, [same], SIZE, config) == 0.0
+    assert court._rival_share(fit, [same, moved], SIZE, config) == pytest.approx(0.75)
+    # A winner mostly out of the frame is compared on its corners.
+    offset = np.array([[1.0, 0, 5000], [0, 1.0, 5000], [0, 0, 1.0]])
+    away = court._Fit(offset, template, 4.0, 0.9, 0.0)
+    assert court._rival_share(away, [moved], SIZE, config) == pytest.approx(0.75)

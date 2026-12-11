@@ -265,28 +265,35 @@ def test_scoring_counts_every_measure_with_its_denominator():
         ]
     }
     result = ball_task.score_task(labels, task, lookups, within_px=(5.0, 10.0), end_of=end_of)
-    assert result["labelled"] == 4 and result["set_aside_uncertain"] == 1
+    # b3 was labelled on a stepped-to frame: scored apart, in no other figure
+    assert result["labelled"] == 3 and result["set_aside_uncertain"] == 1
     assert result["not_in_task"] == 1 and result["moved_off_sample"] == 1
     classic = result["detectors"]["classic"]["all"]
-    assert classic["ball_visible"] == 3 and classic["ball_not_visible"] == 1
-    assert classic["within_5px"]["recall"] == {"hits": 3, "total": 3, "value": 1.0}
-    assert classic["within_5px"]["precision"]["hits"] == 3
-    assert classic["within_5px"]["precision"]["total"] == 4
+    assert classic["ball_visible"] == 2 and classic["ball_not_visible"] == 1
+    assert classic["within_5px"]["recall"] == {"hits": 2, "total": 2, "value": 1.0}
+    assert classic["within_5px"]["precision"]["hits"] == 2
+    assert classic["within_5px"]["precision"]["total"] == 3
     assert classic["false_ball"] == {"hits": 1, "total": 1, "value": 1.0}
     v2 = result["detectors"]["v2"]["all"]
-    assert v2["missed"] == {"hits": 1, "total": 3, "value": 1 / 3}
+    assert v2["missed"] == {"hits": 1, "total": 2, "value": 0.5}
     assert v2["within_10px"]["recall"]["hits"] == 1
-    assert v2["within_10px"]["placed_wrong"]["hits"] == 1
+    assert v2["within_10px"]["placed_wrong"]["hits"] == 0
     assert v2["false_ball"]["hits"] == 0
-    assert result["detectors"]["short"]["all"]["not_covered"] == 4
+    stepped = result["stepped"]["v2"]["stepped:all"]
+    assert stepped["ball_visible"] == 1 and stepped["within_10px"]["placed_wrong"]["hits"] == 1
+    assert result["detectors"]["short"]["all"]["not_covered"] == 3
+    assert result["population"] is None  # a version-1 task records no probabilities
+    assert result["false_positive"]["classic"]["rate"] is None  # 1 no-ball label: refused
     groups = list(result["detectors"]["v2"])
     assert groups[0] == "all"
     assert groups.index("stratum:disagree") < groups.index("stratum:random")
     assert groups.index("stratum:random") < groups.index("block:b1") < groups.index("half:far")
     assert groups[-1] == "tag:far"
     lines = ball_task.report_lines(result)
-    assert any("not covered: 4" in line for line in lines)
-    assert any(line.startswith("  classic") and "3/3 (100%)" in line for line in lines)
+    assert any("not covered: 3" in line for line in lines)
+    assert any(line.startswith("  classic") and "2/2 (100%)" in line for line in lines)
+    assert any("stepped-to frames" in line for line in lines)
+    assert any("at least 50 needed" in line for line in lines)
     assert any("n/a" in line for line in ball_task.report_lines(result, radius=5.0))
 
 
@@ -298,7 +305,7 @@ def test_scoring_without_a_calibration_leaves_out_the_halves():
     odd = {"entries": [{"id": "b1", "pts": 1.5, "stratum": "random", "block": "b", "tags": []}]}
     result = ball_task.score_task(labels, odd, {"a": lookup(0, 2)}, end_of=lambda x, y: None)
     assert not any(g.startswith("half:") for g in result["detectors"]["a"])
-    assert ball_task._group_order("other:x")[0] == 5
+    assert ball_task._group_order("other:x")[0] == 7  # after every known kind of group
 
 
 def test_a_blind_label_file_records_no_prefill(tmp_path):
@@ -331,3 +338,169 @@ def test_a_blind_label_file_records_no_prefill(tmp_path):
     data["blind"] = "yes"
     with pytest.raises(LabelFileError, match="blind"):
         benchmark.validate(data)
+
+
+def test_the_cluster_bootstrap_has_known_answers_and_is_reproducible():
+    clusters = ["r1", "r1", "r2", "r2", "r3", "r3"]
+    certain = ball_task.cluster_bootstrap([True] * 6, [False] * 6, clusters, resamples=500)
+    assert certain["difference"] == 1.0 and certain["ci95"] == [1.0, 1.0]
+    assert certain["a_only"] == 6 and certain["b_only"] == 0 and certain["clusters"] == 3
+    # one cluster each way: every resample's difference is -1, 0 or 1
+    even = ball_task.cluster_bootstrap(
+        [True, True, False, False], [False, False, True, True], ["x", "x", "y", "y"]
+    )
+    assert even["difference"] == 0.0 and even["ci95"] == [-1.0, 1.0]
+    rng = np.random.default_rng(3)
+    a, b = rng.random(200) < 0.7, rng.random(200) < 0.5
+    groups = [f"r{k // 4}" for k in range(200)]
+    first = ball_task.cluster_bootstrap(a, b, groups, seed=7)
+    assert first == ball_task.cluster_bootstrap(a, b, groups, seed=7)
+    assert first["ci95"][0] <= first["difference"] <= first["ci95"][1]
+    lonely = ball_task.cluster_bootstrap([True], [False], ["r1"])
+    assert lonely["ci95"] is None and "fewer than two clusters" in lonely["note"]
+    empty = ball_task.cluster_bootstrap([], [], [])
+    assert empty["difference"] is None and empty["frames"] == 0
+
+
+def test_runs_of_identical_frames_do_not_narrow_the_interval():
+    """Four copies of each frame give the interval of the frames alone, not a narrower one."""
+    rng = np.random.default_rng(1)
+    a, b = rng.random(40) < 0.6, rng.random(40) < 0.4
+    alone = ball_task.cluster_bootstrap(a, b, [f"r{k}" for k in range(40)], seed=2)
+    copied = ball_task.cluster_bootstrap(
+        np.repeat(a, 4), np.repeat(b, 4), [f"r{k}" for k in range(40) for _ in range(4)], seed=2
+    )
+    assert copied["ci95"] == alone["ci95"] and copied["frames"] == 160
+
+
+def _v2_entry(ident, pts, probability, run, **extra):
+    return {
+        "id": ident,
+        "pts": pts,
+        "stratum": extra.pop("stratum", "control"),
+        "primary_stratum": "far",
+        "block": "q1",
+        "tags": [],
+        "run_id": run,
+        "sampling_probability": probability,
+        **extra,
+    }
+
+
+def _half_gone(end=10.0):
+    """A track with a ball before 5 s and none after."""
+    track = lookup(0, end)
+    track.state[track.frame_pts >= 5] = 0
+    track.image_xy[track.frame_pts >= 5] = np.nan
+    return track
+
+
+def test_population_rates_are_weighted_by_sampling_probability():
+    task = {
+        "entries": [
+            _v2_entry("b1", 1.0, 1.0, "c1"),  # found; certain to be chosen
+            _v2_entry("b2", 6.0, 0.25, "c2", stratum="far"),  # missed; one in four chosen
+        ]
+    }
+    labels = {"ball": [_label("b1", pts=1.0), _label("b2", pts=6.0)]}
+    result = ball_task.score_task(labels, task, {"a": _half_gone()})
+    assert result["detectors"]["a"]["all"]["within_10px"]["recall"]["value"] == 0.5  # raw
+    population = result["population"]["a"]
+    assert population["recall"] == {"frames": 2, "value": pytest.approx(1 / 5)}
+    assert population["missed"]["value"] == pytest.approx(4 / 5)
+    assert population["false_ball"] == {"frames": 0, "value": None}
+    assert "primary:far" in result["detectors"]["a"]
+    assert any("Population estimate" in line for line in ball_task.report_lines(result))
+
+
+def test_false_ball_rates_need_enough_no_ball_frames_and_hidden_balls_are_apart():
+    entries = [_v2_entry(f"b{k}", t, 0.5, f"c{k}") for k, t in enumerate((1.0, 6.0, 7.0, 2.0))]
+    labels = {
+        "ball": [
+            {**_label("b0", "not_visible", pts=1.0), "visibility_tier": "absent"},  # false ball
+            _label("b1", "not_visible", pts=6.0),  # an older label: no tier
+            _label("b2", "not_visible", pts=7.0),
+            {**_label("b3", "not_visible", pts=2.0), "visibility_tier": "hidden"},
+        ]
+    }
+    track = {"a": _half_gone()}
+    refused = ball_task.score_task(labels, {"entries": entries}, track, min_no_ball=4)
+    fp = refused["false_positive"]["a"]
+    assert fp["rate"] is None and fp["no_ball_frames"] == 3 and "at least 4" in fp["refused"]
+    assert fp["hidden_frames"] == 1 and fp["ball_placed_while_hidden"] == 1
+    reported = ball_task.score_task(labels, {"entries": entries}, track, min_no_ball=3)
+    fp = reported["false_positive"]["a"]
+    assert fp["rate"] == pytest.approx(1 / 3) and fp["refused"] is None
+    groups = reported["detectors"]["a"]
+    assert groups["tier:hidden"]["ball_not_visible"] == 0
+    assert groups["tier:hidden"]["ball_hidden"] == 1
+    assert groups["tier:absent"]["false_ball"]["hits"] == 1
+    lines = ball_task.report_lines(reported)
+    assert any("1/3 (33.3%)" in line and "hidden" in line for line in lines)
+
+
+def test_hidden_balls_are_not_counted_as_no_ball_frames_or_false_balls_in_any_group():
+    """The group table agrees with `false_positive`: a hidden ball is counted apart."""
+    entries = [_v2_entry(f"b{k}", t, 0.5, f"c{k}") for k, t in enumerate((1.0, 6.0, 2.0))]
+
+    def labelled(tiers):
+        return {
+            "ball": [
+                {**_label(f"b{k}", "not_visible", pts=t), "visibility_tier": tier}
+                for k, (t, tier) in enumerate(zip((1.0, 6.0, 2.0), tiers))
+            ]
+        }
+
+    track = {"a": _half_gone()}  # a ball at 1.0 s and 2.0 s, none at 6.0 s
+    result = ball_task.score_task(
+        labelled(("hidden", "hidden", "absent")), {"entries": entries}, track
+    )
+    every = result["detectors"]["a"]["all"]
+    assert every["ball_not_visible"] == 1
+    assert every["false_ball"] == {"hits": 1, "total": 1, "value": 1.0}
+    assert every["ball_hidden"] == 2
+    assert every["ball_placed_while_hidden"] == {"hits": 1, "total": 2, "value": 0.5}
+    assert every["labelled_frames"] == 3
+    assert every["within_10px"]["precision"]["total"] == 1  # the hidden ball is not a placement
+    fp = result["false_positive"]["a"]
+    assert (fp["false_ball"], fp["no_ball_frames"]) == (1, 1)
+    assert (fp["ball_placed_while_hidden"], fp["hidden_frames"]) == (1, 2)
+    lines = ball_task.report_lines(result)
+    hidden_lines = [line for line in lines if line.strip().startswith("hidden ball:")]
+    assert hidden_lines and "2 frame(s)" in hidden_lines[0] and "1/2" in hidden_lines[0]
+    assert not any("hidden ball" in line for line in lines if line.startswith("  a "))
+    # the first hidden label (a ball placed on it) relabelled absent is a false ball
+    absent = ball_task.score_task(
+        labelled(("absent", "hidden", "absent")), {"entries": entries}, track
+    )["detectors"]["a"]["all"]
+    assert absent["false_ball"] == {"hits": 2, "total": 2, "value": 1.0}
+    assert absent["ball_hidden"] == 1
+
+
+def test_a_hidden_ball_on_a_stepped_to_frame_is_counted_apart_too():
+    entries = [_v2_entry("b0", 1.0, 0.5, "c0")]
+    labels = {
+        "ball": [{**_label("b0", "not_visible", pts=1.0 + 1 / FPS), "visibility_tier": "hidden"}]
+    }
+    result = ball_task.score_task(labels, {"entries": entries}, {"a": _half_gone()})
+    stepped = result["stepped"]["a"]["stepped:all"]
+    assert stepped["ball_hidden"] == 1 and stepped["false_ball"]["total"] == 0
+    lines = ball_task.report_lines(result)
+    assert any(line.strip().startswith("hidden ball: 1 frame(s)") for line in lines)
+
+
+def test_pairs_are_compared_on_the_same_frames_with_a_cluster_interval():
+    classic, v2 = lookup(0, 10), lookup(0, 10)
+    v2.image_xy[:, 0] += 30.0  # v2 always 30 px off
+    entries = [_v2_entry(f"b{k}", 0.5 + k * 0.1, 0.5, f"c{k // 3}") for k in range(9)]
+    labels = {"ball": [_label(e["id"], pts=e["pts"]) for e in entries]}
+    result = ball_task.score_task(
+        labels, {"entries": entries}, {"classic": classic, "v2": v2}, resamples=200
+    )
+    (pair,) = result["comparisons"]
+    hit = pair["hit_rate"]
+    assert (pair["a"], pair["b"]) == ("classic", "v2")
+    assert hit["difference"] == 1.0 and hit["ci95"] == [1.0, 1.0] and hit["clusters"] == 3
+    assert pair["false_ball"]["frames"] == 0
+    lines = ball_task.report_lines(result)
+    assert any("classic - v2 hit_rate" in line and "[+1.000, +1.000]" in line for line in lines)

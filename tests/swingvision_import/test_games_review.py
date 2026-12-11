@@ -122,6 +122,22 @@ def test_an_unfinished_game_is_listed_and_blocks_finalize(tmp_path):
     assert row == (6, 2)
 
 
+def test_a_one_point_last_game_says_1_point_not_1_points():
+    games = _six_two()
+    games.append(_game(True, [True]))  # a lone point after the set's last game
+    record = _record(games, gr.build_target([(6, 2)]))
+    messages = [i["message"] for i in gr.view(record).discrepancies]
+    lone = [m for m in messages if "(point 33, 1 point)" in m]
+    assert len(lone) == 1
+    assert "1 points" not in lone[0]
+    assert "last game recorded" in lone[0]
+    # A multi-point game keeps the plural.
+    games = _six_two()
+    games[2] = _game(True, [True, True, False])
+    many = gr.view(_record(games, gr.build_target([(6, 2)]))).discrepancies[0]["message"]
+    assert "3 points)" in many
+
+
 def test_two_open_games_shared_between_players_get_no_suggestion():
     games = _six_two()
     games[0] = _game(True, [True, True])
@@ -144,7 +160,15 @@ def test_a_point_with_no_winner_leaves_its_game_open():
     record = _record(_six_two(), gr.build_target([(6, 2)]))
     record.sets[0].points[0].point_won = None
     item = gr.view(record).discrepancies[0]
-    assert "1 of its points have no winner yet" in item["message"]
+    assert "1 of its points has no winner yet" in item["message"]
+
+
+def test_two_points_with_no_winner_take_the_plural_verb():
+    record = _record(_six_two(), gr.build_target([(6, 2)]))
+    record.sets[0].points[0].point_won = None
+    record.sets[0].points[1].point_won = None
+    item = gr.view(record).discrepancies[0]
+    assert "2 of its points have no winner yet" in item["message"]
 
 
 def test_a_game_served_by_both_players_is_listed():
@@ -310,6 +334,22 @@ def test_summary_notes_name_the_games_and_what_does_not_add_up():
     assert gr.summary_notes(sheet)[1].startswith("Set 1 counts 6-2")
 
 
+def test_a_set_made_only_by_the_entered_score_is_not_counted_as_found():
+    # A short recording: 7 games, all inside set 1, with "6-4, 6-3" entered.
+    games = [_game(i % 2 == 0, HOLD if i % 2 == 0 else LOSE) for i in range(7)]
+    record = _record(games, gr.build_target([], parse_score("6-4, 6-3")))
+    assert [len(s.games) for s in gr.view(record).sets] == [7, 0]
+    notes = gr.summary_notes(record)
+    assert notes[0].startswith(
+        "Games come from changes of server: 7 game(s) in 1 set(s) "
+        "(the score you entered has 2), 0 served by both players."
+    )
+    assert "(unreviewed): 4-3 against the score you entered (6-4, 6-3)." in notes[0]
+    assert "0-0" not in notes[0]
+    # The empty set is still a discrepancy the reviewer has to see.
+    assert any(n.startswith("Set 2 has 0 game(s)") for n in notes[1:])
+
+
 def test_payload_carries_points_keys_footage_times_and_audit():
     games = _six_two()
     games[2] = _game(True, [True, True, False])
@@ -373,3 +413,200 @@ def test_merging_two_games_joins_them():
     view = gr.view(record)
     assert len(view.games[0].points) == 8 and view.games[0].server == "mixed"
     assert {d["kind"] for d in view.discrepancies} >= {gr.MIXED_SERVER}
+
+
+# --------------------------------------------------------------------------
+# Hand-written scoring cases (V3_AND_FUTURE_TEST_PLAN.md section 5)
+# --------------------------------------------------------------------------
+
+
+def _stopped_in_set_two() -> list:
+    """6-4, then 2-1 in set 2, then two points of a game nobody finished.
+
+    Serve alternates throughout, starting with the host. Set 1: the host
+    holds every service game and breaks in the last (6-4). Set 2: holds 2-1. The
+    fragment is the guest's service game, its points numbered 53 and 54.
+    """
+    set_one = [
+        _game(index % 2 == 0, HOLD if index % 2 == 0 or index == 9 else LOSE)
+        for index in range(10)
+    ]
+    set_two = [_game(True, HOLD), _game(False, LOSE), _game(True, HOLD)]
+    fragment = _game(False, [True, False])
+    return set_one + set_two + [fragment]
+
+
+def test_a_blank_sets_sheet_takes_the_entered_score():
+    target = gr.build_target([], parse_score("6-4, 2-1"))
+    assert target == {
+        "source": "entered",
+        "sets": [
+            {"set_number": 1, "games_won": 6, "games_lost": 4},
+            {"set_number": 2, "games_won": 2, "games_lost": 1},
+        ],
+    }
+
+
+def test_an_abandoned_match_lists_its_last_game_as_unfinished():
+    target = gr.build_target([], parse_score("6-4, 2-1"))
+    record = _record(_stopped_in_set_two(), target)
+    view = gr.view(record)
+    assert [s.counted for s in view.sets[:2]] == [(6, 4), (2, 1)]
+    last = view.games[-1]
+    assert [p.source_point_number for p in last.points] == [53, 54]
+    assert last.winner is None
+    unfinished = [d for d in view.discrepancies if d["kind"] == gr.UNFINISHED_GAME]
+    assert [d["id"] for d in unfinished] == ["game:53"]
+    assert "last game recorded, so the match may have stopped in it" in unfinished[0]["message"]
+    # Nothing is filled in from the score: the fragment has no winner to suggest.
+    assert unfinished[0]["suggestion"] is None
+    entry = gr.apply_action(record, {"action": "game_won", "point": 53, "winner": "none"})
+    assert entry["winner"] == gr.NOBODY and "nobody (the match stopped)" in entry["what"]
+    assert not any(d["id"] == "game:53" for d in gr.view(record).discrepancies)
+
+
+@pytest.mark.xfail(
+    strict=True,
+    reason=(
+        "Known gap (R4-I03, observed 2026-12-09): with the entered score 6-4, 2-1 the "
+        "view cuts set 2 at its 3 finished games, so the fragment becomes 'set 3' and "
+        "stays listed as extra games after 'the match stopped here'. Observed: "
+        "unresolved() == ['1 game(s) come after the last set of the score you entered. "
+        "...'] and rebuild gives sets [(1, 6, 4), (2, 2, 1), (3, 0, 0)]. Behaviour not "
+        "changed here (tests-only item); the owner decides the fix."
+    ),
+)
+def test_the_match_stopped_here_resolves_an_abandoned_match_into_two_sets():
+    target = gr.build_target([], parse_score("6-4, 2-1"))
+    record = _record(_stopped_in_set_two(), target)
+    gr.apply_action(record, {"action": "game_won", "point": 53, "winner": "none"})
+    assert gr.unresolved(record) == []
+    gr.rebuild(record)
+    assert [(s.set_number, s.games_won, s.games_lost) for s in record.sets] == [
+        (1, 6, 4),
+        (2, 2, 1),
+    ]
+
+
+def test_no_score_and_a_blank_sets_sheet_invent_no_set_discrepancy():
+    target = gr.build_target([], None)
+    assert target is None
+    record = _record(_stopped_in_set_two(), target)
+    view = gr.view(record)
+    # Sets are cut by the rules: 6-4 ends set 1; the rest is set 2.
+    assert [len(s.games) for s in view.sets] == [10, 4]
+    assert [s.target for s in view.sets] == [None, None]
+    assert [(d["kind"], d["id"]) for d in view.discrepancies] == [
+        (gr.UNFINISHED_GAME, "game:53")
+    ]
+    assert "against" not in gr.summary_notes(record)[0]
+    gr.apply_action(record, {"action": "game_won", "point": 53, "winner": "none"})
+    assert gr.unresolved(record) == []
+    retally_sets(record)
+    assert [(s.set_number, s.games_won, s.games_lost) for s in record.sets] == [
+        (1, 6, 4),
+        (2, 2, 1),
+    ]
+    # The unfinished game's points are still stored, in set 2's fourth game.
+    assert [(p.game_number, p.point_number) for p in record.sets[1].points[-2:]] == [
+        (4, 1),
+        (4, 2),
+    ]
+
+
+# --------------------------------------------------------------------------
+# No-ad scoring and tiebreak service rotation (test plan section 5)
+# --------------------------------------------------------------------------
+
+
+def test_a_game_won_four_three_finishes_only_under_no_ad():
+    games = _six_two()
+    # 3-0 up, pegged back to 3-3, then the deciding point: 4-3.
+    games[2] = _game(True, [True, True, True, False, False, False, True])
+    record = _record(games, gr.build_target([(6, 2)]))
+    assert record.ad_scoring is True
+    items = gr.view(record).discrepancies
+    assert [(i["kind"], i["id"]) for i in items] == [(gr.UNFINISHED_GAME, "game:9")]
+    assert "do not finish a game by the rules" in items[0]["message"]
+
+    record.ad_scoring = False
+    view = gr.view(record)
+    assert view.games[2].winner == gr.HOST and not view.games[2].decided
+    assert view.discrepancies == []
+    assert gr.unresolved(record) == []
+
+
+def test_no_ad_still_refuses_a_game_that_runs_past_its_deciding_point():
+    # 4-3 is over in no-ad, so an eighth point is a stray, not more of the game.
+    record = _record([_game(True, [True, True, True, False, False, False, True, True])])
+    flat = [p for s in record.sets for p in s.points]
+    assert gr._game_winner(flat, tiebreak=False, ad_scoring=False) is None
+    assert gr._game_winner(flat[:7], tiebreak=False, ad_scoring=False) == gr.HOST
+    assert gr._game_winner(flat[:7], tiebreak=False, ad_scoring=True) is None
+
+
+def test_no_ad_does_not_end_a_tiebreak_without_two_clear():
+    # A tiebreak keeps "two clear" whatever the game format: 7-6 is not over.
+    wins = [True, False] * 6 + [True]
+    record = _record([_game(True, wins)])
+    flat = [p for s in record.sets for p in s.points]
+    assert gr._game_winner(flat, tiebreak=True, ad_scoring=False) is None
+    assert gr._game_winner(flat + flat[:1], tiebreak=True, ad_scoring=False) == gr.HOST
+
+
+# Twelve tiebreak points served by the rotation the rules set: the host (whose
+# turn it is) serves one, then two each. The host wins it 7-5.
+_TIEBREAK_SERVERS = [True, False, False, True, True, False, False, True, True, False, False, True]
+_TIEBREAK_WINS = [True, False, True, True, False, True, False, True, False, True, False, True]
+
+
+def _seven_six_set() -> list:
+    """Twelve held games, served alternately from the host, then the tiebreak."""
+    games = [_game(i % 2 == 0, HOLD if i % 2 == 0 else LOSE) for i in range(12)]
+    games.append(list(zip(_TIEBREAK_SERVERS, _TIEBREAK_WINS)))
+    return games
+
+
+def test_tiebreak_rotation_is_not_served_by_both_but_an_ordinary_game_is():
+    record = _record(_seven_six_set(), gr.build_target([(7, 6)]))
+    view = gr.view(record)
+    tiebreak = view.games[12]
+    assert (tiebreak.game_number, len(tiebreak.points)) == (13, 12)
+    # Both players served in it, as the rules say they must - and that is
+    # not a discrepancy for a tiebreak.
+    assert tiebreak.tiebreak and tiebreak.server == "mixed"
+    assert tiebreak.winner == gr.HOST
+    assert view.discrepancies == []
+
+    # The same set with one point of an ordinary game served by the other
+    # player: that game is listed, the tiebreak still is not.
+    record.sets[0].points[1].is_serving = False
+    items = gr.view(record).discrepancies
+    assert [(i["kind"], i["games"]) for i in items] == [(gr.MIXED_SERVER, [1])]
+    assert "Set 1 game 1" in items[0]["message"]
+
+
+def test_an_entered_tiebreak_score_marks_the_thirteenth_game_on_rebuild():
+    # Set 2: the guest (who received first in the tiebreak) serves first;
+    # every game is held except the guest's service game 5, broken: 6-4.
+    set_two = []
+    for index in range(10):
+        host_serves = index % 2 == 1
+        set_two.append(_game(host_serves, HOLD if host_serves or index == 4 else LOSE))
+    target = gr.build_target([], parse_score("7-6(5), 6-4"))
+    assert [(s["games_won"], s["games_lost"]) for s in target["sets"]] == [(7, 6), (6, 4)]
+    record = _record(_seven_six_set() + set_two, target)
+    assert gr.view(record).discrepancies == []
+
+    # Scramble the staged marks, then let rebuild write them from the view.
+    for set_record in record.sets:
+        for point in set_record.points:
+            point.is_tiebreak_game = False
+    gr.rebuild(record)
+    first, second = record.sets
+    assert (first.games_won, first.games_lost, first.is_tiebreak_set) == (7, 6, True)
+    assert (second.games_won, second.games_lost, second.is_tiebreak_set) == (6, 4, False)
+    marked = {p.game_number for p in first.points if p.is_tiebreak_game}
+    assert marked == {13}
+    assert len([p for p in first.points if p.is_tiebreak_game]) == 12
+    assert not any(p.is_tiebreak_game for p in second.points)

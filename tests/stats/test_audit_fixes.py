@@ -164,6 +164,43 @@ def test_an_older_database_gains_the_format_column_on_open(tmp_path):
     assert connection.execute("SELECT ad_scoring FROM match").fetchone() == (1,)
 
 
+def test_an_older_database_read_without_migration_is_scored_with_advantage(tmp_path):
+    # all_match_stats opens its own plain sqlite3 connections, so a database
+    # made before the format column existed reaches match_stats unmigrated.
+    import sqlite3
+
+    from stats.queries import all_match_stats
+
+    path = tmp_path / "old.sqlite"
+    old = sqlite3.connect(path)
+    old.executescript(_SCHEMA.read_text(encoding="utf-8").replace(
+        "    ad_scoring      BOOLEAN NOT NULL DEFAULT TRUE,\n", ""
+    ))
+    old.execute("INSERT INTO match (date, opponent, result) VALUES ('2026-01-01', 'X', 'W')")
+    match_id = old.execute("SELECT match_id FROM match").fetchone()[0]
+    old.execute(
+        "INSERT INTO \"set\" (match_id, set_number, games_won, games_lost)"
+        " VALUES (?, 1, 1, 0)",
+        (match_id,),
+    )
+    set_id = old.execute("SELECT set_id FROM \"set\"").fetchone()[0]
+    for number, won in enumerate([True, True, True, False, False, False, True], start=1):
+        old.execute(
+            "INSERT INTO point (set_id, game_number, point_number, is_serving, point_won,"
+            " point_end_type) VALUES (?, 1, ?, 0, ?, ?)",
+            (set_id, number, won, "winner" if won else "unforced_error"),
+        )
+    old.commit()
+    old.close()
+
+    [stats] = all_match_stats(path, [match_id])
+
+    # Advantage: 40-0, 40-15, 40-30 are break points; the 3-3 point is deuce,
+    # not a fourth break point as it would be in no-ad.
+    assert stats.receiving.break_points_total == 3
+    assert stats.receiving.return_games_total == 0
+
+
 # --- W11: no data is None; career figures pooled from counts ---------------
 
 

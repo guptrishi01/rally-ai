@@ -101,10 +101,13 @@ export default function SetupCheck() {
 
 function SetupResult({ result }: { result: SetupCheckResult }) {
   if (!result.ok) {
+    // A court found but not confirmed (readings in different places, or too
+    // few of them) was measured, so "could not measure" would be false.
+    const found = (result.confirmation?.agreeing.length ?? 0) > 0
     return (
       <div className="panel-sunk mt-6 p-5" data-testid="setup-check-abstained">
         <p className="eyebrow" style={{ color: 'var(--color-loss)' }}>
-          Could not measure the court
+          {found ? 'Could not confirm the court' : 'Could not measure the court'}
         </p>
         <p className="mt-3 text-[15px]">{result.reason}</p>
         <ul className="mt-3 list-disc space-y-1 pl-5 text-[13px] text-[var(--color-dim)]">

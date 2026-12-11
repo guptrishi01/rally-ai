@@ -15,7 +15,7 @@ import numpy as np
 import pytest
 
 from swingvision_import import footage
-from tracking import court, events
+from tracking import court, events, players
 from tracking.config import EventConfig
 from tracking.events import (
     BounceEvent,
@@ -1282,7 +1282,7 @@ def test_every_discarded_kink_says_why(camera, calibration):
         (3.5, events.BEFORE_HIT),
         (4.0, events.TOO_SOON),
     ]
-    assert {d.reason for d in discarded} == set(events.DISCARD_REASONS)
+    assert {d.reason for d in discarded} <= set(events.DISCARD_REASONS)
     far_off, _, soft = discarded[:3]
     assert far_off.reach["near"] > EventConfig().reach_m
     assert soft.reach["near"] < 0.5 and soft.strength < EventConfig().min_hit_mps
@@ -1331,3 +1331,238 @@ def test_hasty_returns_are_dropped_from_hits_tracked_before_the_rule():
     kept = events.drop_hasty_returns(hits)
     assert [h.pts for h in kept] == [0.5, 1.0, 2.6, 4.1, 5.6, 6.0, 6.4]
     assert len(events.drop_hasty_returns(hits, EventConfig(min_exchange_seconds=0.0))) == 8
+
+
+# ------------------------------------- near kinks leaving toward the camera
+
+
+def toward_camera(scene, pts=1.0, before=(-300.0, 600.0), after=(300.0, 200.0), **more):
+    """A seen near-end kink that sends the ball down the picture, not like a bounce."""
+    return reading(scene, "near", pts=pts, before=before, after=after, **more)
+
+
+def test_a_near_kink_toward_the_camera_is_a_hit_once_the_ball_reaches_the_far_end(
+    camera, calibration
+):
+    scene = scene_for(camera, calibration)
+    down = toward_camera(scene)
+    at_far = reading(scene, "far", pts=2.4)
+    too_late = replace_pts(at_far, 1.0 + EventConfig().toward_camera_far_seconds + 0.2)
+
+    assert down.ground is not None and not down.bounce_like
+    # Its own strength is still zero: it looks like a ball coming toward the camera...
+    assert events._strength(down, "near", scene) == 0.0
+    assert events._choose([down], [], "near", scene) is None
+    assert events._choose([down], [too_late], "near", scene) is None
+    # ...until the ball is seen at the far end soon after.
+    assert events._choose([down], [at_far], "near", scene) == 0
+
+
+def test_the_toward_camera_exemption_can_be_turned_off(camera, calibration):
+    scene = scene_for(camera, calibration, config=EventConfig(toward_camera_needs_far=False))
+    down = toward_camera(scene)
+    at_far = reading(scene, "far", pts=2.4)
+    assert events._choose([down], [at_far], "near", scene) is None
+
+
+def test_a_bounce_in_front_of_the_near_player_is_never_their_hit(camera, calibration):
+    # A seen bounce near the camera: falling, pushed up, still coming toward the camera.
+    scene = scene_for(camera, calibration)
+    bounce = reading(scene, "near", before=(100.0, 500.0), after=(80.0, 300.0))
+    at_far = reading(scene, "far", pts=2.4)
+
+    assert bounce.bounce_like and events._strength(bounce, "near", scene) == 0.0
+    # Even with the ball seen at the far end afterwards, the bounce keeps its zero.
+    assert events._choose([bounce], [at_far], "near", scene) is None
+
+
+def test_a_ball_rolling_past_the_near_player_stays_no_hit(camera, calibration):
+    # An appearance moving down the picture is not exempted, whatever follows.
+    scene = scene_for(camera, calibration)
+    rolling = reading(scene, "near", before=None, after=(600.0, 150.0), kind="appearance", gap=1.0)
+    at_far = reading(scene, "far", pts=2.0)
+    assert events._choose([rolling], [at_far], "near", scene) is None
+
+
+def test_an_exempted_kink_does_not_raise_the_bar_for_the_contact_after_it(camera, calibration):
+    scene = scene_for(camera, calibration)
+    fast = toward_camera(scene, before=(-3000.0, 600.0), after=(3000.0, 2500.0))
+    contact = reading(scene, "near", pts=1.3, before=(300.0, 100.0), after=(-200.0, -250.0))
+    at_far = reading(scene, "far", pts=2.4)
+
+    assert not contact.bounce_like
+    assert events._strength(fast, "near", scene, raw=True) > 4 * events._strength(
+        contact, "near", scene
+    )
+    # The later contact proper is still the hit.
+    assert events._choose([fast, contact], [at_far], "near", scene) == 1
+
+
+def test_a_toward_camera_discard_says_so_and_a_returned_one_is_a_hit(camera, calibration):
+    scene = scene_for(camera, calibration)
+    down = toward_camera(scene)
+    at_far = reading(scene, "far", pts=2.4, before=(0.0, -100.0), after=(0.0, 300.0))
+
+    hits, _, _, discarded = events._decode([down], scene)
+    assert hits == [] and [d.reason for d in discarded] == [events.TOWARD_CAMERA]
+    assert discarded[0].strength == 0.0
+
+    hits, _, _, discarded = events._decode([down, at_far], scene)
+    assert [(round(h.pts, 1), h.side) for h in hits] == [(1.0, "near"), (2.4, "far")]
+    assert discarded == []
+
+
+# ----------------------------------------------- a serve after a toss or bounce
+
+
+def standing(calibration, near=(1.6, 0.3), far=(0.0, 24.3), seconds=12.0):
+    """Both players standing still for `seconds`, measured every 0.1s."""
+    seen = {"near": [], "far": []}
+    for side, spot in (("near", near), ("far", far)):
+        for number, moment in enumerate(np.arange(0.0, seconds, 0.1)):
+            box = rally.person_box(calibration, spot)
+            seen[side].append(
+                players.PlayerObservation(
+                    frame=number,
+                    pts=float(moment),
+                    side=side,
+                    player="A" if side == "near" else "B",
+                    box=box,
+                    foot_image=((box[0] + box[2]) / 2, box[3]),
+                    foot_court=spot,
+                    zone=players.zone_of(side, spot[0]),
+                    confidence=0.9,
+                    provenance=Provenance.MEASURED,
+                    track_id=1 if side == "near" else 2,
+                )
+            )
+    return players.PlayerTracks(
+        near=tuple(seen["near"]),
+        far=tuple(seen["far"]),
+        swaps=(),
+        detector_times=tuple(o.pts for o in seen["near"]),
+        source="scripted",
+        max_interpolation_seconds=0.6,
+    )
+
+
+def serve_scene(camera, calibration, config=None, **spots):
+    """A scene with both players standing at their baselines."""
+    return events._Scene(
+        rally.ball_track(camera, calibration, rally.fly(BASE)),
+        standing(calibration, **spots),
+        calibration,
+        None,
+        config or EventConfig(serve_replaces_appearance=True),
+    )
+
+
+def toss(scene, pts=5.0, side="near"):
+    """The toss, followed back to the server as an appearance."""
+    up = (0.0, -250.0) if side == "near" else (0.0, 120.0)
+    return reading(scene, side, pts=pts, before=None, after=up, kind="appearance", gap=0.3)
+
+
+def apex(scene, pts=5.4, side="near"):
+    """The top of the toss, well above the server's reach: it ends the visit."""
+    person = scene.player(pts, side)
+    height = person.box[3] - person.box[1]
+    spot = ((person.box[0] + person.box[2]) / 2, person.box[1] - 1.5 * height)
+    return events._read(kink(pts=pts, xy=spot, before=(0.0, -80.0), after=(0.0, 80.0)), scene)
+
+
+def serve(scene, pts=5.75, side="near", after=None, before=None):
+    """The serve: a seen kink sending the ball toward the other end.
+
+    The near one also swings the ball across the picture, so it does not
+    have a bounce's signature (falling, then pushed up).
+    """
+    if side == "near":
+        before, after = before or (250.0, 150.0), after or (-250.0, -900.0)
+    else:
+        before, after = before or (0.0, 150.0), after or (-40.0, 500.0)
+    return reading(scene, side, pts=pts, before=before, after=after)
+
+
+def decoded(scene, readings):
+    """Hits as (time, side) and discards as (time, reason)."""
+    hits, _, _, discarded = events._decode(readings, scene)
+    return (
+        [(round(h.pts, 2), h.side) for h in hits],
+        [(round(d.pts, 2), d.reason) for d in discarded if d.reason != events.OUT_OF_REACH],
+    )
+
+
+@pytest.mark.parametrize("side", ["near", "far"])
+def test_a_serve_too_soon_after_its_toss_replaces_the_toss(camera, calibration, side):
+    scene = serve_scene(camera, calibration)
+    played = [toss(scene, side=side), apex(scene, side=side), serve(scene, side=side)]
+    hits, discarded = decoded(scene, played)
+    assert hits == [(5.75, side)]
+    assert discarded == [(5.0, events.REPLACED_BY_SERVE)]
+
+
+def test_a_serve_kink_that_stands_as_no_hit_leaves_the_toss_in_place(camera, calibration):
+    # Falling then pushed up, below the horizon, with the ball not seen going
+    # away: it reads as a bounce at the server's feet, so the toss stays.
+    scene = serve_scene(camera, calibration)
+    bounce = serve(scene, before=(0.0, 150.0), after=(60.0, -900.0))
+    assert bounce.bounce_like
+    hits, bounces, _, discarded = events._decode([toss(scene), apex(scene), bounce], scene)
+    assert [(round(h.pts, 2), h.side) for h in hits] == [(5.0, "near")]
+    assert [round(b.pts, 2) for b in bounces] == [5.75]
+    assert events.REPLACED_BY_SERVE not in {d.reason for d in discarded}
+
+
+def test_without_the_serve_rule_the_toss_stays_and_the_serve_is_too_soon(camera, calibration):
+    scene = serve_scene(camera, calibration, EventConfig(serve_replaces_appearance=False))
+    hits, discarded = decoded(scene, [toss(scene), apex(scene), serve(scene)])
+    assert hits == [(5.0, "near")]
+    assert discarded == [(5.75, events.TOO_SOON)]
+
+
+def test_a_kink_right_after_a_hit_is_still_too_soon(camera, calibration):
+    # A wobble in the serve's own flight: two real hits too close together.
+    scene = serve_scene(camera, calibration)
+    hits, discarded = decoded(scene, [toss(scene), apex(scene, pts=5.1), serve(scene, pts=5.2)])
+    assert hits == [(5.0, "near")]
+    assert discarded == [(5.2, events.TOO_SOON)]
+
+
+def test_a_serve_must_open_play(camera, calibration):
+    scene = serve_scene(camera, calibration)
+    far_hit = reading(scene, "far", pts=3.0, before=(0.0, -100.0), after=(0.0, 300.0))
+    hits, discarded = decoded(scene, [far_hit, toss(scene), apex(scene), serve(scene)])
+    assert hits == [(3.0, "far"), (5.0, "near")]
+    assert discarded == [(5.75, events.TOO_SOON)]
+
+
+def test_a_returned_hit_inferred_for_the_toss_goes_with_it(camera, calibration):
+    # The last shot of the previous point 4.2s before the toss implies a
+    # far return in between - but 4.95s before the serve, play had stopped.
+    scene = serve_scene(camera, calibration)
+    previous = serve(scene, pts=0.8)
+    plain = serve_scene(camera, calibration, EventConfig(serve_replaces_appearance=False))
+    hits, _ = decoded(plain, [previous, toss(plain), apex(plain), serve(plain)])
+    assert [side for _, side in hits] == ["near", "far", "near"]
+
+    hits, discarded = decoded(scene, [previous, toss(scene), apex(scene), serve(scene)])
+    assert hits == [(0.8, "near"), (5.75, "near")]
+    assert discarded == [(5.0, events.REPLACED_BY_SERVE)]
+
+
+def test_a_serve_is_struck_from_behind_the_baseline_toward_the_other_end(camera, calibration):
+    inside = serve_scene(camera, calibration, near=(1.6, 3.0))
+    hits, discarded = decoded(inside, [toss(inside), apex(inside), serve(inside)])
+    assert hits == [(5.0, "near")] and discarded == [(5.75, events.TOO_SOON)]
+
+    scene = serve_scene(camera, calibration)
+    backward = serve(scene, after=(-250.0, 900.0))
+    hits, discarded = decoded(scene, [toss(scene), apex(scene), backward])
+    assert hits == [(5.0, "near")] and discarded == [(5.75, events.TOO_SOON)]
+
+    appearance = reading(
+        scene, "near", pts=5.75, before=None, after=(60.0, -900.0), kind="appearance", gap=0.3
+    )
+    hits, discarded = decoded(scene, [toss(scene), apex(scene), appearance])
+    assert hits == [(5.0, "near")] and discarded == [(5.75, events.TOO_SOON)]

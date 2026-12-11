@@ -532,7 +532,11 @@ def _tiebreak_end(points: list[ReconstructedPoint], start: int) -> int | None:
     That game's server can be the player whose tiebreak turn was still
     open (the tiebreak then has an odd number of points so far); only
     then is the score asked how many of the new turn's first points
-    still belonged to the tiebreak.
+    still belonged to the tiebreak. The seven-point minimum is checked
+    after that: a 7-0 tiebreak's last turn (points six and seven) is
+    served by the player who opens the next set, so only five of its
+    points stand apart, and the score is what shows the run's first two
+    points finish it.
     """
     end, turns = start, 0
     while end < len(points):
@@ -540,7 +544,7 @@ def _tiebreak_end(points: list[ReconstructedPoint], start: int) -> int | None:
         if turn - end > _TIEBREAK_TURN_SEEN:
             break
         end, turns = turn, turns + 1
-    if turns < _TIEBREAK_MIN_TURNS or end - start < _TIEBREAK_MIN_POINTS:
+    if turns < _TIEBREAK_MIN_TURNS:
         return None
     if end < len(points) and (end - start) % 2 == 1:
         for extra in range(_TIEBREAK_TURN_POINTS + 1):
@@ -549,6 +553,8 @@ def _tiebreak_end(points: list[ReconstructedPoint], start: int) -> int | None:
             guest = len(played) - host
             if max(host, guest) >= 7 and abs(host - guest) >= 2:
                 return end + extra
+    if end - start < _TIEBREAK_MIN_POINTS:
+        return None
     return end
 
 
@@ -683,6 +689,11 @@ class ReconstructionResult:
             both serves were from the same side and close together (see
             `_folds_across_gap`): taken as numbers SwingVision skipped,
             not as lost points.
+        shot_rows: How many Shots rows the reconstruction was given.
+        rally_typed_shots: How many of them carry a rally-type `Type`
+            (`_RALLY_SHOT_TYPES`). Every point is built from these, so
+            when the export has shots but none of them is typed, nothing
+            can be reconstructed - see `no_rally_types`.
     """
 
     sets: list[SetRecord]
@@ -691,6 +702,22 @@ class ReconstructionResult:
     points: list[ReconstructedPoint]
     merged_fault_points: list[int] = field(default_factory=list)
     folded_across_gaps: list[int] = field(default_factory=list)
+    shot_rows: int = 0
+    rally_typed_shots: int = 0
+
+    @property
+    def no_rally_types(self) -> bool:
+        """Whether the export has shots but not one carries a rally `Type`.
+
+        Measured on a real export (2026-12-01): all 841 Shots rows had
+        `Type` "none", so every point number was dropped as if it were a
+        fed ball and the match came out empty. That is a missing column,
+        not non-match activity, and is reported as such.
+
+        Returns:
+            True when shot_rows > 0 and rally_typed_shots == 0.
+        """
+        return self.shot_rows > 0 and self.rally_typed_shots == 0
 
 
 # The longest a fault and its second serve may be apart, start to start,
@@ -887,7 +914,13 @@ def reconstruct_all(
             len(skipped),
             skipped,
         )
-    if excluded:
+    if shots and not any(s.shot_type in _RALLY_SHOT_TYPES for s in shots):
+        logger.warning(
+            "None of the %d shot(s) carries a rally-type Type; no point can be "
+            "reconstructed from them.",
+            len(shots),
+        )
+    elif excluded:
         logger.info(
             "Excluded %d point(s) with no rally-type shot (not part of live play, "
             "e.g. a fed ball between points): %s",
@@ -915,6 +948,8 @@ def reconstruct_all(
         points=points,
         merged_fault_points=merged_faults,
         folded_across_gaps=folded_gaps,
+        shot_rows=len(shots),
+        rally_typed_shots=sum(s.shot_type in _RALLY_SHOT_TYPES for s in shots),
     )
 
 

@@ -63,5 +63,20 @@
     "detector": "motion-ball",
     "how": "Phase 6 pipeline chunks over the stated range; rally stretches are the SwingVision sheet's points (first shot - 0.5s to last shot + 1.5s, clock offset 1.99s) lying wholly inside it."
   },
-  "extra": {}
+  "extra": {
+    "crispness": {
+      "measured": "2026-12-10",
+      "method": "conditions.sample_crispness: 96 bursts of 1 s (about 60 consecutive frames, reduced to 960 px wide), evenly spaced from 0 s to the end; the spread is over the 96 per-burst values (none quiet, none failed). Same file as 'video' (SHA-256 checked).",
+      "bursts": 96
+    }
+  },
+  "crispness": {
+    "mean": 1.3502,
+    "std": 0.3293,
+    "minimum": 0.6741,
+    "p05": 0.8746,
+    "p50": 1.389,
+    "p95": 1.8344,
+    "maximum": 2.314
+  }
 }

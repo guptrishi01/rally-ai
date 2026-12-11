@@ -44,6 +44,7 @@ then SwingVisionImportPipeline.finalize(<pending.json>).
 from __future__ import annotations
 
 import argparse
+import os
 import sys
 from dataclasses import replace
 from datetime import date as dates
@@ -426,6 +427,21 @@ def ball_options_named(args: argparse.Namespace) -> bool:
     )
 
 
+def gpu_requested() -> bool:
+    """Whether `RALLYAI_ORT_PROVIDERS` asks for anything other than the CPU.
+
+    A run that names a GPU provider is a run meant to use the learned ball
+    model on that GPU (a cluster re-track), so failing to load it must stop
+    the run rather than quietly fall back to classic for hours.
+
+    Returns:
+        True when the variable names at least one non-CPU provider.
+    """
+    raw = os.environ.get(models.ORT_PROVIDERS_ENV, "")
+    names = [name.strip() for name in raw.split(",") if name.strip()]
+    return any(name != "CPUExecutionProvider" for name in names)
+
+
 def learned_ball_factory(config: TrackerConfig, hybrid: bool = False, lazy: bool = False):
     """A per-chunk factory for the learned (or hybrid) ball detector, loading the model once.
 
@@ -494,6 +510,11 @@ def build_pipeline(args: argparse.Namespace) -> TrackerPipeline:
 
     Returns:
         The pipeline.
+
+    Raises:
+        models.ModelError: When a named learned detector cannot load, or the
+            default one cannot while `RALLYAI_ORT_PROVIDERS` asks for a GPU.
+        ValueError: When the ball options contradict each other.
     """
     pipeline = PipelineConfig(
         chunk_seconds=args.chunk_seconds,
@@ -547,6 +568,13 @@ def build_pipeline(args: argparse.Namespace) -> TrackerPipeline:
         except models.ModelError as error:
             if not defaulted:
                 raise
+            if gpu_requested():
+                # A GPU was asked for: a silent switch to classic would run for hours on
+                # the wrong detector, which is exactly what the GPU check exists to stop.
+                raise models.ModelError(
+                    f"{models.ORT_PROVIDERS_ENV} asks for a GPU, so the default ball detector "
+                    f"({name} with classic) must load; it is not swapped for classic. {error}"
+                ) from error
             print(
                 f"Ball: the default detector ({name} with classic) could not be "
                 f"loaded, so the classic detector is used. {error}"
@@ -725,11 +753,20 @@ def main(argv: list[str] | None = None) -> int:
 
         try:
             json_path = ingest()
-        except CheckpointMismatchError:
+        except CheckpointMismatchError as error:
             # Checkpoints from before 6.4.0 were tracked with classic, the old default; a
             # resumed run carries on with it rather than being refused.
             if ball_options_named(args) or args.force or args.restage:
                 raise
+            if gpu_requested():
+                # A GPU was asked for: carrying on with classic would run for hours on the
+                # wrong detector (or mismatch again), so stop and say how to re-track.
+                raise CheckpointMismatchError(
+                    f"{models.ORT_PROVIDERS_ENV} asks for a GPU, so the run does not carry "
+                    "on with the classic detector over checkpoints made with other settings. "
+                    "Use --force to track again from the start, or move the work folder "
+                    f"aside. {error}"
+                ) from error
             print(
                 "Ball: these checkpoints were tracked with another ball detector, so the run "
                 "carries on with the classic detector. Use --force to track again with the "

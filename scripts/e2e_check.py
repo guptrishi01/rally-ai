@@ -29,6 +29,15 @@ Usage:
     python scripts/e2e_check.py                 # rebuild, serve, check
     python scripts/e2e_check.py --skip-build    # reuse the current dist/
     python scripts/e2e_check.py --restart       # replace a running server
+    python scripts/e2e_check.py --engine webkit # the phone steps in WebKit
+
+Engines: Chromium (the default) runs every step as e2e/dashboard.json writes
+it. `--engine webkit` runs the config's "engines.webkit" overrides - the
+phone-page steps under iPhone device profiles, the nearest thing to iPhone
+Safari on a Windows laptop - against its own seeded server on another port
+(5066) with its own seed folder, so it never shares state with, or waits
+on, a Chromium run. WebKit is installed once with
+`python -m playwright install webkit`.
 """
 
 from __future__ import annotations
@@ -50,6 +59,8 @@ _HARNESS = _REPO_ROOT / "e2e" / "harness.py"
 _OUT = _REPO_ROOT / "e2e" / "output"
 _SEEDED_SERVER = _REPO_ROOT / "e2e" / "seeded_server.py"
 _URL = "http://127.0.0.1:5055"
+# Each non-default engine gets its own server and seed folder.
+_ENGINE_SERVERS = {"webkit": (5066, "e2e/output/seed-webkit")}
 _BUNDLE = re.compile(r"assets/index-[A-Za-z0-9_-]+\.js")
 
 
@@ -96,17 +107,18 @@ def stale_sources() -> list[Path]:
     return sorted(sources, key=lambda p: p.stat().st_mtime, reverse=True)[:5]
 
 
-def served_bundle(timeout: float = 5.0) -> str | None:
+def served_bundle(timeout: float = 5.0, url: str = _URL) -> str | None:
     """The bundle the running server is actually serving, if it is up.
 
     Args:
         timeout: Seconds to wait for a response.
+        url: The server to ask.
 
     Returns:
         The served bundle's filename, or None if nothing is listening.
     """
     try:
-        with urllib.request.urlopen(_URL, timeout=timeout) as response:
+        with urllib.request.urlopen(url, timeout=timeout) as response:
             match = _BUNDLE.search(response.read().decode("utf-8", "replace"))
             return match.group(0) if match else ""
     except (urllib.error.URLError, OSError):
@@ -131,8 +143,12 @@ def rebuild() -> None:
     print("  built")
 
 
-def start_server() -> subprocess.Popen:
+def start_server(url: str = _URL, extra: list[str] | None = None) -> subprocess.Popen:
     """Starts the seeded Flask app and waits for it to answer.
+
+    Args:
+        url: Where it will answer.
+        extra: Arguments for e2e/seeded_server.py (its port and seed folder).
 
     Returns:
         The server process, for the caller to terminate.
@@ -142,14 +158,14 @@ def start_server() -> subprocess.Popen:
     """
     print("starting server...")
     process = subprocess.Popen(
-        [sys.executable, str(_SEEDED_SERVER)],
+        [sys.executable, str(_SEEDED_SERVER), *(extra or [])],
         cwd=_REPO_ROOT,
         stdout=subprocess.DEVNULL,
         stderr=subprocess.DEVNULL,
     )
     for _ in range(40):
         time.sleep(0.5)
-        if served_bundle(timeout=2) is not None:
+        if served_bundle(timeout=2, url=url) is not None:
             print("  up")
             return process
     process.terminate()
@@ -181,7 +197,20 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     parser.add_argument("--skip-build", action="store_true", help="reuse the current dist/")
     parser.add_argument("--restart", action="store_true", help="replace a running server")
+    parser.add_argument(
+        "--engine",
+        default="chromium",
+        choices=["chromium", *_ENGINE_SERVERS],
+        help="Playwright engine (default chromium; webkit runs the phone steps as an iPhone)",
+    )
     args = parser.parse_args(argv)
+    url, server_args, harness_args, out = _URL, [], [], _OUT
+    if args.engine != "chromium":
+        port, seed = _ENGINE_SERVERS[args.engine]
+        url = f"http://127.0.0.1:{port}"
+        server_args = ["--port", str(port), "--seed-dir", seed]
+        harness_args = ["--engine", args.engine, "--base-url", url, "--seed-dir", seed]
+        out = _OUT / args.engine
 
     if not args.skip_build:
         rebuild()
@@ -197,15 +226,15 @@ def main(argv: list[str] | None = None) -> int:
         )
 
     owned: subprocess.Popen | None = None
-    running = served_bundle()
+    running = served_bundle(url=url)
     if running is not None and args.restart:
         raise SystemExit(
             "A server is already running. Stop it first, then re-run without --restart "
             "(this script will not kill a process it did not start)."
         )
     if running is None:
-        owned = start_server()
-        running = served_bundle()
+        owned = start_server(url, server_args)
+        running = served_bundle(url=url)
 
     # The whole point: prove we are testing what we just built.
     if running != expected:
@@ -219,7 +248,10 @@ def main(argv: list[str] | None = None) -> int:
 
     try:
         result = subprocess.run(
-            [sys.executable, str(_HARNESS), "run", "--config", str(_CONFIG), "--out", str(_OUT)],
+            [
+                sys.executable, str(_HARNESS), "run", "--config", str(_CONFIG),
+                "--out", str(out), *harness_args,
+            ],
             cwd=_REPO_ROOT,
         )
     finally:

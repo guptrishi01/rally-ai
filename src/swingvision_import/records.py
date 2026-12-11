@@ -313,6 +313,13 @@ class MatchRecord:
             (`sources.parse_sources`). Read it back with
             `tracking.assemble.TrackingBlock.from_dict`. None for a
             SwingVision import. Staged JSON only, never a database column.
+        source_shot_count: For a SwingVision Shots reconstruction, how
+            many Shots rows the export(s) held. finalize() uses it to
+            refuse a reconstruction that came out with no points from an
+            export that does have shots (load.EmptyReconstructionError)
+            instead of loading an empty match. None for a direct parse, a
+            tracked match, or a record staged before it existed. Staged
+            JSON only, never a database column.
     """
 
     date: str
@@ -339,6 +346,7 @@ class MatchRecord:
     shot_pattern_summary: dict[str, float] | None = None
     tracking: dict | None = None
     games_review: dict | None = None
+    source_shot_count: int | None = None
 
     def to_dict(self) -> dict:
         """Converts this record to a plain, JSON-serializable dict.

@@ -37,6 +37,17 @@ drawn afresh within its width and the drag drawn within its range
 (randomise-then-optimise). Each refit lands somewhere; their spread gives
 the landing's covariance, and the share landing in, out or in the net.
 
+That spread is not the whole uncertainty. Measured on four recordings by
+hiding seen bounces from the fit (2026-12-10): the refits' own 95% ellipse
+held the seen bounce only 0-44% of the time per hiding mode, and some real
+estimates came out a centimetre or two wide in both directions - the
+refits all settling on one answer, not the landing being known that well.
+The region therefore adds `REGION_FLOOR_M` in every direction (in
+quadrature): an estimate never claims to be more exact than a *seen*
+bounce at the same place, which carries the same floor
+(`EventConfig.bounce_floor_m`). It only ever widens the region, so it can
+only turn a call into no call, or a wide call into a narrow one.
+
 `call_landing` makes an in/out call only when the 95% ellipse of that
 spread lies wholly on one side of the deciding line *and* at least 95% of
 the refits agree. "Net" is not called by default (`LandingConfig.call_net`):
@@ -84,6 +95,15 @@ BALL_RADIUS_M = 0.0335
 RESULT_IN = "In"
 RESULT_OUT = "Out"
 RESULT_NET = "Net"
+
+#: Uncertainty every estimated landing carries however tightly the refits
+#: agree, metres, added in quadrature in both directions - the floor a seen
+#: bounce carries (`EventConfig.bounce_floor_m`), taken over unchanged, not
+#: fitted to the hidden-bounce check. With it the 95% region held the seen
+#: bounce 84-93% of the time on the three daylight recordings and 73% (16/22)
+#: at night, against 6-28% without (no allowance for the seen bounce's own
+#: error in either figure).
+REGION_FLOOR_M = 0.3
 
 _POST_X_M = DOUBLES_WIDTH_M / 2 + 0.914
 _PARAMETERS = 10  # x, y, z, vx, vy, vz, spin, restitution, grip, contact-time offset
@@ -209,7 +229,10 @@ class LandingEstimate:
         reason: Why not, when `ok` is False; otherwise what it rests on.
         court_xy: Mean landing point of the refits that cleared the net,
             (x, y) court metres; None when not `ok` or none did.
-        covariance: 2x2 covariance of those landing points, metres^2.
+        covariance: 2x2 covariance of the landing: the refits' spread
+            plus `REGION_FLOOR_M` squared on the diagonal, metres^2. The
+            calls are judged on this.
+        refit_covariance: The refits' spread alone, metres^2.
         samples: (k, 2) every such refit's landing point (not
             serialised; `call_landing` counts them).
         refits: Refits made.
@@ -232,6 +255,7 @@ class LandingEstimate:
     reason: str
     court_xy: tuple[float, float] | None = None
     covariance: tuple[tuple[float, float], tuple[float, float]] | None = None
+    refit_covariance: tuple[tuple[float, float], tuple[float, float]] | None = None
     samples: np.ndarray = field(default_factory=lambda: np.zeros((0, 2)), repr=False)
     refits: int = 0
     net_share: float = 0.0
@@ -253,12 +277,6 @@ class LandingEstimate:
             return None
         return (math.sqrt(self.covariance[0][0]), math.sqrt(self.covariance[1][1]))
 
-    def tagged(self) -> Tagged | None:
-        """The landing point, tagged inferred; None when there is none."""
-        if self.court_xy is None:
-            return None
-        return Tagged(tuple(self.court_xy), self.provenance, None, self.source)
-
     def to_dict(self) -> dict:
         """Serialises to plain JSON-ready types (samples left out).
 
@@ -276,6 +294,9 @@ class LandingEstimate:
             "covariance": None
             if self.covariance is None
             else [[rounded(v, 4) for v in row] for row in self.covariance],
+            "refit_covariance": None
+            if self.refit_covariance is None
+            else [[rounded(v, 4) for v in row] for row in self.refit_covariance],
             "sigma_m": None if self.sigma_m is None else [rounded(v) for v in self.sigma_m],
             "refits": self.refits,
             "net_share": rounded(self.net_share),
@@ -902,7 +923,8 @@ def estimate_landing(
             **fields,
         )
     mean = points.mean(axis=0)
-    covariance = np.cov(points.T) + np.eye(2) * 1e-4
+    spread = np.cov(points.T)
+    covariance = spread + np.eye(2) * REGION_FLOOR_M**2
     reason = (
         f"fitted to {count} tracked positions over {span:.2f}s after the hit "
         f"(misses by {rms:.1f}px), {refits} refits"
@@ -914,6 +936,10 @@ def estimate_landing(
         covariance=(
             (float(covariance[0, 0]), float(covariance[0, 1])),
             (float(covariance[1, 0]), float(covariance[1, 1])),
+        ),
+        refit_covariance=(
+            (float(spread[0, 0]), float(spread[0, 1])),
+            (float(spread[1, 0]), float(spread[1, 1])),
         ),
         samples=points,
         flight_seconds=float(landing[landed, 2].mean()),

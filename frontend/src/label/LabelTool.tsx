@@ -6,7 +6,13 @@ import type {
   LabelSample,
   LabelState,
   PointLabel,
+  VisibilityTier,
 } from '../types'
+
+/** Why the label file could not be confirmed to be this recording's, if it could not. */
+function recordingNote(state: LabelState): string | null {
+  return (state as LabelState & { recording_note?: string | null }).recording_note ?? null
+}
 
 /**
  * The benchmark labelling tool (`#/label/<staged match>`). A person labels
@@ -155,6 +161,27 @@ function useFrame(file: string, t: number | null) {
   return { frame, error, go }
 }
 
+// The labeller's finer reading of a ball frame (`benchmark.VISIBILITY_TIERS`).
+// Each tier implies the coarse `visibility` the benchmark scores on.
+const TIER_VISIBILITY: Record<VisibilityTier, 'visible' | 'not_visible'> = {
+  visible: 'visible',
+  partly_hidden: 'visible',
+  hidden: 'not_visible',
+  absent: 'not_visible',
+}
+const TIER_NAMES: Record<VisibilityTier, string> = {
+  visible: 'visible',
+  partly_hidden: 'partly hidden',
+  hidden: 'hidden',
+  absent: 'no ball',
+}
+const TIERS: [VisibilityTier, string, string][] = [
+  ['visible', 'Visible', '1'],
+  ['partly_hidden', 'Partly hidden', '2'],
+  ['hidden', 'Hidden', '3'],
+  ['absent', 'No ball', 'N'],
+]
+
 function BallPanel({
   file,
   samples,
@@ -173,6 +200,7 @@ function BallPanel({
   const { frame, error, go } = useFrame(file, sample?.pts ?? null)
   const [place, setPlace] = useState<{ x: number; y: number } | null>(null)
   const [uncertain, setUncertain] = useState(false)
+  const [tier, setTier] = useState<VisibilityTier>('visible')
   const [busy, setBusy] = useState(false)
   const [message, setMessage] = useState<string | null>(null)
 
@@ -180,19 +208,22 @@ function BallPanel({
     const label = sample?.label
     setPlace(label?.visibility === 'visible' && label.x != null ? { x: label.x, y: label.y! } : null)
     setUncertain(!!label?.uncertain)
+    setTier(label?.visibility_tier ?? 'visible')
   }, [sample])
 
   const prefill = sample?.prefill.ball
   const onTrackerFrame = frame && prefill && Math.abs(frame.pts - prefill.pts) < 0.004
 
   const save = useCallback(
-    async (visibility: 'visible' | 'not_visible') => {
+    async (chosen: VisibilityTier) => {
       if (!sample || !frame) return
+      const visibility = TIER_VISIBILITY[chosen]
+      setTier(chosen)
       const at =
         place ??
         (onTrackerFrame && prefill?.x != null ? { x: prefill.x, y: prefill.y! } : null)
       if (visibility === 'visible' && !at) {
-        setMessage('Click the ball first (or press N if it is not in the frame).')
+        setMessage('Click the ball first (or press 3 if it is hidden, N if there is no ball).')
         return
       }
       setBusy(true)
@@ -200,6 +231,7 @@ function BallPanel({
         await api.saveBall(file, {
           sample: sample.id,
           visibility,
+          visibility_tier: chosen,
           x: at?.x,
           y: at?.y,
           pts: frame.pts,
@@ -225,8 +257,11 @@ function BallPanel({
       const step = event.shiftKey ? 10 : 1
       if (event.key === 'ArrowRight') go(frame.pts, step)
       else if (event.key === 'ArrowLeft') go(frame.pts, -step)
-      else if (event.key === 'Enter') save('visible')
-      else if (event.key === 'n' || event.key === 'N') save('not_visible')
+      else if (event.key === 'Enter') save(TIER_VISIBILITY[tier] === 'visible' ? tier : 'visible')
+      else if (event.key === '1') setTier('visible')
+      else if (event.key === '2') setTier('partly_hidden')
+      else if (event.key === '3') save('hidden')
+      else if (event.key === 'n' || event.key === 'N') save('absent')
       else if (event.key === 'u' || event.key === 'U') setUncertain((u) => !u)
       else if (event.key === 'c' || event.key === 'C') setPlace(null)
       else if (event.key === ']') setIndex((i) => Math.min(i + 1, samples.length - 1))
@@ -236,7 +271,7 @@ function BallPanel({
     }
     window.addEventListener('keydown', onKey)
     return () => window.removeEventListener('keydown', onKey)
-  }, [busy, frame, go, save, samples.length])
+  }, [busy, frame, go, save, samples.length, tier])
 
   if (!sample) return <p className="lede">No ball frames were sampled.</p>
   const markers = []
@@ -257,7 +292,9 @@ function BallPanel({
         <p className="mt-3 text-[12px] leading-loose text-[var(--color-dim)]">
           <Key k="click">place the ball</Key>
           <Key k="Enter">{blind ? 'save your click' : <>save (the tracker&rsquo;s ring if you did not click)</>}</Key>
-          <Key k="N">not visible</Key>
+          <Key k="1 / 2">visible / partly hidden (then Enter)</Key>
+          <Key k="3">hidden - there, but cannot be placed (not visible)</Key>
+          <Key k="N">no ball in play (not visible)</Key>
           <Key k="U">unsure</Key>
           <Key k="← →">frame (Shift: 10)</Key>
           <Key k="C">clear click</Key>
@@ -274,9 +311,10 @@ function BallPanel({
         {blind ? (
           <p className="mt-2 text-[var(--color-dim)]" data-testid="blind-note">
             Blind task: no model&rsquo;s answer is shown. Click the centre of this court&rsquo;s
-            match ball wherever you can see it - in the air, bouncing, or in a hand - or press N
-            if you cannot (hidden behind a player or the net, out of shot). Press U as well if
-            you are guessing.
+            match ball wherever you can see it - in the air, bouncing, or in a hand - and press
+            Enter; press 2 first if part of it is covered. If it is there but you cannot place it
+            (behind a player or the net tape) press 3; if no ball is in play or it is out of shot,
+            press N. Press U as well if you are guessing.
           </p>
         ) : (
           <>
@@ -298,18 +336,38 @@ function BallPanel({
           Yours: {place ? `${place.x.toFixed(0)}, ${place.y.toFixed(0)}` : '—'}
           {uncertain && <span className="eyebrow ml-2" style={{ color: 'var(--color-accent)' }}>unsure</span>}
         </p>
+        <div className="mt-3" data-testid="tier-control">
+          <p className="eyebrow">Visibility</p>
+          <div className="mt-2 flex flex-wrap gap-1" role="radiogroup" aria-label="Ball visibility">
+            {TIERS.map(([value, name, key]) => (
+              <button
+                key={value}
+                type="button"
+                role="radio"
+                aria-checked={tier === value}
+                data-tier={value}
+                className={`btn btn-sm ${tier === value ? '' : 'btn-ghost'}`}
+                disabled={busy}
+                onClick={() => (TIER_VISIBILITY[value] === 'visible' ? setTier(value) : save(value))}
+              >
+                {name} <kbd className="ml-1">{key}</kbd>
+              </button>
+            ))}
+          </div>
+        </div>
         {sample.label && (
-          <p className="mt-2 text-[var(--color-dim)]">
-            Saved: {sample.label.visibility}
+          <p className="mt-2 text-[var(--color-dim)]" data-testid="saved-tier">
+            Saved: {sample.label.visibility_tier ? TIER_NAMES[sample.label.visibility_tier] : sample.label.visibility}
             {blind ? '' : sample.label.changed ? ' (changed the tracker)' : ' (confirmed)'}
           </p>
         )}
         <div className="mt-4 flex flex-wrap gap-2">
-          <button className="btn btn-sm" disabled={busy} onClick={() => save('visible')}>
+          <button
+            className="btn btn-sm"
+            disabled={busy}
+            onClick={() => save(TIER_VISIBILITY[tier] === 'visible' ? tier : 'visible')}
+          >
             Save
-          </button>
-          <button className="btn btn-ghost btn-sm" disabled={busy} onClick={() => save('not_visible')}>
-            Not visible
           </button>
         </div>
         {message && <p className="mt-3" style={{ color: 'var(--color-loss)' }}>{message}</p>}
@@ -712,6 +770,12 @@ export default function LabelTool({ file }: { file: string | null }) {
             </div>
             {!state.video.available && (
               <p className="mb-4 text-[13px]" style={{ color: 'var(--color-loss)' }}>{state.video.reason}</p>
+            )}
+            {/* The label file could not be confirmed to be this recording's (no SHA-256). */}
+            {recordingNote(state) && (
+              <p className="mb-4 text-[13px]" style={{ color: 'var(--color-loss)' }} data-testid="recording-note">
+                {recordingNote(state)}
+              </p>
             )}
             {mode === 'ball' && <BallPanel file={file} samples={ball} onSaved={refresh} blind={!!state.blind} />}
             {mode === 'window' && <WindowPanel file={file} state={state} samples={windows} onSaved={refresh} />}

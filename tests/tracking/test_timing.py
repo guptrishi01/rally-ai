@@ -259,6 +259,20 @@ def test_a_timing_file_that_cannot_be_written_is_only_logged(
     assert pipeline.last_timing is None
 
 
+def test_a_timing_summary_that_cannot_be_made_is_only_logged(
+    calibration, scripted, import_config, tmp_path, monkeypatch, caplog
+):
+    def refuse(*_args, **_kwargs):
+        """A chunk record that cannot be read back."""
+        raise ValueError("unreadable timing record")
+
+    monkeypatch.setattr(timing, "summarize", refuse)
+    pipeline, _ = make_pipeline(calibration, scripted, import_config)
+    assert ingest(pipeline, tmp_path).exists()  # the match is still staged
+    assert "Could not write the run's timing summary: unreadable timing record" in caplog.text
+    assert pipeline.last_timing is None
+
+
 def test_peak_memory_off_windows_comes_from_getrusage(monkeypatch):
     fake = SimpleNamespace(RUSAGE_SELF=0, getrusage=lambda _who: SimpleNamespace(ru_maxrss=2048))
     monkeypatch.setitem(sys.modules, "resource", fake)

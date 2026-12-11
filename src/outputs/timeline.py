@@ -408,15 +408,13 @@ class Timeline:
         """
         margin = self.config.point_margin_seconds
         tail = self.config.outcome_delay_seconds + self.config.outcome_seconds
+        # The latest point whose margin has begun; it is on until its outcome
+        # line ends. (An earlier point is never on screen at the same time.)
         index = bisect.bisect_right(self._point_starts, pts + margin) - 1
-        while index >= 0:
-            point = self.points[index]
-            if point.start - margin <= pts <= point.end + tail:
-                return point
-            if point.end + tail < pts:
-                return None
-            index -= 1
-        return None
+        if index < 0:
+            return None
+        point = self.points[index]
+        return point if pts <= point.end + tail else None
 
     def _ball(self, pts: float) -> tuple[tuple[TrailPoint, ...], TrailPoint | None]:
         """The ball's recent path and where it is now."""

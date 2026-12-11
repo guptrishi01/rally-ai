@@ -40,7 +40,7 @@ const TABS: TabDef[] = [
     index: '01',
     title: 'Every match you play, kept honestly.',
     lede:
-      'Upload a SwingVision export, confirm the calls its AI got wrong, and let the record build itself. Nothing reaches your career stats until you have signed off on it.',
+      'Send the match video from your phone (or a SwingVision export), confirm the calls the tracking got wrong, and let the record build itself. Nothing reaches your career stats until you have signed off on it.',
   },
   {
     id: 'journal',

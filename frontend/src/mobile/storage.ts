@@ -51,15 +51,37 @@ export interface StagedResult {
   opponent: string
   date: string
   jsonFilename: string
-  flags: number
+  /**
+   * Points flagged for review, or null when the laptop's reply did not say
+   * (never 0 then: 0 would read as "nothing flagged"). Pages before this
+   * one stored NaN, which JSON also saved as null.
+   */
+  flags: number | null
+  /**
+   * Open "Games & sets" discrepancies (games or sets that do not add up to
+   * the score) - finalize waits on these as well as on flagged points. Null
+   * or absent when the laptop's reply did not say (a retry that found the
+   * match already staged, or a result saved by an older page): the line is
+   * then left out, never shown as 0.
+   */
+  gamesRemaining?: number | null
   notes: string[]
   resumedBytes: number
   /** Each file as the laptop verified it (absent on results saved by older pages). */
   verified?: VerifiedFile[]
+  /** Sent with no export: the laptop tracks the video, after Start is pressed there. */
+  tracking?: boolean
 }
 
 export interface Stored {
   token: string | null
+  /**
+   * The token the laptop unpaired this phone from, kept only until the phone
+   * pairs again: sent then as `replaces`, it lets the laptop hand this phone
+   * back its own uploads (an upload interrupted by the unpairing carries
+   * on). Cleared on pairing, and never kept when the person unpairs here.
+   */
+  previousToken: string | null
   deviceName: string | null
   pending: PendingUpload | null
   lastResult: StagedResult | null
@@ -71,6 +93,7 @@ export interface Stored {
 
 const EMPTY: Stored = {
   token: null,
+  previousToken: null,
   deviceName: null,
   pending: null,
   lastResult: null,

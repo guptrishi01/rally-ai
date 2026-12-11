@@ -46,6 +46,7 @@ from .perturb import (
     EXPECT_LOW_FPS,
     EXPECT_LOW_RES,
     EXPECT_NO_AUDIO,
+    EXPECT_SMEAR,
     EXPECT_WEAK_BALL,
     Perturbation,
     camera_path,
@@ -81,6 +82,7 @@ TELLING = (
     EXPECT_NO_AUDIO,
     EXPECT_LOW_RES,
     EXPECT_LOW_FPS,
+    EXPECT_SMEAR,
     "setup_poor",
 )
 
@@ -98,6 +100,16 @@ class BenchThresholds:
         min_end_shots: Fewest baseline shots at an end to judge it.
         min_point_match: Share of the unperturbed run's points found
             one-to-one below this is degraded.
+        min_timed_recall: Share of the baseline's shots found within the
+            tight timing tolerance (0.15 s, `eval_tracker`'s default) below
+            this is degraded - a halving, which the bench reads as signal.
+            Found recall (0.5 s) alone missed it: the blurred window-B
+            copy found 14 of 17 shots but timed only 5 of them.
+        min_points: Fewest baseline points for the point measure to be
+            judged at all. One point is not a rate: with a single point
+            (window A), one boundary moved turned "1 of 1" into "0 of 1"
+            and called the roll-and-crop run silent although 12 of its 13
+            shots matched.
         max_calibration_px: Court keypoint error, in 1080p-source pixels,
             above which the calibration is degraded - the tracker's own
             `PipelineConfig.drift_warn_px`.
@@ -112,6 +124,8 @@ class BenchThresholds:
     min_point_match: float = 0.75
     max_calibration_px: float = 6.0
     min_shots: int = 5
+    min_points: int = 2
+    min_timed_recall: float = 0.5
 
 
 # --------------------------------------------------------------------------
@@ -340,6 +354,8 @@ class Warnings:
         conditions_colour: ...as an unfamiliar court colour.
         conditions_resolution: ...as recorded at a much lower resolution.
         conditions_frame_rate: ...as recorded at a much lower frame rate.
+        conditions_smear: ...as smeared from frame to frame (a slow shutter
+            or motion blur, `conditions.crispness`).
         retraining_recommended: The retraining note was made.
         weak_ball: Ball tracking was reported weak.
         drift: The court-moved note was made.
@@ -350,6 +366,7 @@ class Warnings:
         brightness: The run's measured court brightness.
         chroma_distance: Its court colour's distance from the reference.
         rally_coverage: Share of rally frames with a ball position.
+        crispness: The run's median frame-to-frame crispness.
     """
 
     staged: bool
@@ -364,6 +381,7 @@ class Warnings:
     conditions_colour: bool = False
     conditions_resolution: bool = False
     conditions_frame_rate: bool = False
+    conditions_smear: bool = False
     retraining_recommended: bool = False
     weak_ball: bool = False
     drift: bool = False
@@ -374,6 +392,7 @@ class Warnings:
     brightness: float | None = None
     chroma_distance: float | None = None
     rally_coverage: float | None = None
+    crispness: float | None = None
 
     def fired(self) -> set[str]:
         """The categories (`TELLING`) this run raised.
@@ -392,6 +411,7 @@ class Warnings:
             EXPECT_NO_AUDIO: self.no_audio,
             EXPECT_LOW_RES: self.conditions_resolution,
             EXPECT_LOW_FPS: self.conditions_frame_rate,
+            EXPECT_SMEAR: self.conditions_smear,
             "setup_poor": self.setup_rating == "poor",
         }
         return {name for name, on in found.items() if on}
@@ -441,6 +461,7 @@ def read_warnings(record: Mapping | None, error: str | None = None) -> Warnings:
         conditions_colour="court colour unlike" in found,
         conditions_resolution="the ball detector was tuned on - the ball covers fewer" in found,
         conditions_frame_rate="frames per second, fewer than" in found,
+        conditions_smear="moving things smeared from frame to frame" in found,
         retraining_recommended=bool(retraining.get("recommended")),
         weak_ball=bool(retraining.get("weak_tracking"))
         or any(note.startswith(_WEAK_BALL) for note in notes),
@@ -452,6 +473,7 @@ def read_warnings(record: Mapping | None, error: str | None = None) -> Warnings:
         brightness=measures.get("brightness"),
         chroma_distance=measures.get("chroma_distance"),
         rally_coverage=measures.get("rally_coverage"),
+        crispness=measures.get("crispness"),
     )
 
 
@@ -469,6 +491,8 @@ class Measures:
     Attributes:
         shot_recall: Baseline shots the degraded run also found.
         shot_precision: Degraded-run shots the baseline also has.
+        timed_recall: Baseline shots also found within the tight timing
+            tolerance.
         recall_by_end: Shot recall split by the baseline's hitter end.
         precision_by_end: Precision split by the degraded run's hitter end.
         serve_recall: Baseline serves found as serves.
@@ -481,6 +505,7 @@ class Measures:
 
     shot_recall: tuple[int, int] | None = None
     shot_precision: tuple[int, int] | None = None
+    timed_recall: tuple[int, int] | None = None
     recall_by_end: dict[str, tuple[int, int]] = field(default_factory=dict)
     precision_by_end: dict[str, tuple[int, int]] = field(default_factory=dict)
     serve_recall: tuple[int, int] | None = None
@@ -517,12 +542,14 @@ class Verdict:
             and did not.
         silent: The degradations nothing in `fired` speaks for - the
             bugs the bench exists to find.
+        told: The warnings that counted as telling the reviewer.
     """
 
     degraded: tuple[str, ...]
     fired: tuple[str, ...]
     missing_expected: tuple[str, ...]
     silent: tuple[str, ...]
+    told: tuple[str, ...] = ()
 
     @property
     def status(self) -> str:
@@ -549,6 +576,7 @@ def judge(
     thresholds: BenchThresholds | None = None,
     baseline_shots: int = 0,
     baseline: Warnings | None = None,
+    baseline_said: Iterable[str] = (),
 ) -> Verdict:
     """Decides what degraded, what was said, and what was not.
 
@@ -570,7 +598,15 @@ def judge(
             `thresholds.min_shots`.
         baseline: What the unperturbed run said. A warning it raised too
             tells the reviewer nothing about *this* run's loss, so it does
-            not count as saying so.
+            not count as saying so - unless it is in `baseline_said`.
+        baseline_said: Warnings the baseline itself raised about a loss of
+            its own (its verdict's `told`, when it was degraded). Every
+            variant is made from the baseline's clip and inherits that
+            loss, so the same warning on a further-degraded run is still
+            true and still tells its reviewer not to trust it as usual. In
+            window A the bench's own re-encode lost 5 of 17 shots and said
+            "ball tracking was weak"; without this, the CRF 38, dropped-
+            frame and blur runs that said the same were called silent.
 
     Returns:
         The verdict.
@@ -586,26 +622,33 @@ def judge(
             degraded.append(f"shot recall {recall:.0%}")
         if judged_shots and precision is not None and precision < limits.min_shot_precision:
             degraded.append(f"shot precision {precision:.0%}")
+        timed = _share(measures.timed_recall)
+        if judged_shots and timed is not None and timed < limits.min_timed_recall:
+            degraded.append(f"timed recall {timed:.0%}")
         for end, ratio in sorted(measures.recall_by_end.items()):
             share = _share(ratio)
             if ratio[1] >= limits.min_end_shots and share is not None:
                 if share < limits.min_end_recall:
                     degraded.append(f"{end}-end recall {share:.0%}")
         matched = _share(measures.points_one_to_one)
-        if matched is not None and matched < limits.min_point_match:
+        points = measures.points_one_to_one[1] if measures.points_one_to_one else 0
+        if points >= limits.min_points and matched is not None and matched < limits.min_point_match:
             degraded.append(f"points one-to-one {matched:.0%}")
         error = measures.calibration
         if error is not None and error.max_source_px > limits.max_calibration_px:
             degraded.append(f"court off by up to {error.max_source_px:.0f}px")
     fired = warnings.fired()
-    told = (fired - (baseline.fired() if baseline is not None else set())) & set(TELLING)
+    inherited = (baseline.fired() if baseline is not None else set()) - set(baseline_said)
+    told = (fired - inherited) & set(TELLING)
     missing = [
         name
         for name in perturbation.expect
         if name not in fired and not warnings.calibration_abstained
     ]
     silent = tuple(degraded) if degraded and not told else ()
-    return Verdict(tuple(degraded), tuple(sorted(fired)), tuple(missing), silent)
+    return Verdict(
+        tuple(degraded), tuple(sorted(fired)), tuple(missing), silent, tuple(sorted(told))
+    )
 
 
 def ratio_pair(value: Mapping | None) -> tuple[int, int] | None:
@@ -626,6 +669,7 @@ def measures_from(
     shots: Mapping | None,
     groups: Mapping[str, Sequence[int]] | None,
     calibration: CalibrationError | None = None,
+    timed: Mapping | None = None,
 ) -> Measures:
     """Builds `Measures` from `evaluate.ShotComparison.to_dict()` and point groups.
 
@@ -634,6 +678,7 @@ def measures_from(
         groups: Alignment category -> (groups, reference points, tracker
             points), from `evaluate.align_points` tallies.
         calibration: The calibration error, when measured.
+        timed: The same comparison at the tight timing tolerance, when made.
 
     Returns:
         The measures.
@@ -645,6 +690,7 @@ def measures_from(
     return Measures(
         shot_recall=ratio_pair(shots.get("shot_recall")),
         shot_precision=ratio_pair(shots.get("shot_precision")),
+        timed_recall=ratio_pair((timed or {}).get("shot_recall")),
         recall_by_end={
             k: ratio_pair(v) for k, v in (shots.get("recall_by_side") or {}).items() if v
         },

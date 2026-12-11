@@ -1144,6 +1144,27 @@ def test_a_serve_zone_named_by_the_receiver_is_inferred_not_the_feet_tag():
     assert assemble._zone(attempt, segmented, AssembleConfig()).provenance is Provenance.MEASURED
 
 
+def test_a_far_last_shot_not_seen_to_arrive_is_a_confident_call_said_for_what_it_is():
+    # The far player's return comes down on their own half: into the net,
+    # concluded (not seen). Owner's decision 2026-11-27 (T6): a confident call
+    # with its own basis, and the staged note says it was concluded.
+    piece = P.rally(NEAR, "deuce", 2, end="unknown")
+    last = piece.hits[-1][0]
+    assert last.side == FAR
+    piece.bounces.append(P.bounce(last.pts + 0.5, 1.0, 20.0))
+    events, labels = P.build(piece)
+    match = assemble.assemble(events, labels, MatchSetup("Host", "Guest", "A"))
+    assert match.export.shots[-1].result == "Net"
+    assert match.traces[-1].fields["result"].provenance is Provenance.INFERRED
+    ending = match.endings[1]
+    assert (ending["known"], ending["call"], ending["basis"], ending["host_won"]) == (
+        "not_arrived", "confident", "not_arrived", True
+    )
+    assert "concluded, not seen" in ending["reason"]
+    assert ending["note"].startswith("The ending was concluded, not seen")
+    assert match.summary["endings"]["not_arrived"] == 1
+
+
 def test_an_ending_not_seen_to_arrive_has_its_own_basis():
     from types import SimpleNamespace
 

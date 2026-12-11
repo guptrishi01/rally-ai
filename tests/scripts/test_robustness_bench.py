@@ -102,6 +102,9 @@ def test_the_original_is_tracked_from_the_source_with_its_range(tmp_path):
     )
     assert "--start" not in chunked
     assert chunked[chunked.index("--chunk-seconds") + 1] == "15"
+    assert "--ball-detector" not in chunked
+    classic = bench.track_command(tmp_path / "c.mp4", tmp_path, window, None, False, "classic")
+    assert classic[classic.index("--ball-detector") + 1] == "classic"
 
 
 def test_the_report_has_one_row_per_variant_with_its_verdict():
