@@ -340,3 +340,49 @@ def test_update_journal_fields_raises_for_an_unknown_match_id(tmp_path: Path):
 
     with pytest.raises(ValueError, match="999"):
         update_journal_fields(connection, 999, pros="x", cons="y", notes="z")
+
+
+def _game_points(game_number: int, serving: bool, wins: list[bool]) -> list[PointRecord]:
+    return [
+        PointRecord(game_number, n, serving, won, "winner" if won else "unforced_error")
+        for n, won in enumerate(wins, start=1)
+    ]
+
+
+@pytest.mark.parametrize("fragment_on_serve", [True, False])
+def test_an_abandoned_matchs_last_game_counts_as_incomplete_not_a_hold_or_break(
+    tmp_path: Path, fragment_on_serve: bool
+):
+    # 6-4, 2-1 and stopped two points into the next game (test plan section 5).
+    # Set 1: the tracked player holds all five service games and breaks in
+    # the last. Set 2: hold, lose the return game, hold.
+    hold, lose = [True] * 4, [False] * 4
+    set_one = []
+    for game in range(1, 11):
+        serving = game % 2 == 1
+        set_one += _game_points(game, serving, hold if serving or game == 10 else lose)
+    set_two = (
+        _game_points(1, True, hold)
+        + _game_points(2, False, lose)
+        + _game_points(3, True, hold)
+        + _game_points(4, fragment_on_serve, [True, False])
+    )
+    connection = sqlite3.connect(tmp_path / "test.db")
+    connection.executescript(_SCHEMA_PATH.read_text(encoding="utf-8"))
+    record = MatchRecord(
+        date="2026-08-06",
+        opponent="Alex",
+        result="W",
+        sets=[SetRecord(1, 6, 4, False, set_one), SetRecord(2, 2, 1, False, set_two)],
+    )
+    match_id = finalize_and_load(connection, record)
+
+    stats = match_stats(connection, match_id)
+
+    serving, receiving = stats.serving, stats.receiving
+    assert (serving.service_games_won, serving.service_games_total) == (7, 7)
+    assert serving.service_hold_pct == 100.0
+    assert (receiving.return_games_won, receiving.return_games_total) == (1, 6)
+    assert receiving.return_win_pct == 16.7
+    assert serving.service_games_incomplete == (1 if fragment_on_serve else 0)
+    assert receiving.return_games_incomplete == (0 if fragment_on_serve else 1)

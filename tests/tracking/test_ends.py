@@ -161,8 +161,11 @@ def test_one_long_game_is_not_taken_for_two_games_from_one_end():
 
     review = review_ends([], [candidate(gap[0] + 5.0, 0.12, judged=gap[0] + 20.0)], points)
 
-    assert review.changed is False
-    assert review.findings == ()
+    assert review.changed is False and review.swaps == ()
+    (finding,) = review.findings
+    assert finding["action"] == "none: may be one long game" and finding["margin"] == 0.12
+    assert "one long deuce game or two games" in review.notes[0]
+    assert "leaned toward a change (margin +0.12)" in review.notes[0]
 
 
 def test_faults_do_not_count_toward_a_run():
@@ -186,3 +189,134 @@ def test_a_faint_lean_is_not_enough_to_add_a_change_of_ends():
 
     assert faint.changed is False
     assert clear.changed is True
+
+
+# --- 2026-12-09: changes of ends on the 2026-12-01 night match ------------
+
+
+def test_a_missed_change_is_reported_when_every_point_names_one_server():
+    # Two games from the near end - in the pipeline the server is named from
+    # the end and the recorded changes, so both games name the same one.
+    points = [ServedPoint(p.start, p.end, p.server_side, "A") for p in match()]
+    review = review_ends(
+        [swap(212.5, 150.0)], [candidate(741.0, -0.05), candidate(9.0, 0.0)], points
+    )
+
+    assert len(review.swaps) == 1 and review.changed is False
+    (finding,) = review.findings
+    assert finding["action"] == "none: may be one long game" and finding["break"] == [555.0, 750.0]
+    assert "leaned against a change (margin -0.05)" in review.notes[0]
+    assert "swapped in everything after 750s" in review.notes[0]
+
+
+def test_what_the_appearance_showed_is_said_plainly():
+    recorded = [swap(212.5, 150.0)]
+    faint = review_ends(recorded, [candidate(741.0, 0.05)], match())
+    assert "only faintly (margin +0.05, not over 0.10)" in faint.notes[0]
+    # Arrangements were logged in the run, just none in this break.
+    elsewhere = review_ends(recorded, [candidate(60.0, 0.3)], match())
+    assert "judged no arrangement of the players in that break" in elsewhere.notes[0]
+
+
+def test_two_changes_in_one_break_are_not_dated_to_one_instant():
+    # The tracker saw the players cross at 140s and cross back at 280s, both
+    # inside the 125-300s break with no point between: moved to its middle
+    # they would be one change recorded twice, the two cancelling.
+    out, back = swap(140.0, settled=130.0), swap(280.0, settled=270.0)
+    review = review_ends([out, back, swap(680.0, 600.0)], [], match())
+
+    assert [s.pts for s in review.swaps] == pytest.approx([140.0, 280.0, 652.5])
+    assert len({s.pts for s in review.swaps}) == len(review.swaps)
+    (finding,) = review.findings
+    assert finding == {
+        "kind": "changes_in_one_break",
+        "break": [125.0, 300.0],
+        "action": "left where the tracker dated them",
+    }
+    assert "(140s, 280s) in the 175s break at 125-300s" in review.notes[0]
+    assert snap_swaps([back, out], match()) == (out, back)
+    # A change alone in its break is still moved to the middle.
+    (moved,) = snap_swaps([out], match())
+    assert moved.pts == pytest.approx(212.5)
+
+
+def across(pts, margin, **changes):
+    """An arrangement judged before any change was recorded: compared across ends."""
+    fields = dict(same_end=False, away=55.0, stayed=False, accepted=False, judged_pts=pts + 6.0)
+    fields.update(changes)
+    return SwapCandidate(
+        pts=pts,
+        frame=0,
+        margin=margin,
+        stay=0.9,
+        swap=0.9 + 2 * margin,
+        crossed=False,
+        reason="logged",
+        **fields,
+    )
+
+
+def test_a_first_change_judged_across_ends_is_taken_below_the_trackers_margin():
+    # Near-served points either side of a 200s break; the tracker recorded no change.
+    points = game(20.0, "near", 4) + game(300.0, "near", 3)
+    review = review_ends([], [across(304.0, 0.10)], points)
+    (added,) = review.swaps
+    assert added.pts == pytest.approx((100.0 + 300.0) / 2)
+    assert added.provenance == Provenance.INFERRED and added.confidence == pytest.approx(0.10)
+    assert added.last_settled_pts == 100.0
+    assert review.changed
+    (finding,) = review.findings
+    assert finding == {
+        "kind": "first_change_across_ends",
+        "break": [100.0, 300.0],
+        "margin": 0.1,
+        "action": "change of ends added",
+    }
+    (note,) = review.notes
+    assert "100-300s" in note and "margin +0.10" in note and "after 300s" in note
+    # A faint margin still gets the floor confidence.
+    (faint,) = review_ends([], [across(304.0, 0.01)], points).swaps
+    assert faint.confidence == 0.05
+
+
+@pytest.mark.parametrize(
+    "changes",
+    [
+        {"margin": 0.0},  # the "changed" reading did not win
+        {"margin": -0.3},
+        {"same_end": True},  # compared like with like: the tracker's own margin applies
+        {"stayed": True},  # the tracks showed them staying
+        {"away": 20.0},  # too short a break to change ends in
+        {"accepted": True},  # already a change
+        {"judged_pts": 40.0, "pts": 35.0},  # inside a point, not in a break
+    ],
+)
+def test_a_first_change_needs_every_condition(changes):
+    points = game(20.0, "near", 4) + game(300.0, "near", 3)
+    fields = dict(pts=304.0, margin=0.10)
+    fields.update(changes)
+    pts, margin = fields.pop("pts"), fields.pop("margin")
+    review = review_ends([], [across(pts, margin, **fields)], points)
+    assert not any(f["kind"] == "first_change_across_ends" for f in review.findings)
+    assert not any(s.provenance == Provenance.INFERRED and s.frame == -1 for s in review.swaps)
+
+
+def test_only_the_first_change_before_the_trackers_own_is_judged_this_way():
+    points = game(20.0, "near", 4) + game(300.0, "near", 3) + game(600.0, "far", 3)
+    later = [across(304.0, -0.3), across(604.0, 0.2)]
+    # After the tracker's own change, its looks are known at both ends.
+    review = review_ends([swap(560.0, 400.0)], later, points)
+    assert not any(f["kind"] == "first_change_across_ends" for f in review.findings)
+    # Two that qualify: one change, the first.
+    both = [across(304.0, 0.1), across(604.0, 0.2)]
+    review = review_ends([], both, points)
+    assert [s.pts for s in review.swaps] == pytest.approx([200.0])
+
+
+def test_a_first_change_found_this_way_settles_the_run_it_sits_in():
+    # Eight near-served points with a 200s break: the serving pattern alone would
+    # report a missed change; with the first change found there, nothing is left to say.
+    points = game(20.0, "near", 4) + game(300.0, "near", 4) + game(800.0, "far", 4)
+    review = review_ends([], [across(304.0, 0.12)], points)
+    assert [f["kind"] for f in review.findings] == ["first_change_across_ends"]
+    assert not any(note.startswith("UNDETERMINED") for note in review.notes)

@@ -449,7 +449,12 @@ def test_a_detector_named_without_a_model_uses_v2(monkeypatch):
     assert track_match.build_pipeline(args).config.models.ball_model == "ball-heatmap-v2"
 
 
-def test_the_default_falls_back_to_classic_with_a_line_when_v2_cannot_load(capsys):
+def test_the_default_falls_back_to_classic_with_a_line_when_v2_cannot_load(
+    monkeypatch, capsys
+):
+    from tracking import models
+
+    monkeypatch.delenv(models.ORT_PROVIDERS_ENV, raising=False)
     # conftest points the weights folder at an empty one.
     pipeline = track_match.build_pipeline(track_match.build_parser().parse_args(["v.mp4", *BASE]))
     assert pipeline.stages.ball_detector is None
@@ -458,6 +463,58 @@ def test_the_default_falls_back_to_classic_with_a_line_when_v2_cannot_load(capsy
     out = capsys.readouterr().out
     assert "default detector (ball-heatmap-v2 with classic) could not be loaded" in out
     assert "classic detector is used" in out
+
+
+@pytest.mark.parametrize(
+    "providers", ["CUDAExecutionProvider", "CPUExecutionProvider, CUDAExecutionProvider"]
+)
+def test_a_gpu_that_fails_to_start_is_an_error_not_a_switch_to_classic(
+    monkeypatch, capsys, providers
+):
+    from tracking import models
+
+    monkeypatch.setenv(models.ORT_PROVIDERS_ENV, providers)
+
+    def fail(config, threads):
+        raise models.ModelError("onnxruntime opened c.onnx on CPUExecutionProvider instead.")
+
+    monkeypatch.setattr(models, "load_ball_peaks", fail)
+    args = track_match.build_parser().parse_args(["v.mp4", *BASE])
+    with pytest.raises(models.ModelError) as raised:
+        track_match.build_pipeline(args)
+    message = str(raised.value)
+    assert models.ORT_PROVIDERS_ENV in message and "not swapped for classic" in message
+    assert "opened c.onnx on CPUExecutionProvider" in message
+    assert "classic detector is used" not in capsys.readouterr().out
+
+
+def test_a_gpu_that_fails_to_start_exits_2_with_the_message(video, monkeypatch, capsys):
+    from tracking import models
+
+    monkeypatch.setenv(models.ORT_PROVIDERS_ENV, "CUDAExecutionProvider")
+
+    def fail(config, threads):
+        raise models.ModelError("CUDA could not start.")
+
+    monkeypatch.setattr(models, "load_ball_peaks", fail)
+    with pytest.raises(SystemExit) as caught:
+        track_match.main([str(video), *BASE, "--date", "2026-01-01"])
+    assert caught.value.code == 2
+    captured = capsys.readouterr()
+    assert "error: " in captured.err and "CUDA could not start." in captured.err
+    assert "Traceback" not in captured.err
+    assert "classic detector is used" not in captured.out
+
+
+@pytest.mark.parametrize("value", [None, "", "CPUExecutionProvider", " CPUExecutionProvider , "])
+def test_only_a_non_cpu_provider_counts_as_asking_for_a_gpu(monkeypatch, value):
+    from tracking import models
+
+    if value is None:
+        monkeypatch.delenv(models.ORT_PROVIDERS_ENV, raising=False)
+    else:
+        monkeypatch.setenv(models.ORT_PROVIDERS_ENV, value)
+    assert track_match.gpu_requested() is False
 
 
 def test_a_named_detector_that_cannot_load_is_an_error():
@@ -533,6 +590,9 @@ class _MismatchOnce(FakePipeline):
 def test_resuming_old_checkpoints_by_default_carries_on_with_classic(
     video, tmp_path, monkeypatch, capsys
 ):
+    from tracking import models
+
+    monkeypatch.delenv(models.ORT_PROVIDERS_ENV, raising=False)
     pipeline = _MismatchOnce(tmp_path / "pending")
     built = []
     monkeypatch.setattr(
@@ -542,6 +602,46 @@ def test_resuming_old_checkpoints_by_default_carries_on_with_classic(
     assert built == [None, "classic"]
     out = capsys.readouterr().out
     assert "carries on with the classic detector" in out and "Staged:" in out
+
+
+@pytest.mark.parametrize(
+    "providers", ["CUDAExecutionProvider", "CUDAExecutionProvider,CPUExecutionProvider"]
+)
+def test_old_checkpoints_with_a_gpu_requested_stop_instead_of_switching_to_classic(
+    video, tmp_path, monkeypatch, capsys, providers
+):
+    from tracking import models
+
+    monkeypatch.setenv(models.ORT_PROVIDERS_ENV, providers)
+    pipeline = _MismatchOnce(tmp_path / "pending")
+    built = []
+    monkeypatch.setattr(
+        track_match, "build_pipeline", lambda args: built.append(args.ball_detector) or pipeline
+    )
+    with pytest.raises(SystemExit) as caught:
+        track_match.main([str(video), *BASE, "--date", "2026-01-01"])
+    assert caught.value.code == 2 and built == [None]
+    captured = capsys.readouterr()
+    assert "carries on with the classic detector" not in captured.out
+    assert "Staged:" not in captured.out
+    assert models.ORT_PROVIDERS_ENV in captured.err and "--force" in captured.err
+    assert "different fingerprint" in captured.err
+
+
+def test_old_checkpoints_with_only_the_cpu_requested_still_carry_on_with_classic(
+    video, tmp_path, monkeypatch, capsys
+):
+    from tracking import models
+
+    monkeypatch.setenv(models.ORT_PROVIDERS_ENV, "CPUExecutionProvider")
+    pipeline = _MismatchOnce(tmp_path / "pending")
+    built = []
+    monkeypatch.setattr(
+        track_match, "build_pipeline", lambda args: built.append(args.ball_detector) or pipeline
+    )
+    assert track_match.main([str(video), *BASE, "--date", "2026-01-01"]) == 0
+    assert built == [None, "classic"]
+    assert "carries on with the classic detector" in capsys.readouterr().out
 
 
 @pytest.mark.parametrize(

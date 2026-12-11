@@ -163,8 +163,8 @@ class MatchSetup:
             end when tracking began) or "B".
         host_hand: The host's playing hand, "right" or "left".
         guest_hand: The guest's.
-        score: The final score, set by set with the host's games first,
-            when the user entered one (`rules.parse_score`). A
+        score: The final score, set by set with the host's (your) games
+            first, when the user entered one (`rules.parse_score`). A
             constraint on which readings of the match are legal, never
             a reason to overwrite something seen.
     """

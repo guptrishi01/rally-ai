@@ -330,11 +330,42 @@ def test_label_files_round_trip_atomically(tmp_path):
             ),
             "stroke",
         ),
+        (lambda d: d.update(blind="yes"), "blind must be true or false"),
         (
             lambda d: d["events"].append(
                 {"source": "labeller", "by": "x", "pts": 1, "kind": "hit", "result": "wide"}
             ),
             "result",
+        ),
+        (
+            lambda d: d["events"].append(
+                {"source": "labeller", "by": "x", "pts": 1, "kind": "hit", "end": "middle"}
+            ),
+            "end must be",
+        ),
+        (
+            lambda d: d["ball"].append(
+                {
+                    "source": "labeller",
+                    "by": "x",
+                    "pts": 1,
+                    "visibility": "not_visible",
+                    "visibility_tier": "behind",
+                }
+            ),
+            "visibility_tier must be",
+        ),
+        (
+            lambda d: d["ball"].append(
+                {
+                    "source": "labeller",
+                    "by": "x",
+                    "pts": 1,
+                    "visibility": "not_visible",
+                    "visibility_tier": "partly_hidden",
+                }
+            ),
+            "needs visibility",
         ),
         (
             lambda d: d["points"].append({"source": "labeller", "by": "x", "start": 5, "end": 4}),
@@ -489,6 +520,17 @@ def test_a_window_is_labelled_as_confirmations_adjustments_and_rejections(tmp_pa
     )
     assert saved["point"]["changed"] is True
     assert len(data["events"]) == 1 and len(data["windows"]) == 1  # replaced
+    assert "end" not in saved["events"][0]  # the court end is optional
+    saved = benchmark.set_window_labels(
+        data,
+        tracker,
+        rally["id"],
+        events=[{**events[0], "end": "far"}],
+        point=moved,
+        complete=False,
+        by="me",
+    )
+    assert saved["events"][0]["end"] == "far"
     saved = benchmark.set_window_labels(
         data, tracker, rally["id"], events=[], point=None, complete=True, by="me"
     )
@@ -627,7 +669,8 @@ def test_a_match_is_found_under_its_checksum_or_its_name(tmp_path):
     settings = config(tmp_path)
     record = tracked_record()  # checksum "abc123", match key "m"
     assert benchmark.lookup_split(settings, record) is None
-    assert benchmark.check_export_split(settings, record, "train") is None
+    with pytest.raises(benchmark.LabelFileError, match="No split manifest"):
+        benchmark.check_export_split(settings, record, "train")  # fails closed
     benchmark.register_video(settings, "f" * 64, "test", "match two")
     # The record has a checksum of its own, but the caller hashed the file too.
     assert benchmark.lookup_split(settings, record, checksum="f" * 64)[1]["split"] == "test"
@@ -647,13 +690,16 @@ def test_a_test_match_recorded_by_name_is_not_recorded_again_as_train(tmp_path):
         benchmark.assign_split(settings, hashed, "train")
     with pytest.raises(benchmark.LabelFileError, match="test split.*leaks the test set"):
         benchmark.check_export_split(settings, hashed, "val")
-    assert benchmark.check_export_split(settings, hashed, "test") == "test"
+    # Even as the test set it is exported only once identified by SHA-256.
+    with pytest.raises(benchmark.LabelFileError, match="no SHA-256"):
+        benchmark.check_export_split(settings, hashed, "test")
     assert list(benchmark.read_manifest(settings)["matches"]) == ["m"]
 
 
 def test_a_train_match_is_exported_only_as_train(tmp_path):
     settings = config(tmp_path)
     record = tracked_record()
+    record.tracking["video"]["checksum"] = "c" * 64
     benchmark.assign_split(settings, record, "train")
     assert benchmark.check_export_split(settings, record, "train") == "train"
     with pytest.raises(benchmark.LabelFileError, match="never moves"):
@@ -771,6 +817,27 @@ def test_ball_labels_export_as_tracknet_csv(tmp_path):
     assert lines[0] == "Frame,Visibility,X,Y"
     assert lines[1:] == [f"{frames[0]['frame']},0,,", f"{frames[1]['frame']},1,10.50,20.00"]
     assert len(benchmark.tracknet_csv(data, include_uncertain=True).splitlines()) == 4
+
+
+def test_a_hidden_ball_is_never_exported_as_a_no_ball_negative(tmp_path):
+    record, tracker, _, data = _file(tmp_path)
+    frames = [s for s in data["samples"] if s["kind"] == "ball_frame"]
+    for sample, tier in zip(frames, ("hidden", "absent", None)):
+        benchmark.set_ball_label(
+            data, tracker, sample["id"], visibility="not_visible", visibility_tier=tier, by="me"
+        )
+    rows = {row.frame: row for row in benchmark.ball_training_rows(data, record, split="test")}
+    hidden, absent, untiered = (rows[int(s["frame"])] for s in frames[:3])
+    assert (hidden.visibility, hidden.x, hidden.label_source) == (-1, None, dataset.HUMAN)
+    assert absent.visibility == 0 and untiered.visibility == 0
+    lines = benchmark.tracknet_csv(data).splitlines()
+    assert lines[1:] == sorted(
+        (f"{s['frame']},0,," for s in frames[1:3]), key=lambda line: int(line.split(",")[0])
+    )
+    assert not any(line.startswith(f"{frames[0]['frame']},") for line in lines)
+    assert benchmark.is_hidden({"visibility": "not_visible", "visibility_tier": "hidden"})
+    assert not benchmark.is_hidden({"visibility": "visible", "visibility_tier": "hidden"})
+    assert not benchmark.is_hidden({"visibility": "not_visible"})
 
 
 def test_complete_windows_export_as_bounce_hit_benchmark_sidecars(tmp_path):

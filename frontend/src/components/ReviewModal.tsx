@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from 'react'
+import { lazy, Suspense, useCallback, useEffect, useState } from 'react'
 import { AnimatePresence, motion } from 'motion/react'
 import { api } from '../api'
 import FootagePanel from './FootagePanel'
@@ -18,6 +18,10 @@ import {
   type PendingDetail,
   type PointCorrections,
 } from '../types'
+
+// three.js is loaded only when a reviewer opens a point's replay: the 3D
+// replay exists for deciding a point, nowhere else in the app.
+const PointReplay3D = lazy(() => import('./PointReplay3D'))
 
 interface ReviewModalProps {
   detail: PendingDetail
@@ -59,6 +63,7 @@ export default function ReviewModal({ detail, onAllConfirmed, onClose }: ReviewM
   )
   const [confirming, setConfirming] = useState<string | null>(null)
   const [fixing, setFixing] = useState<string | null>(null)
+  const [replaying, setReplaying] = useState<string | null>(null)
   // The "Games & sets" step (SwingVision imports): what the points add up
   // to. Finalize waits for it as it waits for the points.
   const gamesApply = Boolean(detail.games_review_applies)
@@ -539,6 +544,42 @@ export default function ReviewModal({ detail, onAllConfirmed, onClose }: ReviewM
                     </table>
                   </div>
                 )}
+
+                {detail.source === 'tracker' &&
+                  current.tracking &&
+                  current.source_point_number != null && (
+                    <div className="mt-4">
+                      <button
+                        className="btn btn-ghost btn-sm"
+                        data-testid="toggle-point-replay"
+                        aria-expanded={replaying === pointKey(current)}
+                        onClick={() =>
+                          setReplaying((open) =>
+                            open === pointKey(current) ? null : pointKey(current),
+                          )
+                        }
+                      >
+                        {replaying === pointKey(current)
+                          ? 'Hide the 3D replay'
+                          : 'Replay this point in 3D'}
+                      </button>
+                      {replaying === pointKey(current) && (
+                        <Suspense
+                          fallback={
+                            <p className="mt-3 text-[13px] text-[var(--color-dim)]">
+                              Loading the replay…
+                            </p>
+                          }
+                        >
+                          <PointReplay3D
+                            jsonFilename={detail.json_filename}
+                            sourcePointNumber={current.source_point_number}
+                            version={current.corrections ?? 0}
+                          />
+                        </Suspense>
+                      )}
+                    </div>
+                  )}
 
                 {detail.source === 'tracker' && current.source_point_number != null && (
                   <div className="mt-4">

@@ -29,7 +29,7 @@ from __future__ import annotations
 import math
 from collections import Counter, defaultdict
 from collections.abc import Iterable, Mapping, Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 
 import numpy as np
 
@@ -40,6 +40,85 @@ SERVE = "serve"
 _SERVE_TYPES = {"first_serve", "second_serve"}
 _NET_Y_M = 11.885
 CONFIDENCE_BINS = (0.0, 0.2, 0.4, 0.6, 0.8, 1.0001)
+
+# The shot roles reconstruction plays a point from - held equal to
+# `reconstruct._RALLY_SHOT_TYPES` by a test. A point with none of them is
+# dropped as non-match activity, so an export whose `Type` column is empty
+# reconstructs to no points at all.
+RALLY_SHOT_TYPES = frozenset(
+    {
+        "first_serve",
+        "second_serve",
+        "first_return",
+        "second_return",
+        "serve_plus_one",
+        "return_plus_one",
+        "in_play",
+    }
+)
+
+# Where the reference's shot roles came from (`ShotComparison` and
+# `PointComparison.reference_types`).
+TYPES_FROM_EXPORT = "export"
+TYPES_MISSING = "missing"
+TYPES_FROM_STROKE = "derived_from_stroke"
+DERIVED_TYPES_CAVEAT = (
+    "DERIVED REFERENCE: the export's shots carry no Type, so their roles were derived from "
+    "Stroke (Serve -> first_serve, Feed -> none, anything else -> in_play). With no "
+    "second_serve label, faults fold only on server, serving side and the first serve's "
+    "result, so this reference probably over-counts points (161 on the 2026-12-01 export). "
+    "Every point, server and winner figure against it is agreement with a derived weak "
+    "reference, not a measurement."
+)
+MISSING_TYPES_NOTE = (
+    "NOT MEASURED: the export's shots carry no usable Type (every row is empty or 'none'), "
+    "so reconstruction finds no reference points and who served or won cannot be read from "
+    "it. Shot timing, hitter end, stroke and serve-end figures do not depend on Type."
+)
+# The shot-comparison measures that read the reference's shot roles.
+_TYPE_DEPENDENT = ("shot_type", "server_identity", "winner", "host_won")
+
+
+def has_shot_types(rows: Iterable[RawShotRow]) -> bool:
+    """Whether any shot carries a role reconstruction can play a point from.
+
+    Args:
+        rows: A reference export's shot rows.
+
+    Returns:
+        True when at least one row's `shot_type` is in `RALLY_SHOT_TYPES`;
+        False for an export whose `Type` column is empty (it parses as
+        "none" or "None" on every row) - and for no rows at all.
+    """
+    return any(row.shot_type in RALLY_SHOT_TYPES for row in rows)
+
+
+def derive_shot_types(rows: Iterable[RawShotRow]) -> list[RawShotRow]:
+    """Fills every shot's role from its Stroke - a fallback, and a weaker one.
+
+    Serve -> "first_serve", Feed -> "none" (a ball fed between points, which
+    reconstruction leaves out as it would a typed Feed), anything else ->
+    "in_play". No shot becomes "second_serve" or a return role, so a fault
+    is folded into the serve after it only on the server, the serving side
+    and the first serve's own result: expect more points than were played.
+
+    Args:
+        rows: Shot rows whose `shot_type` is unusable.
+
+    Returns:
+        Copies with `shot_type` replaced; everything else unchanged.
+    """
+    out = []
+    for row in rows:
+        family = stroke_family(row.stroke)
+        if family == SERVE:
+            role = "first_serve"
+        elif family == "feed":
+            role = "none"
+        else:
+            role = "in_play"
+        out.append(replace(row, shot_type=role))
+    return out
 
 
 @dataclass(frozen=True)
@@ -355,6 +434,13 @@ class ShotComparison:
             thing about whether the host won. `winner` compares "the
             server won", which a host/guest mix-up leaves untouched; this
             does not.
+        reference_types: Where the reference's shot roles came from:
+            `TYPES_FROM_EXPORT`, `TYPES_MISSING` (the export has none, so
+            the measures in `_TYPE_DEPENDENT` are not measured and are
+            written as None) or `TYPES_FROM_STROKE` (derived, see
+            `derive_shot_types`; those measures are against a derived
+            reference, except the shot role, which would only compare
+            the derivation and is written as None).
     """
 
     clock_offset: float
@@ -383,12 +469,15 @@ class ShotComparison:
     precision_by_side: dict[str, Ratio] = field(default_factory=dict)
     server_identity: Ratio = Ratio(0, 0)
     host_won: Ratio = Ratio(0, 0)
+    reference_types: str = TYPES_FROM_EXPORT
 
     def to_dict(self) -> dict:
         """Serialises to plain JSON-ready types.
 
         Returns:
-            Every field.
+            Every field; a measure that needs the reference's shot roles is
+            None when the export has none, and a derived reference carries
+            its caveat as "reference_caveat".
         """
         out = {}
         for name, value in self.__dict__.items():
@@ -403,14 +492,29 @@ class ShotComparison:
                 out[name] = list(value)
             else:
                 out[name] = value
+        if self.reference_types == TYPES_MISSING:
+            for name in _TYPE_DEPENDENT:
+                out[name] = None
+            out["reference_caveat"] = MISSING_TYPES_NOTE
+        elif self.reference_types == TYPES_FROM_STROKE:
+            out["shot_type"] = None
+            out["reference_caveat"] = DERIVED_TYPES_CAVEAT
         return out
 
     def lines(self) -> list[str]:
         """The comparison as lines for a person.
 
         Returns:
-            One line per measure, each with its denominator.
+            One line per measure, each with its denominator; a measure
+            the reference cannot support says so instead of "0/0".
         """
+        missing = self.reference_types == TYPES_MISSING
+        derived = "  [derived reference]" if self.reference_types == TYPES_FROM_STROKE else ""
+
+        def typed(ratio: Ratio) -> str:
+            """A Type-dependent measure, or why it is not measured."""
+            return "not measured (no shot Type in the export)" if missing else f"{ratio}{derived}"
+
         window = (
             "the whole recording"
             if self.window is None
@@ -433,12 +537,17 @@ class ShotComparison:
         out += [
             f"  hitter end       {self.hitter_side}",
             f"  stroke family    {self.stroke}  (tracker abstained on {self.stroke_abstained})",
-            f"  shot role        {self.shot_type}",
+            "  shot role        "
+            + (
+                "not measured (roles derived from Stroke, not the export's)"
+                if derived
+                else typed(self.shot_type)
+            ),
             f"  serve recall     {self.serve_recall}",
             f"  server end       {self.server_side}",
-            f"  server is host   {self.server_identity}  (who served, not which end)",
-            f"  server won point {self.winner}",
-            f"  host won point   {self.host_won}",
+            f"  server is host   {typed(self.server_identity)}  (who served, not which end)",
+            f"  server won point {typed(self.winner)}",
+            f"  host won point   {typed(self.host_won)}",
             f"  bounce error, m  {self.bounce_error_m}",
         ]
         for half, spread in sorted(self.bounce_error_by_half.items()):
@@ -455,6 +564,10 @@ class ShotComparison:
             for row in self.confidence_calibration:
                 out.append(f"    {row['bin']:>9s}  {Ratio(row['paired'], row['shots'])}")
         out.extend(f"Note: {note}" for note in self.notes)
+        if missing:
+            out.append(f"Note: {MISSING_TYPES_NOTE}")
+        elif derived:
+            out.insert(0, DERIVED_TYPES_CAVEAT)
         return out
 
 
@@ -496,6 +609,7 @@ def compare_shots(
     window: tuple[float, float] | None = None,
     confidence: Mapping[tuple[int, int], float] | None = None,
     calls: Mapping[int, Mapping] | None = None,
+    reference_types: str = TYPES_FROM_EXPORT,
 ) -> ShotComparison:
     """Scores tracker shot rows against a reference export's.
 
@@ -518,6 +632,10 @@ def compare_shots(
             who won is scored only over the points it called with
             confidence - the rows give every point a winner, called or
             not.
+        reference_types: Where `reference`'s shot roles came from
+            (`TYPES_FROM_EXPORT`, `TYPES_MISSING`, `TYPES_FROM_STROKE`),
+            carried into the result so its report labels or withholds the
+            measures that read them.
 
     Returns:
         The comparison.
@@ -630,6 +748,7 @@ def compare_shots(
         precision_by_side={side: Ratio(*tally) for side, tally in our_sides.items()},
         server_identity=Ratio(identity_ok, len(serve_pairs)),
         host_won=Ratio(host_ok, called),
+        reference_types=reference_types,
     )
 
 
@@ -712,7 +831,7 @@ class PointSpan:
 
 
 def set_scores(result: reconstruct.ReconstructionResult) -> list[tuple[int, int]]:
-    """A reconstruction's set scores, host's games first.
+    """A reconstruction's set scores, host's (your) games first.
 
     Args:
         result: The reconstruction.
@@ -885,6 +1004,11 @@ class PointComparison:
         tracker_sets: The tracker's.
         table: One row per group: category, and both sides' points with
             their numbers, times, and who each says served and won.
+        reference_types: Where the reference's shot roles came from
+            (`TYPES_FROM_EXPORT`, `TYPES_MISSING`, `TYPES_FROM_STROKE`).
+            Missing: nothing here is measured - the report says so and
+            the JSON's reference-side figures are None. Derived: every
+            figure is labelled as against a derived reference.
     """
 
     reference_points: int
@@ -903,12 +1027,16 @@ class PointComparison:
     called_by_basis: dict[str, Ratio] = field(default_factory=dict)
     staged_sets: bool = False
     staged_sources: tuple[str, ...] = ()
+    reference_types: str = TYPES_FROM_EXPORT
 
     def to_dict(self) -> dict:
         """Serialises to plain JSON-ready types.
 
         Returns:
-            Every field.
+            Every field. With no shot Type in the export, the reference
+            points, the agreement measures and the reference sets are None
+            and "reference_caveat" says why; a derived reference carries
+            its caveat there too.
         """
         out = dict(self.__dict__)
         for name in (
@@ -926,6 +1054,25 @@ class PointComparison:
         out["groups"] = {name: list(counts) for name, counts in self.groups.items()}
         out["reference_sets"] = [list(score) for score in self.reference_sets]
         out["tracker_sets"] = [list(score) for score in self.tracker_sets]
+        if self.reference_types == TYPES_MISSING:
+            for name in (
+                "reference_points",
+                "server_end",
+                "server_identity",
+                "host_won",
+                "server_won",
+                "suggested",
+                "suggested_by_rules",
+                "unknown",
+                "called_by_basis",
+                "reference_sets",
+                "groups",
+                "table",
+            ):
+                out[name] = None
+            out["reference_caveat"] = MISSING_TYPES_NOTE
+        elif self.reference_types == TYPES_FROM_STROKE:
+            out["reference_caveat"] = DERIVED_TYPES_CAVEAT
         return out
 
     def lines(self) -> list[str]:
@@ -939,6 +1086,14 @@ class PointComparison:
             """Set scores as "7-6, 6-2"."""
             return ", ".join(f"{won}-{lost}" for won, lost in sets) or "none"
 
+        if self.reference_types == TYPES_MISSING:
+            return [
+                f"Points: NOT MEASURED against the export - {self.tracker_points} from the "
+                "tracker, but no reference points could be reconstructed.",
+                MISSING_TYPES_NOTE,
+                "  Run again with --types-from-stroke to score against a reference derived "
+                "from Stroke (weaker; it probably over-counts points).",
+            ]
         out = [
             f"Points: {self.reference_points} in the reference (reconstructed), "
             f"{self.tracker_points} from the tracker. Overlapping in time:"
@@ -961,8 +1116,14 @@ class PointComparison:
             )
         else:
             how = " (as staged)."
+        derived = self.reference_types == TYPES_FROM_STROKE
+        if derived:
+            out[0] = out[0].replace("(reconstructed)", "(reconstructed from DERIVED types)")
+            out.insert(0, DERIVED_TYPES_CAVEAT)
         out += [
-            "On the one-to-one points (agreement with a weak reference, not accuracy):",
+            "On the one-to-one points (agreement with a "
+            + ("DERIVED " if derived else "")
+            + "weak reference, not accuracy):",
             f"  server end       {self.server_end}",
             f"  server is host   {self.server_identity}",
             f"  host won point   {self.host_won}  (points the tracker called)",
@@ -974,7 +1135,9 @@ class PointComparison:
             f"  suggestions      {self.suggested}  (a suggested winner, not staged)",
             f"    by the rules   {self.suggested_by_rules}  (the rules' only possible winner)",
             f"  no winner given  {self.unknown} point(s)",
-            f"Set scores (host first): reference {score(self.reference_sets)}; "
+            f"Set scores (host first): reference {score(self.reference_sets)}"
+            + (" (derived)" if derived else "")
+            + "; "
             f"tracker {score(self.tracker_sets)}" + how,
         ]
         return out
@@ -992,6 +1155,7 @@ def compare_points(
     calls: Mapping[int, Mapping] | None = None,
     staged_sets: Sequence[tuple[int, int]] | None = None,
     staged_sources: Sequence[str] = (),
+    reference_types: str = TYPES_FROM_EXPORT,
 ) -> PointComparison:
     """Lines the tracker's points up with a reference export's.
 
@@ -1012,6 +1176,10 @@ def compare_points(
         staged_sources: How each staged set's tally was obtained (the
             record's `tracking["score"]["sets"][i]["source"]`), so an
             entered score is labelled as entered.
+        reference_types: Where `reference`'s shot roles came from
+            (`TYPES_FROM_EXPORT`, `TYPES_MISSING`, `TYPES_FROM_STROKE`);
+            see `PointComparison.reference_types`. The caller derives the
+            roles (`derive_shot_types`) - this only labels the result.
 
     Returns:
         The comparison, with a row per group of overlapping points.
@@ -1080,6 +1248,7 @@ def compare_points(
         },
         staged_sets=staged_sets is not None,
         staged_sources=tuple(staged_sources),
+        reference_types=reference_types,
     )
 
 

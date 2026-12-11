@@ -33,12 +33,32 @@ pixels, by image half and tracker state), hit / bounce / net F1 at
 `--event-tolerance` seconds in complete windows, hitter / stroke / result
 accuracy with abstain rates, and point boundaries and winners - every
 number with its denominator. Review corrections in the file are scored
-apart (they are biased towards shots that were wrong).
+apart (they are biased towards shots that were wrong). Events are also
+split by court end (near / far), each precision, recall and F1 with a 95%
+cluster-bootstrap interval over the complete windows (`--bootstrap-resamples`,
+`--bootstrap-seed`); a statistic with events in fewer than three of those
+windows gets no interval, and the output says so. A label file that names
+another recording (by SHA-256) than the staged match's is refused with exit
+status 2 - staged names collide, so the name alone proves nothing; an older
+file that names no recording is scored with a note.
 
 `--clock-offset` is added to the export's `Video Time` to put it on the
 video's clock (1.99s on the 2026-08-21 recording, measured from its audio).
 Without it the offset is estimated by pairing shots, and the output says
 so.
+
+An export whose shots carry no `Type` (the 2026-12-01 export: empty on all
+841 rows) reconstructs to no points. That is detected and said plainly:
+points, and the shot measures that need a shot's role (who served, who
+won), are reported as NOT MEASURED - never as 0/0 - and are None in the
+JSON. `--types-from-stroke` opts into a fallback that derives each role
+from Stroke (`tracking.evaluate.derive_shot_types`). It is a flag rather
+than automatic because the derived reference is weaker - with no second
+serve labelled, faults fold on server, side and result alone and it
+probably over-counts points - and a number from it must never land in a
+results table unasked, beside numbers from a typed export. Every figure it
+produces is labelled DERIVED in the text and carries "reference_types":
+"derived_from_stroke" and a "reference_caveat" in the JSON.
 """
 
 from __future__ import annotations
@@ -90,12 +110,67 @@ def build_parser() -> argparse.ArgumentParser:
         help="benchmark event matching tolerance, seconds (frames = round(t x fps))",
     )
     parser.add_argument(
+        "--bootstrap-resamples",
+        type=int,
+        default=2000,
+        help="benchmark: resamples of the complete windows for the per-end 95%% intervals",
+    )
+    parser.add_argument(
+        "--bootstrap-seed",
+        type=int,
+        default=0,
+        help="benchmark: seed of that resampling, so a report can be reproduced",
+    )
+    parser.add_argument(
         "--no-checkpoints",
         action="store_true",
         help="score the benchmark without reading the run's checkpoints (no ball/bounces)",
     )
+    parser.add_argument(
+        "--types-from-stroke",
+        action="store_true",
+        help=(
+            "when the export's shots carry no Type, derive it from Stroke (a weaker, "
+            "labelled reference that probably over-counts points)"
+        ),
+    )
     parser.add_argument("--json", type=Path, help="also write the results here as JSON")
     return parser
+
+
+def reference_shots(shots: list[RawShotRow], from_stroke: bool) -> tuple[list[RawShotRow], str]:
+    """The export's shots to score against, and where their roles came from.
+
+    Prints what it found when the export's shots carry no usable Type, so
+    the reader sees it before any figure.
+
+    Args:
+        shots: The export's shot rows.
+        from_stroke: Whether `--types-from-stroke` was given.
+
+    Returns:
+        (shots, `evaluate.TYPES_FROM_EXPORT` / `TYPES_MISSING` /
+        `TYPES_FROM_STROKE`). The shots are the export's own unless the
+        roles were derived.
+    """
+    if not shots or evaluate.has_shot_types(shots):
+        if from_stroke:
+            print(
+                "Note: the export's shots carry their own Type; --types-from-stroke is not "
+                "needed and was ignored."
+            )
+        return shots, evaluate.TYPES_FROM_EXPORT
+    print(
+        f"The export's {len(shots)} shot(s) carry no usable Type (empty or 'none' on every "
+        "row), so it reconstructs to no points."
+    )
+    if not from_stroke:
+        print(
+            "Points and who served or won are NOT MEASURED against it. Run again with "
+            "--types-from-stroke for a derived, weaker reference."
+        )
+        return shots, evaluate.TYPES_MISSING
+    return evaluate.derive_shot_types(shots), evaluate.TYPES_FROM_STROKE
 
 
 def evaluate_staged(args: argparse.Namespace) -> dict:
@@ -106,11 +181,18 @@ def evaluate_staged(args: argparse.Namespace) -> dict:
 
     Returns:
         The results, JSON-ready: "reference" (or None), "points" and
-        "footage" when asked for, and "confirmed".
+        "footage" when asked for, and "confirmed". With a reference,
+        "reference_types" says where its shot roles came from.
 
     Raises:
-        ValueError: If the staged match was not made by the tracker.
+        ValueError: If the staged match was not made by the tracker, or a
+            bootstrap setting is invalid (checked first, benchmark or not).
+            `tracking.benchmark.LabelFileError` (a ValueError) when the
+            benchmark label file labels another recording.
     """
+    bootstrap = benchmark_eval.BootstrapConfig(
+        resamples=args.bootstrap_resamples, seed=args.bootstrap_seed
+    )
     record = load_pending(args.pending)
     if not record.tracking or record.tracking.get("shots") is None:
         raise ValueError(f"{args.pending.name} was not staged by the tracker: nothing to score.")
@@ -123,6 +205,8 @@ def evaluate_staged(args: argparse.Namespace) -> dict:
     calls = evaluate.winner_calls(record) or None
     if args.reference is not None:
         export = SwingVisionParser(ImportConfig()).parse(args.reference)
+        shots, types = reference_shots(export.shots, args.types_from_stroke)
+        results["reference_types"] = types
         tracked_range = tracking.get("range")
         window = None
         if args.start is not None or args.end is not None or tracked_range:
@@ -130,7 +214,7 @@ def evaluate_staged(args: argparse.Namespace) -> dict:
             high = args.end if args.end is not None else (tracked_range or [None, None])[1]
             window = (float(low), float(high))
         comparison = evaluate.compare_shots(
-            export.shots,
+            shots,
             rows,
             reference_host=export.settings.host_name,
             tracker_host=host,
@@ -140,11 +224,12 @@ def evaluate_staged(args: argparse.Namespace) -> dict:
             window=window,
             confidence=evaluate.tracker_confidence(tracking),
             calls=calls,
+            reference_types=types,
         )
         print("\n".join(comparison.lines()))
         results["reference"] = {"file": args.reference.name, **comparison.to_dict()}
         points = evaluate.compare_points(
-            export.shots,
+            shots,
             rows,
             reference_host=export.settings.host_name,
             tracker_host=host,
@@ -156,6 +241,7 @@ def evaluate_staged(args: argparse.Namespace) -> dict:
                 str(one.get("source", ""))
                 for one in (tracking.get("score") or {}).get("sets") or []
             ],
+            reference_types=types,
         )
         print("\n".join(points.lines()))
         results["points"] = points.to_dict()
@@ -170,13 +256,24 @@ def evaluate_staged(args: argparse.Namespace) -> dict:
         results["footage"] = {"file": args.footage_labels.name, **footage.to_dict()}
     if args.benchmark is not None:
         labels = benchmark.load_labels(args.benchmark)
+        # Staged names collide (08-18 part 1 and part 2), so the recording is
+        # checked by SHA-256: labels of another recording are refused, and an
+        # older file naming no recording is scored with a note.
+        unverified = benchmark.check_label_file_for(labels, record, name=args.benchmark.name)
+        if unverified is not None:
+            print(f"Note: {unverified}")
         if labels["match"].get("key") != benchmark.match_key(record):
             print(
                 f"Note: {args.benchmark.name} labels {labels['match'].get('key')}, scored "
                 f"against {benchmark.match_key(record)}."
             )
         view = benchmark.tracker_view(record, read_checkpoints=not args.no_checkpoints)
-        report = benchmark_eval.score(labels, view, tolerance_s=args.event_tolerance)
+        report = benchmark_eval.score(
+            labels,
+            view,
+            tolerance_s=args.event_tolerance,
+            bootstrap=bootstrap,
+        )
         print("\n".join(report.lines()))
         results["benchmark"] = {"file": args.benchmark.name, **report.to_dict()}
     confirmed = evaluate.compare_confirmed(record)

@@ -192,3 +192,115 @@ def test_without_a_scene_or_a_reference_nothing_is_compared():
     check = conditions.compare(_scene(45.0, (1, 1, 1)), None)
     assert not check.compared and check.conditions == ()
     assert check.measures["scene"]["brightness"] == 45.0
+
+
+# --------------------------------------------------------------------------
+# Frame-to-frame crispness (a slow shutter or motion blur)
+# --------------------------------------------------------------------------
+
+
+def _moving_square(count=12, step=9, size=(160, 120), side=10):
+    """Grey frames of a bright square crossing a dark field, sharp."""
+    frames = []
+    for k in range(count):
+        image = np.full((size[1], size[0]), 40, dtype=np.uint8)
+        x = 5 + k * step
+        image[50 : 50 + side, x : x + side] = 220
+        frames.append(image)
+    return frames
+
+
+def _blended(frames, width=3):
+    """The same frames with `width` consecutive ones averaged (a slow shutter)."""
+    stack = np.stack(frames).astype(np.float32)
+    return [
+        np.rint(stack[k : k + width].mean(axis=0)).astype(np.uint8)
+        for k in range(len(frames) - width + 1)
+    ]
+
+
+def test_a_sharp_moving_thing_is_crisper_than_the_same_thing_smeared():
+    sharp, moving = conditions.crispness(_moving_square())
+    smeared, _ = conditions.crispness(_blended(_moving_square()))
+    assert moving > 0
+    assert sharp > 1.5 and smeared < 0.6 * sharp
+    # Brightness and contrast cancel: a dimmer copy reads the same.
+    dim, _ = conditions.crispness([(f * 0.5).astype(np.uint8) for f in _moving_square()])
+    assert dim == pytest.approx(sharp, rel=0.05)
+
+
+def test_wide_colour_frames_are_reduced_to_the_measure_width():
+    wide = [
+        np.repeat(np.kron(f, np.ones((10, 10), dtype=np.uint8))[:, :, None], 3, axis=2)
+        for f in _moving_square(count=5)
+    ]
+    assert wide[0].shape[1] > conditions.CRISPNESS_WIDTH
+    value, _ = conditions.crispness(wide)
+    assert value is not None and value > 1.0
+
+
+def test_crispness_says_nothing_when_nothing_moved_or_too_few_frames():
+    still = [np.full((60, 80), 90, dtype=np.uint8)] * 5
+    assert conditions.crispness(still) == (None, 0)
+    assert conditions.crispness(_moving_square(count=2))[0] is None
+    with pytest.raises(ValueError, match="same size"):
+        conditions.crispness([np.zeros((10, 10), np.uint8), np.zeros((12, 10), np.uint8)])
+
+
+def test_bursts_are_measured_and_the_ones_that_cannot_say_are_listed(tmp_path):
+    def reader(_path, start, _end):
+        if start == 2.0:
+            raise VideoUnreadableError("no frames")
+        return _moving_square() if start == 0.0 else [np.zeros((20, 20), np.uint8)] * 4
+
+    reading = conditions.sample_crispness(tmp_path / "v.mp4", [0.0, 1.0, 2.0], 0.5, reader=reader)
+    assert len(reading.values) == 1 and reading.quiet == (1.0,) and reading.failed == (2.0,)
+    assert reading.median == pytest.approx(reading.values[0])
+    data = reading.to_dict()
+    assert data["burst_seconds"] == 0.5 and data["failed"] == [2.0]
+    assert conditions.CrispnessReading(()).median is None
+    assert conditions.CrispnessReading(()).to_dict()["median"] is None
+
+
+def test_the_real_decoder_reads_bursts_by_default(steady_video):
+    reading = conditions.sample_crispness(steady_video, [0.0, 1.0], 1.0)
+    assert len(reading.values) + len(reading.quiet) == 2 and not reading.failed
+
+
+def _crisp_reference(values=(1.2, 1.4, 1.6)):
+    return conditions.build_reference(
+        _samples(),
+        video={"name": "match.mp4"},
+        detector="motion-ball",
+        measured="2026-12-10",
+        method="test",
+        crispness=values,
+    )
+
+
+def test_a_reference_keeps_its_measured_crispness(tmp_path):
+    reference = _crisp_reference()
+    assert reference.crispness.p50 == pytest.approx(1.4)
+    path = reference.save(tmp_path / "ref.json")
+    assert conditions.load_reference(path) == reference
+    older = json.loads(path.read_text(encoding="utf-8"))
+    del older["crispness"]
+    assert conditions.ConditionsReference.from_dict(older).crispness is None
+    assert _reference().crispness is None
+
+
+def test_smeared_footage_is_named_and_sharp_footage_is_not():
+    scene = _scene(112.0, (80, 117, 166))
+    smeared = conditions.compare(scene, _crisp_reference(), crispness=0.4)
+    assert len(smeared.conditions) == 1
+    assert smeared.conditions[0].startswith(
+        "moving things smeared from frame to frame, unlike the footage the ball detector was "
+        "tuned on: crispness 0.40 against a median of 1.40 on the reference recording (29%)"
+    )
+    assert smeared.measures["crispness_below"] == pytest.approx(0.84)
+    sharp = conditions.compare(scene, _crisp_reference(), crispness=1.0)
+    assert sharp.conditions == () and sharp.measures["crispness_compared"]
+    # Without a measured reference spread, crispness is recorded, not judged.
+    unknown = conditions.compare(scene, _reference(), crispness=0.4)
+    assert unknown.conditions == () and unknown.measures["crispness_compared"] is False
+    assert unknown.measures["crispness"] == 0.4

@@ -16,20 +16,33 @@ and the video named in it supplies the frames. Writes:
 
 `--human-labels labels.json` merges the ball labels a person made in the
 benchmark labelling tool: each replaces the tracker's row for that frame
-(label_source "human", including "not visible" as a real negative), and a
+(label_source "human", including "not visible" as a real negative). The
+label file must name this recording's SHA-256 (label files are named by
+staged-file stem, and stems collide) and the split being exported, and a
 test-split match's labels are refused for train/val so the benchmark never
 leaks into training. `--tracknet-csv` also writes them as TrackNet-style
 `Frame,Visibility,X,Y`.
 
-**Split guard.** Before any row or image is made, the match is looked up in
-the benchmark's split manifest (`splits.json`, `--labels-dir`) by its
-video's SHA-256 - hashing the recording when the staged record has none -
-and by its staged file's stem. A match recorded in another split is
-refused: above all, a test match is never exported for train or val, not
-even the tracker's pseudo-labels, which come from its held-out footage.
-The merged rows are checked again just before writing. A match not yet in
-the manifest is exported as before and recorded under the split asked for.
-Register held-out matches before tracking them (`scripts/register_split.py`).
+**Split guard - fails closed.** Before any row or image is made, the
+recording is identified by its video's SHA-256 (the staged record's, or
+the file hashed here) and must be listed under that SHA-256 in the
+benchmark's split manifest (`splits.json` in `--labels-dir`) in the split
+asked for. A missing or unreadable manifest, a recording not listed, one
+listed only by its staged file's name, or a name another recording's entry
+also uses is refused, and nothing is written - the exporter never records
+a split itself. Register a recording deliberately first:
+`python scripts/register_split.py <video> --split train --name <label>
+--labels-dir <folder>` (an entry never changes split, so a test recording
+cannot be re-registered as train). Above all, a test match is never
+exported for train or val, not even the tracker's pseudo-labels, which come
+from its held-out footage. The merged rows are checked again just before
+writing. `--video` must be the recording the record names (it is hashed
+when frames are to be read from it). A `--corrections` CSV must sit beside
+the manifest.json of the export it was made from, and that manifest must
+name this recording and this split - with no manifest there it is refused.
+A `--human-labels` file's split is looked up in the split manifest by the
+recording SHA-256 it names, never taken from its name or its own `split`
+field; a label file naming no recording (an older one) is refused.
 
 `--exclusions file --context-margin-seconds S` (off by default) drops every
 row within S seconds of a stretch an exclusion manifest reserves
@@ -47,6 +60,8 @@ the user's own footage: keep it out of the repository.
 from __future__ import annotations
 
 import argparse
+import hashlib
+import json
 import sys
 from datetime import date as dates
 from pathlib import Path
@@ -162,7 +177,8 @@ def build_parser() -> argparse.ArgumentParser:
         "--labels-dir",
         type=Path,
         help="the benchmark folder holding the split manifest (splits.json); "
-        "%%LOCALAPPDATA%%\\rally-ai\\benchmark by default",
+        "%%LOCALAPPDATA%%\\rally-ai\\benchmark by default. The export is refused when "
+        "there is no manifest there or the recording is not registered in it",
     )
     parser.add_argument(
         "--exclusions",
@@ -203,6 +219,77 @@ def video_checksum(video_info: dict, video: Path) -> tuple[str | None, bool]:
     return None, False
 
 
+def check_video_override(video: Path, checksum: str) -> None:
+    """Refuses a `--video` that is not the recording the split check passed.
+
+    Frames are read from this file, so it must be the recording whose
+    SHA-256 the split manifest was checked under - otherwise a train
+    record could read a test recording's frames.
+
+    Args:
+        video: The file given with `--video`.
+        checksum: The SHA-256 the split check passed.
+
+    Raises:
+        benchmark.LabelFileError: When the file's SHA-256 differs.
+    """
+    actual = video_stage.file_checksum(video)
+    if actual != checksum:
+        raise benchmark.LabelFileError(
+            f"{video.name} is not the recording this match was tracked from "
+            f"({actual[:16]}... vs {checksum[:16]}...); nothing was exported."
+        )
+
+
+def check_corrections_source(path: Path, checksum: str, split: str) -> None:
+    """Refuses a corrections CSV unless its export manifest says it is this recording's.
+
+    An exported labels.csv carries no recording of its own; the export's
+    manifest.json beside it does. It fails closed: with no manifest.json
+    beside the CSV, an unreadable one, or one that names another
+    recording or another split, nothing is exported. The recording it
+    names is the one `check_export_split` already found registered in
+    `split`, so the corrections are tied to the split manifest by
+    SHA-256, never by a file name.
+
+    Args:
+        path: The corrections CSV.
+        checksum: The exported recording's SHA-256 (registered in `split`).
+        split: The split being exported.
+
+    Raises:
+        benchmark.LabelFileError: When the sibling manifest is missing,
+            unreadable, or names another recording or split.
+    """
+    sibling = Path(path).with_name("manifest.json")
+    if not sibling.is_file():
+        raise benchmark.LabelFileError(
+            f"No manifest.json beside the corrections {Path(path).name}, so which recording "
+            "and split they come from cannot be checked against the split manifest. Keep "
+            "the corrected labels.csv in the folder of the export it was made from (its "
+            "manifest.json names the recording); nothing was exported."
+        )
+    try:
+        data = json.loads(sibling.read_text(encoding="utf-8"))
+        sha = (data.get("video") or {}).get("sha256")
+        made_for = data.get("split")
+    except (OSError, ValueError, AttributeError) as error:
+        raise benchmark.LabelFileError(
+            f"{sibling} beside the corrections could not be read ({error}); nothing was "
+            "exported."
+        ) from error
+    if sha != checksum:
+        raise benchmark.LabelFileError(
+            f"The corrections come from an export of another recording ({str(sha)[:16]}..., "
+            f"per {sibling}), not this one ({checksum[:16]}...); nothing was exported."
+        )
+    if made_for != split:
+        raise benchmark.LabelFileError(
+            f"The corrections come from a {made_for} export (per {sibling}), not {split}; "
+            "nothing was exported."
+        )
+
+
 def check_final_rows(
     config: benchmark.BenchmarkConfig,
     record,
@@ -217,7 +304,7 @@ def check_final_rows(
     The split manifest is read again (it may have changed since the first
     check), every row must carry the split being exported - a corrections
     CSV from a test export carries "test" in its rows - and a human label
-    file must belong to the same split.
+    file must belong to the same split and the same recording.
 
     Args:
         config: The benchmark settings.
@@ -242,6 +329,9 @@ def check_final_rows(
             f"The human label file is for the {human.get('split')} split, not {split}; "
             "nothing was exported."
         )
+    if human is not None:
+        benchmark.check_label_file_recording(human, checksum)
+        benchmark.check_label_file_split(config, human, split)
 
 
 def main(argv: list[str] | None = None, reader=None) -> int:
@@ -275,7 +365,19 @@ def main(argv: list[str] | None = None, reader=None) -> int:
         # The guard runs before any row or image exists: a match recorded
         # as test is refused for train/val whatever the label source.
         checksum, hashed = video_checksum(video_info, video)
-        recorded = benchmark.check_export_split(bench, record, args.split, checksum=checksum)
+        benchmark.check_export_split(bench, record, args.split, checksum=checksum)
+        checksum = benchmark.export_checksum(record, checksum)
+        if args.video is not None and args.frames != "none" and not hashed:
+            check_video_override(args.video, checksum)
+        if args.corrections is not None:
+            check_corrections_source(args.corrections, checksum, args.split)
+        human = None
+        if args.human_labels is not None:
+            # Whose labels these are is checked before anything is read.
+            human = benchmark.load_labels(args.human_labels)
+            benchmark.check_label_file_recording(human, checksum)
+            # Its split comes from the manifest, by the recording it names.
+            benchmark.check_label_file_split(bench, human, args.split)
         excluded = exclusions.load(args.exclusions) if args.exclusions is not None else None
         clips = dataset.clips_from_record(record)
         if args.confirmed_only:
@@ -288,9 +390,7 @@ def main(argv: list[str] | None = None, reader=None) -> int:
         )
         if args.corrections is not None:
             rows = dataset.apply_corrections(rows, dataset.read_labels(args.corrections))
-        human = None
-        if args.human_labels is not None:
-            human = benchmark.load_labels(args.human_labels)
+        if human is not None:
             rows = dataset.apply_corrections(
                 rows, benchmark.ball_training_rows(human, record, split=args.split)
             )
@@ -304,10 +404,7 @@ def main(argv: list[str] | None = None, reader=None) -> int:
             )
             exclusion_note = exclusions.summary(excluded, args.context_margin_seconds, dropped)
         check_final_rows(bench, record, rows, args.split, checksum=checksum, human=human)
-        # Recorded only now, with nothing yet written: a match first
-        # exported for train stays train, so it can never later become a
-        # "test" match a model was already trained on.
-        benchmark.assign_split(bench, record, args.split, checksum=checksum)
+        manifest_sha = hashlib.sha256(benchmark.manifest_path(bench).read_bytes()).hexdigest()
         written = write_frames(video, rows, args.out_dir, args.frames, reader)
     except (ValueError, OSError, KeyError, video_stage.VideoError) as error:
         print(f"error: {error}", file=sys.stderr)
@@ -333,17 +430,13 @@ def main(argv: list[str] | None = None, reader=None) -> int:
     )
     data["split_manifest"] = {
         "path": str(benchmark.manifest_path(bench)),
-        "was_recorded": recorded is not None,
+        "sha256": manifest_sha,
+        "was_recorded": True,  # an unregistered recording is refused, never recorded here
         "checksum_from": "hashed the video" if hashed else "staged record",
     }
     if exclusion_note is not None:
         data["exclusions"] = exclusion_note
     dataset.write_manifest(args.out_dir / "manifest.json", data)
-    if recorded is None:
-        print(
-            f"This match was not in the split manifest; it is now recorded as {args.split} "
-            f"({benchmark.manifest_path(bench)}) and stays there."
-        )
     if exclusion_note is not None:
         print(
             f"{exclusion_note['rows_dropped']} row(s) dropped inside "

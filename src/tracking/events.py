@@ -30,7 +30,11 @@ A kink is then **a hit, a bounce, a net contact or nothing**:
   player's head is on the same sightline as a ball at their racket. The
   players take turns, a player cannot hit again before the ball could
   have come back, and a seen bounce at the level of the far player's feet
-  is a bounce, not their hit.
+  is a bounce, not their hit. A seen kink sending the ball toward the
+  camera from the near player counts only if the ball then reaches the
+  far end, and a serve-like kink moments after a hit that opened play
+  (the toss, or a bounce before the serve) replaces it (`_choose`,
+  `_serve_replaces`).
 * *Bounce.* The ball was falling in the image, was pushed upward, kept its
   sideways motion and did not stop dead, and its sightline meets the
   ground on or near the court. Only there is `ground_ray_xy` the ball's
@@ -456,7 +460,23 @@ OUT_OF_REACH = "not within reach of either player"
 TOO_SOON = "within reach, but too soon after the last hit for that player to hit"
 TOO_SOFT = "within reach, but not hard enough to be a hit and not a bounce or net contact"
 BEFORE_HIT = "an earlier kink of the visit the hit was taken from"
-DISCARD_REASONS = (ON_TAPE, OUT_OF_REACH, TOO_SOON, TOO_SOFT, BEFORE_HIT)
+TOWARD_CAMERA = (
+    "within reach of the near player, but the ball left moving toward the camera below the "
+    "horizon and was not then seen at the far end"
+)
+REPLACED_BY_SERVE = (
+    "taken for this player's hit, then replaced by their serve-like contact moments later "
+    "(likely the toss or a bounce before the serve)"
+)
+DISCARD_REASONS = (
+    ON_TAPE,
+    OUT_OF_REACH,
+    TOO_SOON,
+    TOO_SOFT,
+    BEFORE_HIT,
+    TOWARD_CAMERA,
+    REPLACED_BY_SERVE,
+)
 
 
 @dataclass(frozen=True)
@@ -1450,7 +1470,37 @@ def _read(kink: _Kink, scene: _Scene) -> _Reading:
     )
 
 
-def _strength(reading: _Reading, side: str, scene: _Scene) -> float:
+def _toward_camera(reading: _Reading, side: str) -> bool:
+    """Whether a kink sends the ball down the picture from the near player, below the horizon.
+
+    Below the horizon (the kink's sightline meets the ground), a ball the
+    near player hits away from the camera moves *up* the picture; one
+    moving down is coming toward the camera - an incoming ball, a bounce
+    in front of them, a ball rolling past. `_strength` gives it no
+    strength unless `_choose` finds the ball then went to the far end.
+    """
+    return side == NEAR and reading.ground is not None and reading.kink.after[1] >= 0
+
+
+def _went_far(
+    reading: _Reading, later: Sequence[_Reading], config: EventConfig
+) -> bool:
+    """Whether the ball is seen at the far end soon after a near-end kink.
+
+    "Seen at the far end" is what `_choose` already accepts for a lone
+    bounce-like hit: a later kink within the far player's reach, or a
+    bounce-like one on the far half - within
+    `EventConfig.toward_camera_far_seconds` of this kink.
+    """
+    horizon = reading.kink.pts + config.toward_camera_far_seconds
+    return any(
+        reading.kink.pts < other.kink.pts <= horizon
+        and (other.reach[FAR] <= config.reach_m or (other.bounce_like and other.half == FAR))
+        for other in later
+    )
+
+
+def _strength(reading: _Reading, side: str, scene: _Scene, raw: bool = False) -> float:
     """How hard a kink is as a hit by one player, in m/s at their distance.
 
     The smaller of the change in the ball's image velocity and the speed
@@ -1468,10 +1518,23 @@ def _strength(reading: _Reading, side: str, scene: _Scene) -> float:
     from below camera height moves up the image. (A serve or a smash is
     struck above the horizon and is exempt.) This is what keeps a stray
     ball rolling past the near player from being read as their shot.
+    `_choose` lifts this zero for a seen kink when the ball is then seen
+    at the far end (`EventConfig.toward_camera_needs_far`).
+
+    Args:
+        reading: The kink, read.
+        side: The player.
+        scene: The scene.
+        raw: Skip both zeroing rules and give the plain strength.
+
+    Returns:
+        The strength, m/s at the player's distance.
     """
     person = reading.people[side]
     scale = scene.row_scale(person.foot_image[1])
-    if side == NEAR and reading.ground is not None and reading.kink.after[1] >= 0:
+    if raw:
+        return min(reading.kink.jump, float(np.hypot(*reading.kink.after))) / scale
+    if _toward_camera(reading, side):
         return 0.0
     if side == FAR and reading.bounce_like and reading.kink.kind == _KINK:
         if reading.kink.xy[1] >= person.foot_image[1] - scene.config.ground_level_m * scale:
@@ -1508,10 +1571,36 @@ def _choose(
     not look like a bounce. When the only hard kink is a seen one that looks
     like a bounce, it is the hit only if the ball is then seen at the
     other end; otherwise it was a bounce nobody returned.
+
+    A seen kink (or junction) that sends the ball toward the camera from
+    the near player has no strength (`_strength`) - unless, with
+    `EventConfig.toward_camera_needs_far` on, the ball is then seen at the
+    far end: the measured velocity after a real near contact can point
+    down the picture when the fit straddles the contact, and on the
+    2026-08-21 recording that zero discarded real returns, volleys and
+    rally balls. Such a kink gets its plain strength but does not raise
+    the bar the visit's other kinks must clear, so a later kink - the
+    contact proper - still wins. A bounce-like kink keeps the zero: a
+    bounce in front of the near player is still never their hit.
     """
     config = scene.config
     hard = [_strength(reading, side, scene) for reading in visit]
-    plain = [hard[index] for index, reading in enumerate(visit) if not reading.bounce_like]
+    lifted = set()
+    if side == NEAR and config.toward_camera_needs_far:
+        for index, reading in enumerate(visit):
+            if (
+                reading.kink.kind in (_KINK, _JUNCTION)
+                and not reading.bounce_like
+                and _toward_camera(reading, side)
+                and _went_far(reading, visit[index + 1 :] + following, config)
+            ):
+                hard[index] = _strength(reading, side, scene, raw=True)
+                lifted.add(index)
+    plain = [
+        hard[index]
+        for index, reading in enumerate(visit)
+        if not reading.bounce_like and index not in lifted
+    ]
     floor = max(config.min_hit_mps, 0.25 * max(plain or hard))
     strong = [index for index in range(len(visit)) if hard[index] >= floor]
     if not strong:
@@ -1703,16 +1792,90 @@ def _why_ineligible(reading: _Reading, scene: _Scene) -> str:
     return TOO_SOON
 
 
+def _serve_replaces(
+    reading: _Reading,
+    last: HitEvent | None,
+    last_reading: _Reading | None,
+    before: HitEvent | None,
+    scene: _Scene,
+) -> bool:
+    """Whether a kink is a serve that should replace the hit taken just before it.
+
+    Before a serve the ball is tossed, and often bounced at the server's
+    feet; either can be accepted as the server's hit - usually as an
+    *appearance*, the ball followed back to them. The serve proper then
+    comes within `EventConfig.rehit_seconds` and was discarded as too soon
+    (6 of 9 missed near first serves on the 2026-08-21 recording, 0.6-0.9s
+    after the accepted hit). It takes that hit's place only when all of
+    these hold - narrowly, so two real hits close together are still
+    refused:
+
+    * `EventConfig.serve_replaces_appearance` is on;
+    * the earlier hit is the same player's, and this kink comes at least
+      `serve_replace_after_seconds` and under `rehit_seconds` after it (a
+      wobble in a real serve's own flight comes sooner);
+    * this kink opens play: no other hit for `serve_quiet_seconds` before
+      it (a "returned" hit inferred only because of the earlier hit does
+      not count - it goes with it);
+    * this kink was seen (a kink or a junction), is within that player's
+      reach, with their feet no more than `serve_behind_m` inside their
+      baseline, sends the ball toward the other end, and is hard enough
+      to be a hit at all.
+
+    Args:
+        reading: The kink that would be refused as too soon.
+        last: The last hit accepted.
+        last_reading: The reading that hit was made from.
+        before: The last hit accepted before `last` (and before any hit
+            inferred for it), if any.
+        scene: The scene.
+
+    Returns:
+        True when the kink should be judged in the earlier hit's place.
+    """
+    config = scene.config
+    if not config.serve_replaces_appearance or last is None or last_reading is None:
+        return False
+    side = last.side
+    kink = reading.kink
+    person = reading.people.get(side)
+    if (
+        kink.kind not in (_KINK, _JUNCTION)
+        or person is None
+        or person.foot_court is None
+        or reading.reach[side] > config.reach_m
+        or not config.serve_replace_after_seconds <= kink.pts - last.pts < config.rehit_seconds
+    ):
+        return False
+    if before is not None and kink.pts - before.pts < config.serve_quiet_seconds:
+        return False
+    depth = person.foot_court[1]
+    behind = (
+        depth <= config.serve_behind_m
+        if side == NEAR
+        else depth >= COURT_LENGTH_M - config.serve_behind_m
+    )
+    away = kink.after[1] < 0 if side == NEAR else kink.after[1] > 0
+    return behind and away and _strength(reading, side, scene) >= config.min_hit_mps
+
+
 def _decode(
     readings: list[_Reading], scene: _Scene
 ) -> tuple[list[HitEvent], list[BounceEvent], list[NetEvent], list[KinkDiscard]]:
-    """Walks the kinks in time order, naming each a hit, bounce, net or nothing."""
+    """Walks the kinks in time order, naming each a hit, bounce, net or nothing.
+
+    A serve-like kink that comes too soon after a hit taken for the same
+    player's takes that hit's place (`_serve_replaces`); the earlier kink
+    is then listed as discarded, with `REPLACED_BY_SERVE`, and a hit
+    inferred only because of it ("returned") goes too.
+    """
     config = scene.config
     hits: list[HitEvent] = []
     bounces: list[BounceEvent] = []
     nets: list[NetEvent] = []
     discarded: list[KinkDiscard] = []
     last: HitEvent | None = None
+    last_reading: _Reading | None = None
 
     def settle(reading: _Reading, reason: str) -> None:
         """Files a kink that is not a hit: a bounce, a net contact, or nothing."""
@@ -1729,6 +1892,15 @@ def _decode(
     while index < len(readings):
         reading = readings[index]
         side = _eligible(reading, last, config)
+        replaced = None
+        if side is None and last is not None:
+            # A "returned" hit right before the last was inferred for it.
+            inferred = len(hits) > 1 and hits[-2].cues == (_RETURNED,)
+            earlier = hits[: -2 if inferred else -1]
+            before = earlier[-1] if earlier else None
+            if _serve_replaces(reading, last, last_reading, before, scene):
+                replaced, last = (last, last_reading, 2 if inferred else 1), before
+                side = _eligible(reading, last, config)
         pick = None
         if side is not None:
             end = index + 1
@@ -1739,10 +1911,23 @@ def _decode(
             ):
                 end += 1
             pick = _choose(readings[index:end], readings[end:], side, scene)
+        if replaced is not None and (pick is None or side != replaced[0].side):
+            # The serve-like kink did not stand as that player's hit after
+            # all: the appearance stays, and the kink is refused as before.
+            last, side, pick, replaced = replaced[0], None, None, None
         if pick is None:
-            settle(reading, TOO_SOFT if side is not None else _why_ineligible(reading, scene))
+            if side is None:
+                reason = _why_ineligible(reading, scene)
+            elif side == NEAR and _toward_camera(reading, NEAR):
+                reason = TOWARD_CAMERA
+            else:
+                reason = TOO_SOFT
+            settle(reading, reason)
             index += 1
             continue
+        if replaced is not None:
+            del hits[-replaced[2] :]
+            discarded.append(_discard(replaced[1], REPLACED_BY_SERVE, scene))
         for earlier in readings[index : index + pick]:
             settle(earlier, BEFORE_HIT)
         hit = _hit_from(readings[index + pick], side, scene)
@@ -1750,7 +1935,7 @@ def _decode(
             if config.min_exchange_seconds <= hit.pts - last.pts <= config.max_exchange_seconds:
                 hits.append(_unseen_hit(last, hit, bounces, scene))
         hits.append(hit)
-        last = hit
+        last, last_reading = hit, readings[index + pick]
         index += pick + 1
     return hits, bounces, nets, discarded
 

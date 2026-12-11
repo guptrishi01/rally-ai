@@ -57,6 +57,48 @@ class UnresolvedGamesError(UnresolvedReviewError):
         self.flags = flags
 
 
+class EmptyReconstructionError(UnresolvedReviewError):
+    """Raised when an export with shots reconstructed into no points at all.
+
+    Loading it would store a match row with no sets and no points as if
+    the match had been imported - the empty result is a failed read of
+    the export, not a match. Measured on a real export (2026-12-01) whose
+    Shots sheet had no rally `Type` on any of its 841 rows.
+
+    Attributes:
+        flags: One sentence saying what is wrong and what to do.
+    """
+
+    def __init__(self, shot_rows: int) -> None:
+        """Initializes the error.
+
+        Args:
+            shot_rows: How many Shots rows the export held.
+        """
+        flags = [
+            f"The export has {shot_rows} shot row(s), but no point could be reconstructed "
+            "from them, so there is nothing to load (the import notes say why). Re-export "
+            "the match from SwingVision, or track the video with Rally AI's own tracker, "
+            "and stage it again."
+        ]
+        ValueError.__init__(
+            self, "This match has no points and cannot be loaded:\n" + "\n".join(flags)
+        )
+        self.flags = flags
+
+
+def _point_count(record: MatchRecord) -> int:
+    """How many points a record holds across all its sets.
+
+    Args:
+        record: The match being loaded.
+
+    Returns:
+        The total number of staged points.
+    """
+    return sum(len(set_record.points) for set_record in record.sets)
+
+
 def _already_loaded(
     cursor: sqlite3.Cursor, record: MatchRecord, claimed_elsewhere: frozenset[int]
 ) -> bool:
@@ -122,6 +164,8 @@ def finalize_and_load(
         The newly inserted match's match_id.
 
     Raises:
+        EmptyReconstructionError: If a Shots reconstruction has no points
+            although its export had shot rows (record.source_shot_count).
         UnresolvedReviewError: If any point still has needs_review=True.
         UnresolvedGamesError: If a reconstruction's games and sets still
             have an open discrepancy (games_review.unresolved).
@@ -130,6 +174,8 @@ def finalize_and_load(
             constraints (e.g. an invalid point_end_type); the whole
             transaction is rolled back first.
     """
+    if record.source_shot_count and not _point_count(record):
+        raise EmptyReconstructionError(record.source_shot_count)
     flags = unresolved_flags(record)
     if flags:
         raise UnresolvedReviewError(flags)
@@ -152,8 +198,11 @@ def finalize_and_load(
         match_tiebreak = bool(set_record.points) and all(
             point.is_tiebreak_game for point in set_record.points
         )
-        games = len({point.game_number for point in set_record.points})
-        if not match_tiebreak and max(games, set_record.games_won + set_record.games_lost) > 13:
+        games = max(
+            len({point.game_number for point in set_record.points}),
+            set_record.games_won + set_record.games_lost,
+        )
+        if not match_tiebreak and games > 13:
             # No set has more than 13 games (7-6). More means sets were
             # never split - a tracked match with no final score entered and
             # no tiebreak to mark where one set ended.

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import csv
+import hashlib
 import json
 
 import numpy as np
@@ -61,6 +62,15 @@ def _stage(tmp_path, work):
     return review.save_pending(record, tmp_path)
 
 
+def _register(split="train", config=None):
+    """Registers the staged stand-in recording ("d" * 64) deliberately, as a user would.
+
+    Without `config` it goes into the default labels folder, which
+    conftest points at a temporary folder.
+    """
+    benchmark.register_video(config or benchmark.BenchmarkConfig(), "d" * 64, split, "m")
+
+
 def test_a_runs_checkpoints_give_the_whole_ball_track(tmp_path):
     store = CheckpointStore(tmp_path / "work")
     store.save_chunk(_chunk(0, _ball(5.0)))
@@ -72,6 +82,7 @@ def test_a_runs_checkpoints_give_the_whole_ball_track(tmp_path):
 
 def test_no_checkpoints_is_a_clear_error(tmp_path, capsys):
     staged = _stage(tmp_path, tmp_path / "missing")
+    _register()
     assert export.main([str(staged), str(tmp_path / "out")]) == 2
     assert "No chunk checkpoints" in capsys.readouterr().err
 
@@ -90,6 +101,7 @@ def test_labels_manifest_and_labelled_frames_are_written(tmp_path, capsys):
                 yield VideoFrame(pts, np.full((36, 64, 3), 40 * (k % 6), dtype=np.uint8))
 
     out = tmp_path / "out"
+    _register("val")
     assert export.main([str(staged), str(out), "--split", "val"], reader=reader) == 0
     printed = capsys.readouterr().out
     assert "pseudo-labels" in printed
@@ -107,12 +119,13 @@ def test_corrections_and_review_filters_reach_the_export(tmp_path):
     store.save_chunk(_chunk(0, _ball(5.0), last=True))
     staged = _stage(tmp_path, tmp_path / "work")
     out = tmp_path / "out"
+    _register()
     assert export.main([str(staged), str(out), "--frames", "none"]) == 0
     labels = out / "labels.csv"
     with labels.open(newline="", encoding="utf-8") as handle:
         table = list(csv.DictReader(handle))
     table[0].update(label_source="human", x="33.000", y="44.000", visibility="1")
-    fixed = tmp_path / "fixed.csv"
+    fixed = out / "fixed.csv"  # beside the export's manifest.json, which names the recording
     with fixed.open("w", newline="", encoding="utf-8") as handle:
         writer = csv.DictWriter(handle, fieldnames=dataset.LABEL_COLUMNS)
         writer.writeheader()
@@ -144,7 +157,7 @@ def _human_labels(tmp_path, split):
         "format": "rally-ai-benchmark-labels",
         "version": 1,
         "split": split,
-        "match": {"key": "2026-08-21_Opp", "video": {}},
+        "match": {"key": "2026-08-21_Opp", "video": {"sha256": "d" * 64}},
         "created": common["at"],
         "updated": common["at"],
         "samples": [],
@@ -170,6 +183,7 @@ def test_human_benchmark_labels_outrank_the_trackers_and_test_labels_never_train
     store.save_chunk(_chunk(0, _ball(5.0), last=True))
     staged = _stage(tmp_path, tmp_path / "work")
     out = tmp_path / "out"
+    _register()
     refused = export.main(
         [str(staged), str(out), "--frames", "none", "--human-labels",
          str(_human_labels(tmp_path, "test"))]
@@ -264,22 +278,6 @@ def test_a_match_recorded_under_its_staged_name_is_found_too(tmp_path, capsys):
     assert set(benchmark.read_manifest(bench)["matches"]) == {"2026-08-21_Opp"}
 
 
-def test_an_unregistered_match_exports_as_before_and_is_then_recorded(tmp_path, capsys):
-    staged = _ready(tmp_path)
-    assert export.main(_args(tmp_path, staged, "--split", "train")) == 0
-    assert "now recorded as train" in capsys.readouterr().out
-    entry = benchmark.read_manifest(_bench(tmp_path))["matches"]["d" * 64]
-    assert entry["split"] == "train"
-    data = json.loads((tmp_path / "out" / "manifest.json").read_text())
-    assert data["split_manifest"]["was_recorded"] is False
-    assert data["split_manifest"]["checksum_from"] == "staged record"
-    # Recorded for good: the same match can no longer be written as a test set.
-    assert export.main(_args(tmp_path, staged, "--split", "test")) == 2
-    assert "never moves" in capsys.readouterr().err
-    assert export.main(_args(tmp_path, staged, "--split", "train")) == 0
-    assert "now recorded" not in capsys.readouterr().out
-
-
 def test_a_record_without_a_checksum_is_looked_up_by_hashing_its_video(tmp_path, capsys):
     staged = _ready(tmp_path)
     record = review.load_pending(staged)
@@ -297,20 +295,16 @@ def test_a_record_without_a_checksum_is_looked_up_by_hashing_its_video(tmp_path,
     assert data["split_manifest"]["checksum_from"] == "hashed the video"
 
 
-def test_no_checksum_and_no_video_falls_back_to_the_staged_name(tmp_path):
-    staged = _ready(tmp_path)
-    record = review.load_pending(staged)
-    record.tracking["video"]["checksum"] = None
-    review.save_pending(record, tmp_path)
-    assert export.main(_args(tmp_path, staged)) == 0
-    assert benchmark.read_manifest(_bench(tmp_path))["matches"]["2026-08-21_Opp"]["split"] == (
-        "train"
-    )
-
-
 def test_merged_rows_from_another_split_are_refused(tmp_path, capsys):
     staged = _ready(tmp_path)
-    leaked = tmp_path / "leaked.csv"
+    _register(config=_bench(tmp_path))
+    before = _manifest_bytes(tmp_path)
+    (tmp_path / "old").mkdir()
+    leaked = tmp_path / "old" / "leaked.csv"
+    # Its export manifest claims this recording and train; its rows say test.
+    (tmp_path / "old" / "manifest.json").write_text(
+        json.dumps({"video": {"sha256": "d" * 64}, "split": "train"})
+    )
     dataset.write_labels(
         leaked,
         [dataset.LabelRow("p0003", 50, 5.0, "frames/p0003/0000050.jpg", 1, 1.0, 2.0,
@@ -318,11 +312,12 @@ def test_merged_rows_from_another_split_are_refused(tmp_path, capsys):
     )
     assert export.main(_args(tmp_path, staged, "--corrections", str(leaked))) == 2
     assert "test split, not train" in capsys.readouterr().err
-    assert benchmark.read_manifest(_bench(tmp_path))["matches"] == {}  # nothing recorded
+    assert _manifest_bytes(tmp_path) == before  # nothing recorded
 
 
 def test_a_human_label_file_of_another_split_is_refused(tmp_path, capsys):
     staged = _ready(tmp_path)
+    _register(config=_bench(tmp_path))
     labels = _human_labels(tmp_path, "val")
     assert export.main(_args(tmp_path, staged, "--human-labels", str(labels))) == 2
     assert "label file is for the val split" in capsys.readouterr().err
@@ -349,6 +344,7 @@ def _exclusions(tmp_path, sha="d" * 64, start=5.2, end=5.3):
 
 def test_exclusions_drop_rows_inside_the_span_and_margin(tmp_path, capsys):
     staged = _ready(tmp_path)
+    _register(config=_bench(tmp_path))
     args = _args(tmp_path, staged, "--exclusions", str(_exclusions(tmp_path)),
                  "--context-margin-seconds", "0.15")
     assert export.main(args) == 0
@@ -362,6 +358,8 @@ def test_exclusions_drop_rows_inside_the_span_and_margin(tmp_path, capsys):
 
 def test_exclusions_fail_closed(tmp_path, capsys):
     staged = _ready(tmp_path)
+    _register(config=_bench(tmp_path))
+    before = _manifest_bytes(tmp_path)
     wrong = _exclusions(tmp_path, sha="e" * 64)
     args = _args(tmp_path, staged, "--exclusions", str(wrong), "--context-margin-seconds", "1")
     assert export.main(args) == 2
@@ -374,7 +372,7 @@ def test_exclusions_fail_closed(tmp_path, capsys):
     assert export.main(_args(tmp_path, staged, "--exclusions", str(backwards))) == 2
     assert "go together" in capsys.readouterr().err
     assert not (tmp_path / "out").exists()
-    assert benchmark.read_manifest(_bench(tmp_path))["matches"] == {}
+    assert _manifest_bytes(tmp_path) == before
 
 
 def test_exclusions_never_unlock_a_test_match(tmp_path, capsys):
@@ -384,3 +382,159 @@ def test_exclusions_never_unlock_a_test_match(tmp_path, capsys):
                  "--context-margin-seconds", "0")
     assert export.main(args) == 2
     assert "test split" in capsys.readouterr().err
+
+
+# -- the guard fails closed --------------------------------------------------
+
+
+def _manifest_bytes(tmp_path):
+    path = benchmark.manifest_path(_bench(tmp_path))
+    return path.read_bytes() if path.exists() else None
+
+
+def test_no_labels_dir_and_no_manifest_refuses_and_writes_nothing(tmp_path, capsys):
+    staged = _ready(tmp_path)
+    out = tmp_path / "out"
+    assert export.main([str(staged), str(out), "--frames", "none"]) == 2
+    err = capsys.readouterr().err
+    assert "No split manifest" in err and "register_split.py" in err
+    assert not out.exists()
+    # conftest points LOCALAPPDATA here: the default folder was not created either.
+    assert not benchmark.manifest_path(benchmark.BenchmarkConfig()).exists()
+
+
+def test_an_unregistered_match_is_refused_and_never_recorded(tmp_path, capsys):
+    staged = _ready(tmp_path)
+    benchmark.register_video(_bench(tmp_path), "e" * 64, "test", "another match")
+    before = _manifest_bytes(tmp_path)
+    for split in ("train", "val", "test"):
+        assert export.main(_args(tmp_path, staged, "--split", split)) == 2
+        err = capsys.readouterr().err
+        assert "not in the split manifest" in err and f"--split {split}" in err
+    assert not (tmp_path / "out").exists()
+    assert _manifest_bytes(tmp_path) == before
+
+
+def test_a_registered_train_match_exports_without_touching_the_manifest(tmp_path, capsys):
+    staged = _ready(tmp_path)
+    benchmark.register_video(_bench(tmp_path), "d" * 64, "train", "m")
+    before = _manifest_bytes(tmp_path)
+    assert export.main(_args(tmp_path, staged)) == 0
+    assert _manifest_bytes(tmp_path) == before
+    data = json.loads((tmp_path / "out" / "manifest.json").read_text())
+    assert data["split_manifest"]["sha256"] == hashlib.sha256(before).hexdigest()
+    assert data["split_manifest"]["was_recorded"] is True
+
+
+def test_no_checksum_and_no_video_is_refused(tmp_path, capsys):
+    staged = _ready(tmp_path)
+    record = review.load_pending(staged)
+    record.tracking["video"]["checksum"] = None
+    review.save_pending(record, tmp_path)
+    bench = _bench(tmp_path)
+    benchmark.register_video(bench, "d" * 64, "train", "m")
+    manifest = benchmark.read_manifest(bench)
+    manifest["matches"]["2026-08-21_Opp"] = {"split": "train", "match": "2026-08-21_Opp"}
+    benchmark.manifest_path(bench).write_text(json.dumps(manifest))
+    assert export.main(_args(tmp_path, staged)) == 2
+    assert "no SHA-256" in capsys.readouterr().err
+    assert not (tmp_path / "out").exists()
+
+
+def test_human_labels_of_another_recording_are_refused(tmp_path, capsys):
+    staged = _ready(tmp_path)
+    benchmark.register_video(_bench(tmp_path), "d" * 64, "train", "m")
+    labels = _human_labels(tmp_path, "train")
+    data = json.loads(labels.read_text())
+    data["match"]["video"] = {"sha256": "e" * 64}
+    labels.write_text(json.dumps(data))
+    assert export.main(_args(tmp_path, staged, "--human-labels", str(labels))) == 2
+    assert "another recording" in capsys.readouterr().err
+    data["match"]["video"] = {}
+    labels.write_text(json.dumps(data))
+    assert export.main(_args(tmp_path, staged, "--human-labels", str(labels),
+                             "--tracknet-csv")) == 2
+    assert "does not say which recording" in capsys.readouterr().err
+    assert not (tmp_path / "out").exists()
+
+
+def test_a_video_override_must_be_the_recorded_video(tmp_path, capsys):
+    staged = _ready(tmp_path)
+    benchmark.register_video(_bench(tmp_path), "d" * 64, "train", "m")
+    other = tmp_path / "other.mp4"
+    other.write_bytes(b"a different recording")
+    args = [str(staged), str(tmp_path / "out"), "--labels-dir", str(tmp_path / "bench"),
+            "--video", str(other)]
+    assert export.main(args) == 2
+    assert "not the recording" in capsys.readouterr().err
+    assert not (tmp_path / "out").exists()
+    # The same file passes once it is the recording the record names.
+    record = review.load_pending(staged)
+    record.tracking["video"]["checksum"] = video_stage.file_checksum(other)
+    review.save_pending(record, tmp_path)
+    benchmark.register_video(_bench(tmp_path), record.tracking["video"]["checksum"], "train", "o")
+    assert export.main([*args, "--frames", "none"]) == 0
+    assert export.main(args, reader=lambda *_: iter(())) == 0
+
+
+def test_corrections_from_another_recordings_export_are_refused(tmp_path, capsys):
+    staged = _ready(tmp_path)
+    benchmark.register_video(_bench(tmp_path), "d" * 64, "train", "m")
+    folder = tmp_path / "old_export"
+    folder.mkdir()
+    fixed = folder / "labels.csv"
+    dataset.write_labels(
+        fixed,
+        [dataset.LabelRow("p0003", 50, 5.0, "frames/p0003/0000050.jpg", 1, 1.0, 2.0,
+                          dataset.HUMAN, None, 3, True, "train")],
+    )
+    (folder / "manifest.json").write_text(json.dumps({"video": {"sha256": "e" * 64}}))
+    assert export.main(_args(tmp_path, staged, "--corrections", str(fixed))) == 2
+    assert "another recording" in capsys.readouterr().err
+    (folder / "manifest.json").write_text("{not json")
+    assert export.main(_args(tmp_path, staged, "--corrections", str(fixed))) == 2
+    assert "could not be read" in capsys.readouterr().err
+    (folder / "manifest.json").write_text(
+        json.dumps({"video": {"sha256": "d" * 64}, "split": "test"})
+    )
+    assert export.main(_args(tmp_path, staged, "--corrections", str(fixed))) == 2
+    assert "from a test export" in capsys.readouterr().err
+    (folder / "manifest.json").write_text(
+        json.dumps({"video": {"sha256": "d" * 64}, "split": "train"})
+    )
+    assert export.main(_args(tmp_path, staged, "--corrections", str(fixed))) == 0
+
+
+def test_corrections_with_no_export_manifest_beside_them_are_refused(tmp_path, capsys):
+    staged = _ready(tmp_path)
+    benchmark.register_video(_bench(tmp_path), "d" * 64, "train", "m")
+    loose = tmp_path / "loose.csv"
+    dataset.write_labels(
+        loose,
+        [dataset.LabelRow("p0003", 50, 5.0, "frames/p0003/0000050.jpg", 1, 1.0, 2.0,
+                          dataset.HUMAN, None, 3, True, "train")],
+    )
+    before = _manifest_bytes(tmp_path)
+    assert export.main(_args(tmp_path, staged, "--corrections", str(loose))) == 2
+    assert "No manifest.json beside the corrections" in capsys.readouterr().err
+    assert not (tmp_path / "out").exists()
+    assert _manifest_bytes(tmp_path) == before
+
+
+def test_human_labels_are_split_by_the_manifest_not_their_own_field(tmp_path, capsys):
+    staged = _ready(tmp_path)
+    bench = _bench(tmp_path)
+    benchmark.register_video(bench, "d" * 64, "train", "m")
+    benchmark.register_video(bench, "e" * 64, "test", "part 2")
+    labels = _human_labels(tmp_path, "train")
+    data = json.loads(labels.read_text())
+    record = review.load_pending(staged)
+    # A file whose own split says train but whose recording is a test one.
+    data["match"]["video"] = {"sha256": "e" * 64}
+    with pytest.raises(benchmark.LabelFileError, match="held out for testing"):
+        benchmark.check_label_file_split(bench, data, "train")
+    # The exporter's final check reads it from the manifest too.
+    with pytest.raises(benchmark.LabelFileError):
+        export.check_final_rows(bench, record, [], "train", checksum="d" * 64, human=data)
+    assert export.main(_args(tmp_path, staged, "--human-labels", str(labels))) == 0
+    capsys.readouterr()

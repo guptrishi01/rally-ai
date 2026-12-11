@@ -33,6 +33,7 @@ from __future__ import annotations
 import hashlib
 import json
 import logging
+import math
 import re
 import shutil
 import tempfile
@@ -46,6 +47,8 @@ from threading import Lock
 from werkzeug.utils import secure_filename
 
 from swingvision_import.records import parse_footage_rally_count
+from swingvision_import.review import retry_while_busy
+from tracking.rules import EnteredSet, parse_score
 
 from .integrity import (
     VerifiedUpload,
@@ -68,6 +71,109 @@ _RECORD_NAME = "submission.json"
 # to a temporary file in the submissions directory.
 _SPOOL_BYTES = 9 * 1024 * 1024
 _BLOCK = 1024 * 1024
+# Free space kept on the laptop beyond what a submission's files need, so
+# staging never fills the disk to the last byte (the pending JSON, the
+# export archive and the operating system all need room too).
+DISK_MARGIN_BYTES = 1_000_000_000
+_GB = 1_000_000_000
+
+
+def _gigabytes(size: int, up: bool) -> str:
+    """Formats a byte count in GB to one decimal, rounded one way.
+
+    A need is rounded up and free space down, so a real shortfall never
+    reads as "needs about 1.0 GB; it has 1.0 GB".
+
+    Args:
+        size: Bytes.
+        up: Round up (True) or down (False) to the next 0.1 GB.
+
+    Returns:
+        The figure, e.g. "18.1".
+    """
+    tenths = size * 10 / _GB
+    rounded = math.ceil(tenths) if up else math.floor(tenths)
+    return f"{rounded / 10:.1f}"
+
+# The most sets a match can have in this app: best of three, a deciding
+# match tiebreak counting as the third (finalize refuses more, but only
+# after every point has been reviewed - so the form refuses it first).
+MAX_SETS = 3
+
+
+def _set_won_by_me(one: EnteredSet) -> bool | None:
+    """Says who won one entered set, read with the user's games first.
+
+    Only a finished set has a winner: six or more games (or points, for a
+    match tiebreak) and two clear, or 7-6. Anything else - a set cut
+    short, or a format with shorter sets - counts for nobody, so it can
+    never make a result look contradicted.
+
+    Args:
+        one: The set as tracking.rules.parse_score read it.
+
+    Returns:
+        True if the user won it, False if the opponent did, None if it
+        did not finish.
+    """
+    high, low = max(one.host, one.guest), min(one.host, one.guest)
+    if high < 6 or not (high - low >= 2 or (high, low) == (7, 6)):
+        return None
+    return one.host > one.guest
+
+
+_STOPPED_EARLY_HINT = (
+    "If the match was retired or stopped early, leave the final score blank - "
+    "it is optional, and the match can be sent without it."
+)
+"""The way through for a retired or stopped match, which this check would
+otherwise refuse (lost while ahead on finished sets, or won by retirement
+while behind). It only names what is already allowed: the score is optional."""
+
+
+def check_final_score(text: str, result: str) -> tuple[EnteredSet, ...]:
+    """Reads an entered final score and checks it against the result.
+
+    The one rule for every intake front door (the phone's
+    validate_metadata and the web form's staging both call it): the
+    score must be readable, have at most MAX_SETS sets, and must not give
+    the other side more finished sets than the side the result says won.
+    Equal counts (a match stopped early) are allowed.
+
+    Args:
+        text: The score as typed, the user's games first, e.g. "7-6(2), 6-2".
+        result: "W" or "L", already validated.
+
+    Returns:
+        The sets as tracking.rules.parse_score read them.
+
+    Raises:
+        ValueError: With a plain-English sentence (no "Final score:"
+            prefix - each caller adds its own) when the score cannot be
+            read, has too many sets, or contradicts the result.
+    """
+    sets = parse_score(text)
+    if len(sets) > MAX_SETS:
+        raise ValueError(
+            f"{text.strip()!r} has {len(sets)} sets, but a match here has at most "
+            f"{MAX_SETS} (a deciding match tiebreak counts as the third set)."
+        )
+    winners = [_set_won_by_me(one) for one in sets]
+    mine, theirs = winners.count(True), winners.count(False)
+    if result == "W" and theirs > mine:
+        raise ValueError(
+            f"{text.strip()!r} gives your opponent {theirs} set(s) to your {mine}, but the "
+            "result says you won. Write your games first, or change the result. "
+            + _STOPPED_EARLY_HINT
+        )
+    if result == "L" and mine > theirs:
+        raise ValueError(
+            f"{text.strip()!r} gives you {mine} set(s) to your opponent's {theirs}, but the "
+            "result says you lost. Write your games first, or change the result. "
+            + _STOPPED_EARLY_HINT
+        )
+    return sets
+
 
 _REQUIRED_FIELDS = ("date", "opponent", "result")
 _TEXT_FIELDS = (
@@ -78,11 +184,30 @@ _TEXT_FIELDS = (
     "reviewer_note",
     "tracked_identity",
     "player_appearance",
+    # The tracker's questions, for a video sent with no export: the
+    # player's own name (how the tracker labels their shots) and the
+    # opponent's, if it differs from `opponent`.
+    "host_name",
+    "guest_name",
 )
+# The tracker's other questions, each one of a fixed set of answers, with
+# the same sentence the dashboard's tracking form gives for a wrong one.
+_CHOICE_FIELDS = {
+    "host_starts": (
+        ("near", "far"),
+        "Say which end you started at: near (the camera's end) or far.",
+    ),
+    "host_hand": (("right", "left"), "host hand must be right or left."),
+    "guest_hand": (("right", "left"), "guest hand must be right or left."),
+}
 _RATING_FIELDS = ("energy_rating", "mental_rating")
 _SET_NUMBERS = (1, 2, 3)
 _SERVERS = ("me", "opponent")
 _RESULTS = ("W", "L")
+# How a "No-ad scoring" box arrives: a JSON boolean from the phone, or the
+# strings an HTML checkbox and the web form's own parser already accept.
+_NO_AD_ON = ("on", "true", "1")
+_NO_AD_OFF = ("off", "false", "0")
 
 
 class SubmissionError(ValueError):
@@ -94,6 +219,17 @@ class SubmissionConflict(SubmissionError):
 
     Separate from SubmissionError so the API can answer 409 (the client's
     own state is out of step) rather than 400 (the request is nonsense).
+    """
+
+
+class InsufficientSpace(SubmissionError):
+    """The laptop's disk has too little free space for this submission.
+
+    Raised before a byte is written, so the phone is told at the first chunk
+    rather than twenty minutes into an 11 GB upload. The API answers 409,
+    not 507: the phone page retries every 5xx forever as "waiting for the
+    network" (frontend/src/mobile/client.ts, isRetryable), so a 507 would
+    never reach the person as words; a 409 is shown.
     """
 
 
@@ -109,6 +245,50 @@ class IntegrityMismatch(SubmissionError):
 def _now() -> str:
     """Returns the current UTC time as an ISO-8601 string."""
     return datetime.now(timezone.utc).isoformat()
+
+
+def _bare_name(staged_as: object) -> str:
+    """The last component of a staged location, with every folder dropped.
+
+    ``staged_as`` is a laptop path ("C:\\...\\data\\media\\m\\clip.mp4") or an
+    archive member ("C:\\...\\m_exports.zip::set1.xlsx"); either is cut to
+    the file's own name ("clip.mp4", "set1.xlsx"). Both separators are
+    split on, whatever the server's own operating system.
+
+    Args:
+        staged_as: The manifest's staged_as value.
+
+    Returns:
+        The bare file or member name.
+    """
+    text = str(staged_as).rsplit("::", 1)[-1]
+    return re.split(r"[\\/]", text)[-1]
+
+
+def phone_safe_manifest(manifest: dict | None) -> dict | None:
+    """An upload manifest with every laptop path taken out, for a phone.
+
+    Drops the manifest's own ``path`` and cuts each file's ``staged_as``
+    down to the bare file or archive member name (_bare_name). Every
+    digest, size, timestamp and ``all_verified`` is kept as it is.
+
+    Args:
+        manifest: The manifest as stored on the submission, or None.
+
+    Returns:
+        A new dict (the stored one is not changed), or None when given None.
+    """
+    if manifest is None:
+        return None
+    safe = {key: value for key, value in manifest.items() if key != "path"}
+    files = []
+    for entry in manifest.get("files") or []:
+        if isinstance(entry, dict) and "staged_as" in entry:
+            entry = {**entry, "staged_as": _bare_name(entry["staged_as"])}
+        files.append(entry)
+    if "files" in manifest:
+        safe["files"] = files
+    return safe
 
 
 def parse_content_range(header: str | None) -> tuple[int, int, int]:
@@ -181,11 +361,22 @@ def validate_metadata(raw: object) -> dict[str, object]:
 
     Returns:
         Only the recognised, non-blank fields, with the result upper-cased
-        and ratings coerced to int - ready to splat into ingest().
+        and ratings coerced to int - ready to splat into ingest(). The
+        tracker's answers (host_name, guest_name, host_starts, host_hand,
+        guest_hand) are kept when given, for a video sent with no export;
+        whether they are complete is checked by the tracking form's own
+        validator (api._parse_track_fields). An
+        entered final_score is kept as typed (trimmed) once
+        check_final_score accepts it (readable, at most three sets, not
+        contradicting the result), and no_ad is kept as True
+        only when the box was ticked; staging turns it into
+        ad_scoring=False exactly as it does for the web form.
 
     Raises:
-        SubmissionError: If a required field is missing or any value is out
-            of range for data/schema.sql's own CHECK constraints.
+        SubmissionError: If a required field is missing, any value is out
+            of range for data/schema.sql's own CHECK constraints, the final
+            score cannot be read, has more than three sets or contradicts
+            the result, or no_ad is not a yes/no answer.
     """
     if not isinstance(raw, dict):
         raise SubmissionError("Metadata must be a JSON object.")
@@ -213,6 +404,14 @@ def validate_metadata(raw: object) -> dict[str, object]:
         if value:
             cleaned[name] = value
 
+    for name, (choices, sentence) in _CHOICE_FIELDS.items():
+        value = raw.get(name)
+        if value in (None, ""):
+            continue
+        if value not in choices:
+            raise SubmissionError(sentence)
+        cleaned[name] = value
+
     for name in _RATING_FIELDS:
         value = raw.get(name)
         if value in (None, ""):
@@ -233,6 +432,27 @@ def validate_metadata(raw: object) -> dict[str, object]:
         raise SubmissionError(f"footage_rally_count: {exc}") from exc
     if rally_count is not None:
         cleaned["footage_rally_count"] = rally_count
+
+    final_score = raw.get("final_score")
+    if final_score not in (None, ""):
+        if not isinstance(final_score, str):
+            raise SubmissionError("Final score must be written as text, for example 6-4, 7-6(2).")
+        final_score = final_score.strip()
+        if final_score:
+            # Read now, while the phone still holds the form: the same reader
+            # the Games & sets step checks the games against.
+            try:
+                check_final_score(final_score, str(cleaned["result"]))
+            except ValueError as exc:
+                raise SubmissionError(f"Final score: {exc}") from exc
+            cleaned["final_score"] = final_score
+
+    no_ad = raw.get("no_ad")
+    if no_ad not in (None, "", False):
+        if no_ad is True or (isinstance(no_ad, str) and no_ad.lower() in _NO_AD_ON):
+            cleaned["no_ad"] = True
+        elif not (isinstance(no_ad, str) and no_ad.lower() in _NO_AD_OFF):
+            raise SubmissionError("no_ad must be true or false.")
 
     for key, value in raw.items():
         if not key.startswith("first_server_set"):
@@ -367,6 +587,10 @@ class Submission:
         manifest: The upload manifest written when it was staged: every
             file's size, the phone's and the server's SHA-256, and where
             the verified copy was staged (see webapp/integrity.py).
+        staged_summary: What the first /complete reported about the staging
+            that cannot be read back from the pending JSON later (the
+            export/footage pairing, its notes, the staged label), so a
+            retried /complete can repeat it. None until staged.
     """
 
     submission_id: str
@@ -379,10 +603,11 @@ class Submission:
     json_filename: str | None = None
     error: str | None = None
     manifest: dict | None = None
+    staged_summary: dict | None = None
 
     @property
     def export_slots(self) -> list[str]:
-        """The .xlsx slots - a submission needs at least one to be staged."""
+        """The .xlsx slots. With none, a single video is tracked instead."""
         return sorted(name for name in self.slots if name.lower().endswith(".xlsx"))
 
     @property
@@ -418,7 +643,24 @@ class Submission:
             "json_filename": self.json_filename,
             "error": self.error,
             "manifest": self.manifest,
+            "staged_summary": self.staged_summary,
         }
+
+    def phone_view(self) -> dict[str, object]:
+        """Returns the view sent to a paired phone: to_dict with no laptop paths.
+
+        The manifest's own location and each file's ``staged_as`` name
+        folders on the laptop (its user's home directory, among others), and
+        the phone uses none of it. Over plain HTTP on the LAN they would
+        reach every paired device, so they are cut down here. The on-disk
+        record and the loopback-only laptop inbox keep the full manifest.
+
+        Returns:
+            to_dict()'s view, its manifest passed through phone_safe_manifest.
+        """
+        view = self.to_dict()
+        view["manifest"] = phone_safe_manifest(self.manifest)
+        return view
 
     @classmethod
     def from_dict(cls, data: dict) -> Submission:
@@ -459,6 +701,7 @@ class Submission:
             json_filename=data.get("json_filename"),
             error=data.get("error"),
             manifest=data.get("manifest"),
+            staged_summary=data.get("staged_summary"),
         )
 
 
@@ -499,6 +742,7 @@ class SubmissionStore:
         *,
         max_submission_bytes: int | None = None,
         max_chunk_bytes: int | None = None,
+        disk_margin_bytes: int = DISK_MARGIN_BYTES,
     ) -> None:
         """Builds a store over a directory, which need not exist yet.
 
@@ -508,11 +752,14 @@ class SubmissionStore:
                 may declare together (WebAppConfig.max_content_length);
                 None for no cap.
             max_chunk_bytes: The most one chunk may carry; None for no cap.
+            disk_margin_bytes: Free space to keep beyond what a
+                submission's files need (see check_free_space).
         """
         self.root = root
         self._lock = Lock()
         self.max_submission_bytes = max_submission_bytes
         self.max_chunk_bytes = max_chunk_bytes
+        self.disk_margin_bytes = disk_margin_bytes
 
     # --- paths ---------------------------------------------------------
 
@@ -576,7 +823,9 @@ class SubmissionStore:
         ]
         temporary = path.with_suffix(".json.tmp")
         temporary.write_text(json.dumps(payload, indent=2), encoding="utf-8")
-        temporary.replace(path)
+        # The phone polls this record without the store's lock; on Windows
+        # its open handle makes the replace fail for a moment.
+        retry_while_busy(lambda: temporary.replace(path))
 
     def get(self, submission_id: str) -> Submission | None:
         """Loads one submission.
@@ -591,7 +840,8 @@ class SubmissionStore:
         if path is None or not path.exists():
             return None
         try:
-            return Submission.from_dict(json.loads(path.read_text(encoding="utf-8")))
+            text = retry_while_busy(lambda: path.read_text(encoding="utf-8"))
+            return Submission.from_dict(json.loads(text))
         except (OSError, ValueError, TypeError, KeyError):
             logger.warning("Skipping an unreadable submission record: %s", path)
             return None
@@ -664,6 +914,71 @@ class SubmissionStore:
         logger.info("Deleted submission %s", submission_id)
         return True
 
+    # --- disk space ----------------------------------------------------
+
+    def check_free_space(self, submission: Submission, new_slot_bytes: int = 0) -> None:
+        """Refuses a submission the laptop's disk cannot stage.
+
+        Staging copies every file out of the submission's directory while
+        the submission's own copy still exists, so at the peak each file is
+        on disk twice: the space needed is twice the declared total plus
+        DISK_MARGIN_BYTES. Bytes already received are already on disk (no
+        longer free), so they are taken off what is still needed - which is
+        why the same rule gives "the files once more, plus the margin" at
+        /complete. The disk measured is the one holding the submissions
+        directory; the staging folders are assumed to share it.
+
+        Args:
+            submission: The submission as it stands.
+            new_slot_bytes: The declared size of a slot not yet on the
+                record (its first chunk is the one being checked), or 0.
+
+        Raises:
+            InsufficientSpace: If free space is below what is still needed,
+                with the two figures in gigabytes.
+        """
+        slots = submission.slots.values()
+        declared = new_slot_bytes + sum(state.total_bytes for state in slots)
+        already_here = sum(state.received_bytes for state in slots)
+        needed = 2 * declared + self.disk_margin_bytes - already_here
+        where = self.root
+        while not where.exists() and where.parent != where:
+            where = where.parent
+        free = shutil.disk_usage(where).free
+        if free < needed:
+            logger.warning(
+                "Submission %s refused: %d bytes free, %d needed",
+                submission.submission_id,
+                free,
+                needed,
+            )
+            raise InsufficientSpace(
+                f"The laptop needs about {_gigabytes(needed, up=True)} GB free; it has "
+                f"{_gigabytes(free, up=False)} GB. Free some space on the laptop and send "
+                "again - nothing was written."
+            )
+
+    def _check_total_cap(self, submission: Submission, new_slot_bytes: int) -> None:
+        """Refuses a new slot that would take the submission past its cap.
+
+        Declared sizes are what a sparse write would grow the files to, so
+        they are what has to stay within the cap.
+
+        Args:
+            submission: The submission as it stands.
+            new_slot_bytes: The declared size of the slot being added.
+
+        Raises:
+            SubmissionError: If the declared total would pass
+                max_submission_bytes.
+        """
+        declared = new_slot_bytes + sum(s.total_bytes for s in submission.slots.values())
+        if self.max_submission_bytes is not None and declared > self.max_submission_bytes:
+            raise SubmissionError(
+                f"This submission's files would total {declared} bytes; the limit "
+                f"is {self.max_submission_bytes}."
+            )
+
     # --- chunks --------------------------------------------------------
 
     def write_chunk(
@@ -711,6 +1026,8 @@ class SubmissionStore:
                 cap (chunk size, the submission's total) would be passed,
                 or the SHA-256 header is malformed.
             IntegrityMismatch: If the body does not hash to chunk_sha256.
+            InsufficientSpace: If this is a new slot's first chunk and the
+                disk lacks the space staging the submission would need.
             SubmissionConflict: If the slot's total size changed between
                 chunks, or the submission has already been staged.
         """
@@ -736,6 +1053,13 @@ class SubmissionStore:
         name = safe_slot(slot)
         if self._directory(submission_id) is None:
             raise SubmissionError(f"Unknown submission: {submission_id}.")
+        current = self.get(submission_id)
+        if current is not None and current.state != STATE_STAGED and name not in current.slots:
+            # The first chunk of a new file: check the cap, then the disk,
+            # before a byte of it (even the spool) is written. The cap goes
+            # first so a submission that is simply too big is told that.
+            self._check_total_cap(current, total)
+            self.check_free_space(current, new_slot_bytes=total)
         self.root.mkdir(parents=True, exist_ok=True)
 
         with tempfile.SpooledTemporaryFile(max_size=_SPOOL_BYTES, dir=self.root) as spool:
@@ -754,18 +1078,15 @@ class SubmissionStore:
                     )
                 state = submission.slots.get(name)
                 if state is None:
-                    declared = total + sum(s.total_bytes for s in submission.slots.values())
-                    if (
-                        self.max_submission_bytes is not None
-                        and declared > self.max_submission_bytes
-                    ):
-                        # Declared sizes are what a sparse write would grow
-                        # the file to, so they are what has to stay within
-                        # the cap.
-                        raise SubmissionError(
-                            f"This submission's files would total {declared} bytes; the limit "
-                            f"is {self.max_submission_bytes}."
-                        )
+                    # Checked again under the lock: another slot may have
+                    # been added since the check above. The disk is checked
+                    # here too, so two first chunks arriving together can't
+                    # both pass on the same free space - the slot is saved
+                    # (its size reserved) before the lock is released, and
+                    # the next first chunk's check counts it. A chunk
+                    # refused here wrote only its spool, which is discarded.
+                    self._check_total_cap(submission, total)
+                    self.check_free_space(submission, new_slot_bytes=total)
                     state = SlotState(slot=name, total_bytes=total)
                     submission.slots[name] = state
                 elif state.total_bytes != total:
@@ -951,7 +1272,11 @@ class SubmissionStore:
     # --- completion ----------------------------------------------------
 
     def mark_staged(
-        self, submission_id: str, json_filename: str, manifest: dict | None = None
+        self,
+        submission_id: str,
+        json_filename: str,
+        manifest: dict | None = None,
+        staged_summary: dict | None = None,
     ) -> Submission | None:
         """Records that /complete staged this submission's pending JSON.
 
@@ -960,6 +1285,8 @@ class SubmissionStore:
             json_filename: The staged pending-JSON filename.
             manifest: The upload manifest (what was verified, and where it
                 was staged), kept on the record after its files are cleared.
+            staged_summary: The parts of /complete's answer a retry can't
+                rebuild from the pending JSON (see Submission.staged_summary).
 
         Returns:
             The updated submission, or None if the id is unknown.
@@ -973,6 +1300,8 @@ class SubmissionStore:
             submission.error = None
             if manifest is not None:
                 submission.manifest = manifest
+            if staged_summary is not None:
+                submission.staged_summary = staged_summary
             self._save(submission)
         return submission
 

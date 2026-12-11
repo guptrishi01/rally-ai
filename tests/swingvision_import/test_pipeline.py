@@ -11,7 +11,11 @@ import pytest
 from openpyxl import Workbook
 
 from swingvision_import import footage
-from swingvision_import.load import UnresolvedGamesError, UnresolvedReviewError
+from swingvision_import.load import (
+    EmptyReconstructionError,
+    UnresolvedGamesError,
+    UnresolvedReviewError,
+)
 from swingvision_import.pipeline import SwingVisionImportPipeline
 from swingvision_import.records import MatchRecord
 from swingvision_import.review import ConfirmationError, load_pending, save_pending
@@ -222,6 +226,110 @@ def test_ingest_reports_excluded_non_match_points_in_import_notes(tmp_path, impo
     record = load_pending(json_path)
 
     assert any("excluded as non-match activity" in note for note in record.import_notes)
+    assert not any("none carries a shot Type" in note for note in record.import_notes)
+
+
+def _non_pro_export(path, shot_rows):
+    """Writes a non-Pro export (empty Points sheet) with these Shots rows."""
+    workbook = Workbook()
+    sets_sheet = workbook.active
+    sets_sheet.title = "Sets"
+    sets_sheet.append(["Set", "Host Score", "Guest Score", "Set Winner"])
+    sets_sheet.append([1, 0, 0, "draw"])
+    workbook.create_sheet("Games").append(["Game", "Set", "Server", "Game Winner"])
+    workbook.create_sheet("Points").append(
+        ["Point", "Game", "Set", "Match Server", "Point Winner", "Detail"]
+    )
+    add_settings_and_shots_sheets(workbook, shot_rows=shot_rows)
+    workbook.save(path)
+    return path
+
+
+# Every shot is tracked, but the Type column says "none" on every row - the
+# shape of a real export seen on 2026-12-01 (841 rows, all "none").
+_UNTYPED_SHOTS = [
+    [1, 1, "Test Player", "none", "Serve", "In"],
+    [1, 2, "Test Opponent", "none", "Backhand", "Net"],
+    [2, 1, "Test Opponent", "none", "Serve", "In"],
+    [2, 2, "Test Player", "none", "Forehand", "Out"],
+]
+
+
+def test_ingest_says_plainly_when_no_shot_carries_a_type_and_finalize_refuses(
+    tmp_path, import_config
+):
+    path = _non_pro_export(tmp_path / "untyped.xlsx", _UNTYPED_SHOTS)
+    pipeline = SwingVisionImportPipeline(import_config)
+
+    json_path = pipeline.ingest(path, date="2026-12-01", opponent="Alex", result="W")
+    record = load_pending(json_path)
+
+    assert [p for s in record.sets for p in s.points] == []
+    assert record.source_shot_count == 4
+    notes = " | ".join(record.import_notes)
+    assert "4 shot(s), but none carries a shot Type" in notes
+    assert "no points could be reconstructed" in notes
+    assert "Re-export the match from SwingVision" in notes
+    assert "Rally AI's own tracker" in notes
+    # The cause is the missing column, not fed balls between points.
+    assert "non-match activity" not in notes
+
+    with pytest.raises(EmptyReconstructionError, match="4 shot row") as raised:
+        pipeline.finalize(json_path)
+    assert raised.value.flags and "Re-export" in raised.value.flags[0]
+    # Nothing was written: no match row, and the file is not marked loaded.
+    connection = sqlite3.connect(import_config.db_path)
+    assert connection.execute("SELECT COUNT(*) FROM match").fetchone() == (0,)
+    connection.close()
+    assert load_pending(json_path).loaded_match_id is None
+
+
+def test_the_untyped_note_does_not_claim_the_type_column_says_none(tmp_path, import_config):
+    # Every row typed, but with a Type that is not a serve, return or rally
+    # shot (a fed ball, say): the note must not say the column is empty.
+    fed = [[*row[:3], "feed", *row[4:]] for row in _UNTYPED_SHOTS]
+    path = _non_pro_export(tmp_path / "fed.xlsx", fed)
+
+    json_path = SwingVisionImportPipeline(import_config).ingest(
+        path, date="2026-12-01", opponent="Alex", result="W"
+    )
+
+    notes = " | ".join(load_pending(json_path).import_notes)
+    assert "4 shot(s), but none carries a shot Type" in notes
+    assert "empty or 'none'" not in notes
+
+
+def test_multi_part_export_with_no_shot_type_cannot_be_finalized(tmp_path, import_config):
+    first = _non_pro_export(tmp_path / "part1.xlsx", _UNTYPED_SHOTS)
+    second = _non_pro_export(tmp_path / "part2.xlsx", _UNTYPED_SHOTS[:2])
+    pipeline = SwingVisionImportPipeline(import_config)
+
+    json_path = pipeline.ingest_multi_part(
+        [first, second], date="2026-12-01", opponent="Alex", result="W"
+    )
+    record = load_pending(json_path)
+
+    assert record.source_shot_count == 6
+    assert any("6 shot(s), but none carries a shot Type" in n for n in record.import_notes)
+    with pytest.raises(EmptyReconstructionError):
+        pipeline.finalize(json_path)
+
+
+def test_an_export_with_no_shot_rows_at_all_still_loads_as_today(tmp_path, import_config):
+    """A genuinely empty export is not gated: there was nothing to misread.
+
+    It stages with no points and no Type note, and finalize() writes the
+    match row with no sets, as it did before the empty-reconstruction gate.
+    """
+    path = _non_pro_export(tmp_path / "empty.xlsx", [])
+    pipeline = SwingVisionImportPipeline(import_config)
+
+    json_path = pipeline.ingest(path, date="2026-12-01", opponent="Alex", result="W")
+    record = load_pending(json_path)
+
+    assert record.source_shot_count == 0
+    assert not any("shot Type" in note for note in record.import_notes)
+    assert pipeline.finalize(json_path) == 1
 
 
 def test_ingest_folds_a_first_serve_fault_into_its_second_serve_and_says_so(
@@ -1806,3 +1914,229 @@ def test_an_unreadable_final_score_is_refused_before_staging(
         date="2026-08-06", opponent="Alex", result="W", final_score="6-4",
     )
     assert load_pending(json_path).games_review["target"]["source"] == "entered"
+
+
+# Re-staging over a review, and sources that cannot be archived or re-read
+
+
+def _confirm_first_point(pipeline, json_path):
+    target = load_pending(json_path).sets[0].points[0]
+    pipeline.confirm_point(
+        json_path,
+        set_number=1,
+        game_number=target.game_number,
+        point_number=target.point_number,
+        point_end_type="ace",
+        point_won=True,
+        net_approach=False,
+    )
+
+
+def test_restaging_over_a_review_is_refused_unless_asked_and_never_over_a_loaded_match(
+    synthetic_non_pro_xlsx, import_config
+):
+    from swingvision_import.review import ReviewInProgressError
+
+    pipeline = SwingVisionImportPipeline(import_config)
+    stage = dict(date="2026-08-06", opponent="Alex", result="W")
+    json_path = pipeline.ingest(synthetic_non_pro_xlsx, **stage)
+    _confirm_first_point(pipeline, json_path)
+
+    with pytest.raises(ReviewInProgressError):
+        pipeline.ingest(synthetic_non_pro_xlsx, **stage)
+    assert load_pending(json_path).sets[0].points[0].confirmed_by == "human"
+
+    # Asked for by name, the review is replaced: the point is flagged again.
+    assert pipeline.ingest(synthetic_non_pro_xlsx, replace_reviewed=True, **stage) == json_path
+    assert load_pending(json_path).sets[0].points[0].needs_review is True
+
+    loaded = load_pending(json_path)
+    loaded.loaded_match_id = 7
+    save_pending(loaded, import_config.pending_dir)
+    with pytest.raises(ReviewInProgressError, match="already loaded"):
+        pipeline.ingest(synthetic_non_pro_xlsx, replace_reviewed=True, **stage)
+
+
+def test_an_unreadable_staged_file_is_simply_staged_over(synthetic_non_pro_xlsx, import_config):
+    pipeline = SwingVisionImportPipeline(import_config)
+    stage = dict(date="2026-08-06", opponent="Alex", result="W")
+    json_path = pipeline.ingest(synthetic_non_pro_xlsx, **stage)
+    json_path.write_text("{ not json", encoding="utf-8")  # nothing in it can be lost
+
+    assert pipeline.ingest(synthetic_non_pro_xlsx, **stage) == json_path
+    assert load_pending(json_path).sets
+
+
+def test_archive_sources_leaves_a_tracked_match_and_missing_exports_alone(import_config, tmp_path):
+    pipeline = SwingVisionImportPipeline(import_config)
+    tracked = MatchRecord(date="2026-08-06", opponent="Alex", result="W", tracking={"shots": []})
+    assert pipeline.archive_sources(save_pending(tracked, import_config.pending_dir)) is None
+
+    gone = MatchRecord(
+        date="2026-08-07", opponent="Alex", result="W", source_file=str(tmp_path / "gone.xlsx")
+    )
+    gone_path = save_pending(gone, import_config.pending_dir)
+    assert pipeline.archive_sources(gone_path) is None
+    assert load_pending(gone_path).source_archive is None
+
+
+def test_verify_footage_needs_an_export_to_re_read(import_config, tmp_path):
+    pipeline = SwingVisionImportPipeline(import_config)
+    json_path = save_pending(
+        MatchRecord(date="2026-08-06", opponent="Alex", result="W"), import_config.pending_dir
+    )
+    with pytest.raises(ValueError, match="no source file"):
+        pipeline.verify_footage(object(), json_path, [tmp_path / "match.mp4"])
+
+
+def test_a_fault_folded_across_an_empty_point_number_is_reported(tmp_path, import_config):
+    workbook = Workbook()
+    sets_sheet = workbook.active
+    sets_sheet.title = "Sets"
+    sets_sheet.append(["Set", "Host Score", "Guest Score", "Set Winner"])
+    sets_sheet.append([1, 0, 0, "host"])
+    workbook.create_sheet("Games").append(["Game", "Set", "Server", "Game Winner"])
+    workbook.create_sheet("Points").append(
+        ["Point", "Game", "Set", "Match Server", "Point Winner", "Detail"]
+    )
+    shot_rows = [
+        # Point 2 has no shots at all: a number SwingVision skipped between a
+        # fault and its second serve, 8 s apart from the same side.
+        [1, 1, "Test Player", "first_serve", "Serve", "Net", 10.0, "near", "deuce"],
+        [3, 1, "Test Player", "second_serve", "Serve", "In", 18.0, "near", "deuce"],
+        [3, 2, "Test Opponent", "second_return", "Backhand", "Net", 19.0, "far", "deuce"],
+    ]
+    add_settings_and_shots_sheets(workbook, shot_rows=shot_rows)
+    path = tmp_path / "fault_gap_second_serve.xlsx"
+    workbook.save(path)
+
+    pipeline = SwingVisionImportPipeline(import_config)
+    record = load_pending(pipeline.ingest(path, date="2026-08-06", opponent="Alex", result="W"))
+
+    assert len([p for s in record.sets for p in s.points]) == 1
+    assert any(
+        note.startswith("1 empty point number(s) [2] sat between a fault and its second serve")
+        for note in record.import_notes
+    )
+
+
+@pytest.fixture
+def twelve_point_xlsx(tmp_path):
+    """Twelve timed two-shot points: enough for a run to save part-way."""
+    workbook = Workbook()
+    sets_sheet = workbook.active
+    sets_sheet.title = "Sets"
+    sets_sheet.append(["Set", "Host Score", "Guest Score", "Set Winner"])
+    sets_sheet.append([1, 3, 0, "host"])
+    workbook.create_sheet("Games").append(["Game", "Set", "Server", "Game Winner"])
+    workbook.create_sheet("Points").append(
+        ["Point", "Game", "Set", "Match Server", "Point Winner", "Detail"]
+    )
+    shot_rows = []
+    for number in range(1, 13):
+        start = 30.0 * number
+        shot_rows.append([number, 1, "Test Player", "first_serve", "Serve", "In", start, "near"])
+        shot_rows.append(
+            [number, 2, "Test Opponent", "first_return", "Backhand", "Net", start + 1.4, "far"]
+        )
+    add_settings_and_shots_sheets(workbook, shot_rows=shot_rows)
+    path = tmp_path / "twelve_points.xlsx"
+    workbook.save(path)
+    return path
+
+
+def _count_saves(pipeline, monkeypatch):
+    saves = []
+    real = pipeline._merge_points
+
+    def counted(json_path, pending):
+        saves.append(len(pending))
+        return real(json_path, pending)
+
+    monkeypatch.setattr(pipeline, "_merge_points", counted)
+    return saves
+
+
+def test_a_long_footage_run_saves_its_verdicts_as_it_goes(
+    twelve_point_xlsx, import_config, tmp_path, monkeypatch
+):
+    pipeline = SwingVisionImportPipeline(import_config)
+    json_path = pipeline.ingest(twelve_point_xlsx, date="2026-08-06", opponent="Alex", result="W")
+    monkeypatch.setattr(footage, "ffmpeg_exe", lambda: "ffmpeg")
+    monkeypatch.setattr(footage, "probe_duration", lambda *a, **k: 10_000.0)
+    saves = _count_saves(pipeline, monkeypatch)
+
+    summary = pipeline.verify_footage(
+        _StubFootageClient([]), json_path, [tmp_path / "video.mp4"], frame_source=_no_frames
+    )
+
+    assert summary.checked == 12
+    # Ten verdicts were written to disk before the run ended, then the other two.
+    assert saves == [10, 2]
+
+
+def test_a_rally_whose_search_window_lies_outside_the_video_is_not_in_the_footage(
+    twelve_point_xlsx, import_config, tmp_path, monkeypatch
+):
+    pipeline = SwingVisionImportPipeline(import_config)
+    json_path = pipeline.ingest(twelve_point_xlsx, date="2026-08-06", opponent="Alex", result="W")
+    monkeypatch.setattr(footage, "ffmpeg_exe", lambda: "ffmpeg")
+    monkeypatch.setattr(footage, "probe_duration", lambda *a, **k: 0.0)  # nothing to search
+    saves = _count_saves(pipeline, monkeypatch)
+    seen = []
+    client = _RetrievalClient(found=True)
+
+    summary = pipeline.verify_footage(
+        client,
+        json_path,
+        [tmp_path / "video.mp4"],
+        footage_config=footage.FootageConfig(source="condensed_rallies"),
+        frame_source=_no_frames,
+        progress=lambda s: seen.append(s.not_in_footage),
+    )
+
+    # No call is made for a window of no length; every point is reported as
+    # not in this footage and stays flagged, saved part-way like any run.
+    assert summary.not_in_footage == 12 and summary.checked == 0
+    assert seen == list(range(1, 13)) and saves == [10, 2]
+    record = load_pending(json_path)
+    checks = [p.footage_check for s in record.sets for p in s.points]
+    assert all(c["verdict"] == "not_in_footage" for c in checks)
+    assert all("no shot sequence to search by" in c["reasoning"] for c in checks)
+    assert all(p.needs_review for s in record.sets for p in s.points)
+
+
+def test_a_point_whose_check_fails_is_counted_and_left_flagged(
+    timed_xlsx, import_config, tmp_path, monkeypatch
+):
+    pipeline = SwingVisionImportPipeline(import_config)
+    json_path = _stage_timed(pipeline, timed_xlsx)
+    monkeypatch.setattr(footage, "ffmpeg_exe", lambda: "ffmpeg")
+    monkeypatch.setattr(footage, "probe_duration", lambda *a, **k: 10_000.0)
+
+    def broken_frames(_video, _window):
+        raise footage.FootageError("ffmpeg failed: corrupt stream")
+
+    summary = pipeline.verify_footage(
+        _StubFootageClient([]), json_path, [tmp_path / "video.mp4"], frame_source=broken_frames
+    )
+
+    assert summary.failed == summary.points_played == 2
+    assert summary.checked == 0
+    record = load_pending(json_path)
+    assert all(p.needs_review and p.footage_check is None for s in record.sets for p in s.points)
+
+
+def test_the_host_name_is_blank_when_no_export_can_say_it(import_config, synthetic_xlsx, tmp_path):
+    pipeline = SwingVisionImportPipeline(import_config)
+    assert pipeline._host_name(MatchRecord(date="2026-08-06", opponent="Alex", result="W")) == ""
+    # A Settings sheet with its header but no data row names nobody either.
+    from openpyxl import load_workbook
+
+    workbook = load_workbook(synthetic_xlsx)
+    settings = workbook["Settings"]
+    settings.delete_rows(2, settings.max_row)
+    blank = tmp_path / "blank_settings.xlsx"
+    workbook.save(blank)
+    record = MatchRecord(date="2026-08-06", opponent="Alex", result="W", source_file=str(blank))
+    assert pipeline._host_name(record) == ""

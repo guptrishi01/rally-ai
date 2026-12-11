@@ -2,6 +2,7 @@ import { useCallback, useEffect, useRef, useState } from 'react'
 import { motion } from 'motion/react'
 import { api, ApiError } from '../api'
 import type { TrackingJob } from '../types'
+import { TRACK_DETECTORS, TRACK_TIME_CAVEAT } from '../trackDetectors'
 
 interface TrackingJobsProps {
   /** Bumped by the parent after it starts a job, to fetch at once. */
@@ -13,6 +14,9 @@ interface TrackingJobsProps {
 }
 
 const POLL_MS = 5000
+// With nothing running, a slower look: a video sent from the phone appears
+// here as "ready to track" without reloading the page.
+const IDLE_POLL_MS = 15000
 
 const STAGES: Record<string, string> = {
   opening: 'Reading the frame timestamps',
@@ -33,8 +37,16 @@ function clock(seconds: number | null | undefined): string {
   return `${h}:${String(m).padStart(2, '0')}:${String(s).padStart(2, '0')}`
 }
 
+/** A staged job whose match has been finalized: nothing left to review. */
+function isLoaded(job: TrackingJob): boolean {
+  return job.state === 'staged' && job.loaded_match_id !== null && job.loaded_match_id !== undefined
+}
+
 function stateLabel(job: TrackingJob): { text: string; color: string } {
+  if (isLoaded(job)) return { text: 'Loaded', color: 'var(--color-dim)' }
   switch (job.state) {
+    case 'ready':
+      return { text: 'Ready to track', color: 'var(--color-accent-deep)' }
     case 'running':
       return { text: 'Tracking', color: 'var(--color-accent-deep)' }
     case 'staged':
@@ -55,6 +67,8 @@ export default function TrackingJobs({ refreshKey, onReview, onStaged }: Trackin
   const [jobs, setJobs] = useState<TrackingJob[]>([])
   const [busy, setBusy] = useState<string | null>(null)
   const [error, setError] = useState<string | null>(null)
+  // The detector picked for each "ready to track" job, by staged filename.
+  const [detectors, setDetectors] = useState<Record<string, string>>({})
   const seenStaged = useRef<Set<string>>(new Set())
 
   const load = useCallback(async () => {
@@ -81,16 +95,17 @@ export default function TrackingJobs({ refreshKey, onReview, onStaged }: Trackin
 
   const anyRunning = jobs.some((job) => job.state === 'running')
   useEffect(() => {
-    if (!anyRunning) return
-    const timer = window.setInterval(load, POLL_MS)
+    const timer = window.setInterval(load, anyRunning ? POLL_MS : IDLE_POLL_MS)
     return () => window.clearInterval(timer)
   }, [anyRunning, load])
 
-  async function act(job: TrackingJob, action: 'resume' | 'dismiss') {
+  async function act(job: TrackingJob, action: 'start' | 'resume' | 'dismiss') {
     setBusy(job.json_filename)
     setError(null)
     try {
-      if (action === 'resume') await api.resumeTracking(job.json_filename)
+      if (action === 'start') {
+        await api.startReadyTracking(job.json_filename, detectors[job.json_filename] ?? 'default')
+      } else if (action === 'resume') await api.resumeTracking(job.json_filename)
       else await api.dismissTracking(job.json_filename)
       await load()
     } catch (err) {
@@ -112,7 +127,8 @@ export default function TrackingJobs({ refreshKey, onReview, onStaged }: Trackin
         <p className="lede mt-4 text-[15px]">
           Each video is tracked in its own process &mdash; hours for a full match. You can
           close this tab or the browser and it keeps going. If the server or the computer
-          restarts, come back and press Resume: finished chunks are kept.
+          restarts, come back and press Resume: finished chunks are kept. A video sent from
+          the phone without an export waits here until you press Start.
         </p>
       </div>
 
@@ -138,6 +154,7 @@ export default function TrackingJobs({ refreshKey, onReview, onStaged }: Trackin
                   <p className="h3 break-words">{job.opponent}</p>
                   <p className="num mt-1 break-all text-[12px] text-[var(--color-dim)]">
                     {job.date} &middot; {job.video}
+                    {job.prepared_by === 'phone' && ' · sent from the phone'}
                     {job.launches > 1 && ` · launch ${job.launches}`}
                   </p>
                 </div>
@@ -146,7 +163,48 @@ export default function TrackingJobs({ refreshKey, onReview, onStaged }: Trackin
                 </span>
               </div>
 
-              {p && job.state !== 'staged' && (
+              {job.state === 'ready' && (
+                <fieldset className="mt-4" data-testid="ready-to-track">
+                  <legend className="text-[13px]">
+                    The video is on this computer. Choose a ball detector and start tracking
+                    when you can leave the computer to it &mdash; one match is tracked at a time.
+                  </legend>
+                  <div className="mt-3 space-y-2">
+                    {TRACK_DETECTORS.map((option) => (
+                      <label key={option.value} className="flex items-start gap-2 text-[13px]">
+                        <input
+                          type="radio"
+                          name={`ball_detector_${job.json_filename}`}
+                          value={option.value}
+                          className="mt-1"
+                          checked={(detectors[job.json_filename] ?? 'default') === option.value}
+                          onChange={() =>
+                            setDetectors((d) => ({ ...d, [job.json_filename]: option.value }))
+                          }
+                        />
+                        <span>
+                          <span className="font-medium">{option.label}</span>{' '}
+                          <span className="num">({option.estimate})</span>
+                          <span className="block text-[12px] text-[var(--color-dim)]">
+                            {option.tradeoff}
+                          </span>
+                        </span>
+                      </label>
+                    ))}
+                  </div>
+                  <p className="mt-2 text-[12px] text-[var(--color-dim)]">{TRACK_TIME_CAVEAT}</p>
+                </fieldset>
+              )}
+
+              {isLoaded(job) && (
+                <p className="mt-4 text-[13px] text-[var(--color-dim)]" data-testid="tracking-loaded">
+                  Reviewed and loaded as match <span className="num">#{job.loaded_match_id}</span>{' '}
+                  &mdash; it is in Statistics, the Journal and Film Review. Nothing is left to
+                  review here.
+                </p>
+              )}
+
+              {p && job.state !== 'staged' && job.state !== 'ready' && (
                 <div className="mt-4">
                   <div className="flex flex-wrap items-baseline justify-between gap-2 text-[13px]">
                     <span>{STAGES[p.stage] ?? p.stage}</span>
@@ -212,7 +270,17 @@ export default function TrackingJobs({ refreshKey, onReview, onStaged }: Trackin
               )}
 
               <div className="mt-4 flex flex-wrap gap-3">
-                {job.state === 'staged' && (
+                {job.state === 'ready' && (
+                  <button
+                    className="btn btn-sm"
+                    data-testid="start-ready-tracking"
+                    disabled={busy === job.json_filename}
+                    onClick={() => act(job, 'start')}
+                  >
+                    Start tracking
+                  </button>
+                )}
+                {job.state === 'staged' && !isLoaded(job) && (
                   <button className="btn btn-sm" onClick={() => onReview(job.json_filename)}>
                     Review the points
                   </button>

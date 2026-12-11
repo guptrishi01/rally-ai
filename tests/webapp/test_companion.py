@@ -10,20 +10,26 @@ device token.
 from __future__ import annotations
 
 import hashlib
+import threading
+from pathlib import Path
 
 import pytest
 from flask import Flask
 
-from webapp import companion
+from webapp import companion, pairing
 from webapp.companion import (
     device_id,
     is_loopback,
     is_public_path,
     lan_addresses,
     pairing_url,
+    rank_addresses,
     register_mobile_route,
+    submission_view,
 )
 from webapp.config import WebAppConfig
+from webapp.pairing import PairingStore
+from webapp.submissions import Submission
 
 _LAN = {"REMOTE_ADDR": "192.168.1.50"}
 _METADATA = {"date": "2026-08-06", "opponent": "Alex", "result": "W"}
@@ -49,10 +55,12 @@ def _auth(token: str) -> dict[str, str]:
     return {"Authorization": f"Bearer {token}"}
 
 
-def _submission_with_export(client, token, xlsx_bytes) -> str:
+def _submission_with_export(
+    client, token, xlsx_bytes, key: str = "phone-1", metadata: dict | None = None
+) -> str:
     created = client.post(
         "/api/submissions",
-        json={"idempotency_key": "phone-1", "metadata": _METADATA},
+        json={"idempotency_key": key, "metadata": metadata or _METADATA},
         headers=_auth(token),
         environ_base=_LAN,
     )
@@ -153,6 +161,59 @@ def test_lan_addresses_never_offers_an_address_a_phone_cannot_reach(monkeypatch)
         ],
     )
     assert lan_addresses() == ["192.168.1.23", "172.20.0.1"]
+
+
+def _fake_network(monkeypatch, *, default_route: str, interfaces: list[str]) -> None:
+    """Replaces the default-route probe and the interface list with fixed ones."""
+
+    class FakeSocket:
+        def __init__(self, *args):
+            pass
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+        def connect(self, target):
+            pass
+
+        def getsockname(self):
+            return (default_route, 50000)
+
+    monkeypatch.setattr(companion.socket, "socket", FakeSocket)
+    monkeypatch.setattr(
+        companion.socket,
+        "getaddrinfo",
+        lambda *a, **k: [(None, None, None, None, (address, 0)) for address in interfaces],
+    )
+
+
+def test_a_home_wifi_address_is_offered_before_a_vpn_or_virtual_adapter(monkeypatch):
+    # A VPN holding the default route must not push the real Wi-Fi address
+    # behind it, or the QR code points the phone somewhere it cannot reach.
+    _fake_network(
+        monkeypatch,
+        default_route="10.8.0.6",
+        interfaces=["10.8.0.6", "172.24.160.1", "192.168.1.23"],
+    )
+    assert lan_addresses() == ["192.168.1.23", "10.8.0.6", "172.24.160.1"]
+
+
+def test_without_a_home_wifi_address_the_order_is_unchanged(monkeypatch):
+    _fake_network(
+        monkeypatch,
+        default_route="10.0.0.12",
+        interfaces=["10.0.0.12", "172.24.160.1", "10.8.0.6"],
+    )
+    assert lan_addresses() == ["10.0.0.12", "172.24.160.1", "10.8.0.6"]
+
+
+def test_ranking_keeps_each_group_in_its_own_order():
+    given = ["10.8.0.6", "192.168.56.1", "172.20.0.1", "192.168.1.23"]
+    assert rank_addresses(given) == ["192.168.56.1", "192.168.1.23", "10.8.0.6", "172.20.0.1"]
+    assert rank_addresses([]) == []
 
 
 def test_lan_addresses_survives_a_machine_with_no_network(monkeypatch):
@@ -297,7 +358,9 @@ def test_the_inbox_reports_upload_progress_and_readiness(client, xlsx_bytes):
     assert partial["ready"] is False
 
 
-def test_a_video_alone_is_not_ready_to_stage(client):
+def test_a_video_alone_without_the_trackers_answers_is_not_ready_to_stage(client):
+    """With no export a video is tracked instead (test_video_only.py), which
+    needs the player's name and starting end; without them it is not ready."""
     token = _pair(client)
     created = client.post(
         "/api/submissions",
@@ -313,8 +376,9 @@ def test_a_video_alone_is_not_ready_to_stage(client):
     )
     [entry] = client.get("/api/companion").get_json()["submissions"]
     assert entry["ready"] is False
+    assert entry["track_video"] is True
     stage = client.post(f"/api/companion/submissions/{created['submission_id']}/stage")
-    assert stage.status_code == 409
+    assert stage.status_code in (400, 409)
 
 
 def test_the_laptop_stages_a_complete_submission_through_the_same_path(
@@ -338,6 +402,89 @@ def test_the_laptop_stages_a_complete_submission_through_the_same_path(
     assert again.get_json()["json_filename"] == json_filename
 
 
+def test_staging_a_junk_export_from_the_laptop_is_refused_and_copies_nothing(
+    client, import_config, webapp_config
+):
+    """The laptop panel's Stage gives the same plain refusal as the phone's /complete."""
+    token = _pair(client)
+    created = client.post(
+        "/api/submissions",
+        json={"idempotency_key": "phone-junk", "metadata": _METADATA},
+        headers=_auth(token),
+        environ_base=_LAN,
+    )
+    submission_id = created.get_json()["submission_id"]
+    junk = b"not a workbook"
+    uploaded = client.put(
+        f"/api/submissions/{submission_id}/files/junk.xlsx",
+        data=junk,
+        headers={**_auth(token), "Content-Range": f"bytes 0-{len(junk) - 1}/{len(junk)}"},
+        environ_base=_LAN,
+    )
+    assert uploaded.status_code == 200
+    declared = client.post(
+        f"/api/submissions/{submission_id}/files/junk.xlsx/sha256",
+        json={"sha256": hashlib.sha256(junk).hexdigest()},
+        headers=_auth(token),
+        environ_base=_LAN,
+    )
+    assert declared.status_code == 200
+    [entry] = client.get("/api/companion").get_json()["submissions"]
+    assert entry["ready"] is True
+
+    response = client.post(f"/api/companion/submissions/{submission_id}/stage")
+
+    assert response.status_code == 400
+    body = response.get_json()
+    assert body["export"] == "unreadable"
+    assert body["error"].startswith("junk.xlsx isn't a SwingVision .xlsx export")
+    # Nothing staged, and no copy of this submission's files in uploads or media.
+    pending = import_config.pending_dir
+    assert not pending.exists() or not list(pending.iterdir())
+    for folder in (webapp_config.uploads_dir, webapp_config.media_dir):
+        assert not folder.exists() or not [p for p in folder.rglob("*") if p.is_file()]
+
+
+def test_the_inbox_carries_the_same_export_note_to_the_laptop(client, xlsx_bytes):
+    """Finalizing happens on the laptop, so the duplicate-export warning must reach it."""
+    token = _pair(client)
+    first_id = _submission_with_export(client, token, xlsx_bytes)
+    first = client.post(f"/api/companion/submissions/{first_id}/stage")
+    assert first.status_code == 200, first.get_json()
+    first_name = first.get_json()["json_filename"]
+    second_id = _submission_with_export(
+        client, token, xlsx_bytes, key="phone-2", metadata={**_METADATA, "opponent": "Morgan"}
+    )
+    second = client.post(f"/api/companion/submissions/{second_id}/stage")
+    assert second.status_code == 200, second.get_json()
+    assert second.get_json()["json_filename"] != first_name
+
+    entries = {
+        entry["submission_id"]: entry
+        for entry in client.get("/api/companion").get_json()["submissions"]
+    }
+
+    later_notes = entries[second_id]["upload_notes"]
+    assert any("byte for byte" in note and first_name in note for note in later_notes)
+    assert not any("byte for byte" in note for note in entries[first_id]["upload_notes"])
+
+
+@pytest.mark.parametrize(
+    "summary, notes",
+    [
+        (None, []),
+        ({"staged_label": "x"}, []),
+        ({"upload_notes": "not a list"}, []),
+        ({"upload_notes": ["one", 2]}, ["one", "2"]),
+    ],
+)
+def test_upload_notes_are_empty_until_staging_wrote_some(summary, notes):
+    submission = Submission(
+        submission_id="0" * 32, idempotency_key="k", metadata={}, staged_summary=summary
+    )
+    assert submission_view(submission)["upload_notes"] == notes
+
+
 def test_revoking_from_the_laptop_cuts_the_phone_off(client):
     token = _pair(client)
 
@@ -350,6 +497,191 @@ def test_revoking_from_the_laptop_cuts_the_phone_off(client):
     assert listing_status() == 401
     assert client.get("/api/companion").get_json()["devices"] == []
     assert client.delete(f"/api/companion/devices/{handle}").status_code == 404
+
+
+def _repair(client, *, headers=None, replaces=None):
+    """Pairs again with a fresh code, optionally naming the token held."""
+    code = client.post("/api/companion/pairing").get_json()["code"]
+    body = {"code": code, "device_name": "iPhone"}
+    if replaces is not None:
+        body["replaces"] = replaces
+    response = client.post("/api/pair", json=body, headers=headers or {}, environ_base=_LAN)
+    assert response.status_code == 200
+    return response.get_json()["token"]
+
+
+def _listing_status(client, token) -> int:
+    return client.get("/api/submissions", headers=_auth(token), environ_base=_LAN).status_code
+
+
+@pytest.mark.parametrize("how", ["bearer", "replaces"])
+def test_pairing_again_revokes_the_token_the_phone_held(client, how):
+    old = _pair(client)
+    if how == "bearer":
+        new = _repair(client, headers=_auth(old))
+    else:
+        new = _repair(client, replaces=old)
+    assert new != old
+    assert _listing_status(client, old) == 401
+    assert _listing_status(client, new) == 200
+    [device] = client.get("/api/companion").get_json()["devices"]
+    assert device["id"] == device_id(new)
+
+
+@pytest.mark.parametrize("bogus", ["not-a-token", "", "   ", 12345, "café", "球拍"])
+def test_an_unpaired_replaces_value_revokes_nothing(client, bogus):
+    first = _pair(client)
+    second = _repair(client, replaces=bogus, headers=_auth("not-a-token-either"))
+    assert _listing_status(client, first) == 200
+    assert _listing_status(client, second) == 200
+    devices = client.get("/api/companion").get_json()["devices"]
+    assert [d["id"] for d in devices] == [device_id(first), device_id(second)]
+
+
+def test_a_non_ascii_bearer_header_revokes_nothing_and_is_not_a_crash(client):
+    first = _pair(client)
+    second = _repair(client, headers={"Authorization": "Bearer café"})
+    assert _listing_status(client, first) == 200
+    assert _listing_status(client, second) == 200
+    assert len(client.get("/api/companion").get_json()["devices"]) == 2
+
+
+def test_the_store_never_matches_a_non_ascii_or_non_string_token(tmp_path):
+    store = PairingStore(tmp_path / "pairing.json")
+    first = store.redeem(store.new_code())
+    assert first is not None
+    lone_surrogate = chr(0xD800)
+    assert not store.is_paired("café")
+    assert not store.is_paired(lone_surrogate)
+    second = store.redeem(store.new_code(), replaces=("café", lone_surrogate, 7, None))
+    assert second is not None
+    assert [d.token for d in store.devices()] == [first.token, second.token]
+
+
+@pytest.mark.parametrize("separate_stores", [False, True])
+def test_reading_while_pairing_and_revoking_never_fails_or_unpairs(tmp_path, separate_stores):
+    # The gate (app.py) and the API (api.py) each build a store over the same
+    # file, so the readers here may use a store of their own.
+    path = tmp_path / "pairing.json"
+    store = PairingStore(path)
+    reader_store = PairingStore(path) if separate_stores else store
+    kept = store.redeem(store.new_code(), "keeper")
+    assert kept is not None
+    stop = threading.Event()
+    false_answers = [0]
+    errors: list[BaseException] = []
+
+    def read() -> None:
+        while not stop.is_set():
+            try:
+                if not reader_store.is_paired(kept.token):
+                    false_answers[0] += 1
+                reader_store.devices()
+            except BaseException as error:  # noqa: BLE001 - counted, then asserted
+                errors.append(error)
+
+    readers = [threading.Thread(target=read) for _ in range(3)]
+    for reader in readers:
+        reader.start()
+    try:
+        for cycle in range(200):
+            try:
+                device = store.redeem(store.new_code(), f"tmp{cycle}")
+                assert device is not None
+                assert store.revoke(device.token)
+            except BaseException as error:  # noqa: BLE001 - counted, then asserted
+                errors.append(error)
+    finally:
+        stop.set()
+        for reader in readers:
+            reader.join()
+    assert errors == []
+    assert false_answers[0] == 0
+    assert [d.token for d in store.devices()] == [kept.token]
+
+
+def test_a_busy_state_file_is_retried_not_taken_as_unpaired(tmp_path, monkeypatch):
+    store = PairingStore(tmp_path / "pairing.json")
+    kept = store.redeem(store.new_code())
+    assert kept is not None
+    monkeypatch.setattr(pairing, "_BUSY_WAIT_SECONDS", 0)
+    real_read_text = Path.read_text
+    real_replace = Path.replace
+    busy = {"reads": 3, "replaces": 3}
+
+    def flaky_read_text(self, *args, **kwargs):
+        if busy["reads"]:
+            busy["reads"] -= 1
+            raise PermissionError(5, "Access is denied")
+        return real_read_text(self, *args, **kwargs)
+
+    def flaky_replace(self, target):
+        if busy["replaces"]:
+            busy["replaces"] -= 1
+            raise PermissionError(5, "Access is denied")
+        return real_replace(self, target)
+
+    monkeypatch.setattr(Path, "read_text", flaky_read_text)
+    monkeypatch.setattr(Path, "replace", flaky_replace)
+    assert store.is_paired(kept.token)
+    assert store.revoke(kept.token)
+    assert busy == {"reads": 0, "replaces": 0}
+    assert not store.is_paired(kept.token)
+
+
+def test_a_state_file_busy_through_every_retry_fails_the_write(tmp_path, monkeypatch):
+    store = PairingStore(tmp_path / "pairing.json")
+    monkeypatch.setattr(pairing, "_BUSY_WAIT_SECONDS", 0)
+    calls = [0]
+
+    def always_busy(self, target):
+        calls[0] += 1
+        raise PermissionError(5, "Access is denied")
+
+    monkeypatch.setattr(Path, "replace", always_busy)
+    with pytest.raises(PermissionError):
+        store.new_code()
+    assert calls[0] == pairing._BUSY_ATTEMPTS
+
+
+def test_stores_over_one_file_share_one_lock(tmp_path):
+    first = PairingStore(tmp_path / "pairing.json")
+    second = PairingStore(tmp_path / "sub" / ".." / "pairing.json")
+    other = PairingStore(tmp_path / "other.json")
+    assert first._lock is second._lock
+    assert first._lock is not other._lock
+
+
+def test_a_wrong_code_revokes_nothing_even_with_a_real_token(client):
+    token = _pair(client)
+    response = client.post(
+        "/api/pair",
+        json={"code": "00000000", "replaces": token},
+        headers=_auth(token),
+        environ_base=_LAN,
+    )
+    assert response.status_code == 401
+    assert _listing_status(client, token) == 200
+    assert len(client.get("/api/companion").get_json()["devices"]) == 1
+
+
+def test_a_non_object_pair_body_is_refused_not_crashed(client):
+    response = client.post("/api/pair", json=["code"], environ_base=_LAN)
+    assert response.status_code == 401
+
+
+def test_device_entries_carry_when_they_paired_to_the_minute(client):
+    from datetime import datetime
+
+    _pair(client)
+    _pair(client)
+    devices = client.get("/api/companion").get_json()["devices"]
+    assert len(devices) == 2
+    for device in devices:
+        paired_at = datetime.fromisoformat(device["paired_at"])
+        assert paired_at.tzinfo is not None
+        assert device["paired_at"][10] == "T"
+        assert device["paired_at"][13] == ":"
 
 
 def test_dropping_a_submission_from_the_laptop(client):

@@ -341,3 +341,280 @@ def test_a_tracked_matchs_games_are_counted_again_from_its_points():
     retally_sets(record)
     assert (known.games_won, known.games_lost) == (2, 1)
     assert (entered.games_won, entered.games_lost) == (6, 2)  # as the user entered it
+
+
+# --- Windows replace race (R5-S4) -----------------------------------------
+
+
+def _race(write, read, saves: int = 200, readers: int = 2) -> dict[str, int]:
+    """Saves `saves` times while `readers` threads keep reading the file.
+
+    Readers pause 1 ms between reads, like a fast poller: they keep the
+    file open often enough to collide with the saves (on Windows a replace
+    is refused while any reader has the file open) without starving the
+    writer completely.
+    """
+    import threading
+    import time
+
+    stop = threading.Event()
+    counts = {"write_errors": 0, "read_errors": 0, "reads": 0}
+    guard = threading.Lock()
+
+    def reader() -> None:
+        while not stop.is_set():
+            try:
+                ok = read()
+            except Exception:  # every failure counts
+                ok = False
+            with guard:
+                counts["reads"] += 1
+                counts["read_errors"] += 0 if ok else 1
+            time.sleep(0.001)
+
+    threads = [threading.Thread(target=reader) for _ in range(readers)]
+    for thread in threads:
+        thread.start()
+    try:
+        for _ in range(saves):
+            try:
+                write()
+            except OSError:
+                counts["write_errors"] += 1
+    finally:
+        stop.set()
+        for thread in threads:
+            thread.join()
+    return counts
+
+
+def test_saves_and_reads_survive_concurrent_readers(tmp_path: Path):
+    record = _sample_record(needs_review=True)
+    path = save_pending(record, tmp_path)
+
+    counts = _race(
+        lambda: save_pending(record, tmp_path), lambda: load_pending(path) == record
+    )
+
+    assert counts["reads"] > 0
+    assert counts["write_errors"] == 0
+    assert counts["read_errors"] == 0
+    assert load_pending(path) == record
+
+
+def test_retry_while_busy_retries_until_the_file_is_free(monkeypatch):
+    from swingvision_import import review
+
+    monkeypatch.setattr(review.time, "sleep", lambda seconds: None)
+    calls = []
+
+    def flaky() -> str:
+        calls.append(1)
+        if len(calls) < 3:
+            raise PermissionError(32, "The process cannot access the file")
+        return "done"
+
+    assert review.retry_while_busy(flaky) == "done"
+    assert len(calls) == 3
+
+
+def test_retry_while_busy_gives_up_after_its_attempts(monkeypatch):
+    from swingvision_import import review
+
+    waits = []
+    monkeypatch.setattr(review.time, "sleep", waits.append)
+
+    def busy() -> None:
+        raise PermissionError(5, "Access is denied")
+
+    with pytest.raises(PermissionError):
+        review.retry_while_busy(busy)
+    assert len(waits) == review.BUSY_ATTEMPTS - 1
+    assert max(waits) == review.BUSY_MAX_WAIT_SECONDS
+    assert sum(waits) < 3  # bounded: a stuck file fails in seconds, not forever
+
+
+def test_a_save_that_stays_busy_raises_and_leaves_no_temporary(tmp_path: Path, monkeypatch):
+    from swingvision_import import review
+
+    record = _sample_record(needs_review=False)
+    path = save_pending(record, tmp_path)
+    monkeypatch.setattr(review.time, "sleep", lambda seconds: None)
+
+    def busy(source, target) -> None:
+        raise PermissionError(5, "Access is denied")
+
+    monkeypatch.setattr(review.os, "replace", busy)
+    with pytest.raises(PermissionError):
+        save_pending(record, tmp_path)
+    assert sorted(p.name for p in tmp_path.iterdir()) == [path.name]
+
+
+# --- The rest of review.py, so this file alone covers the module ----------
+
+
+def test_an_unreadable_file_under_the_name_is_taken_rather_than_orphaned(tmp_path: Path):
+    (tmp_path / "2026-11-14_Alex.json").write_text("{not json", encoding="utf-8")
+    assert save_pending(_match(), tmp_path).name == "2026-11-14_Alex.json"
+
+
+def test_restaging_the_same_exports_lands_on_the_same_file(tmp_path: Path):
+    first = save_pending(_match(source_file="data/uploads/a.xlsx"), tmp_path)
+    again = save_pending(_match(source_file="elsewhere/a.xlsx"), tmp_path)
+    assert again == first
+
+
+def test_valid_json_that_is_not_a_staged_match_is_a_value_error(tmp_path: Path):
+    path = tmp_path / "job.json"
+    path.write_text(json.dumps(["not", "a", "match"]), encoding="utf-8")
+    with pytest.raises(ValueError, match="not a staged match"):
+        load_pending(path)
+
+
+def test_pending_lock_is_one_lock_per_file(tmp_path: Path):
+    from swingvision_import.review import pending_lock, point_key
+
+    assert pending_lock(tmp_path / "a.json") is pending_lock(tmp_path / "." / "a.json")
+    assert pending_lock(tmp_path / "a.json") is not pending_lock(tmp_path / "b.json")
+    point = _sample_record(needs_review=True).sets[0].points[0]
+    assert point_key(1, point) == (1, 1, 1)
+
+
+def test_review_progress_names_what_restaging_would_lose():
+    from swingvision_import.review import review_progress
+
+    assert review_progress(_sample_record(needs_review=True)) is None
+    loaded = _sample_record(needs_review=True)
+    loaded.loaded_match_id = 7
+    assert "match 7" in review_progress(loaded)
+    cleared = _sample_record(needs_review=False)
+    cleared.sets[0].points[0].source_point_number = 12
+    assert "1 point(s) reviewed" in review_progress(cleared)
+    confirmed = _sample_record(needs_review=True)
+    confirmed.sets[0].points[0].confirmed_by = "human"
+    assert "1 point(s) reviewed" in review_progress(confirmed)
+
+
+def test_loaded_records_are_found_and_claimed(tmp_path: Path):
+    from swingvision_import.review import claimed_match_ids, find_loaded_pending
+
+    assert find_loaded_pending(1, tmp_path / "missing") is None
+    loaded = _match(loaded_match_id=3)
+    save_pending(loaded, tmp_path)
+    save_pending(_match(result="L"), tmp_path)
+    (tmp_path / "broken.json").write_text("{", encoding="utf-8")
+
+    assert find_loaded_pending(3, tmp_path).loaded_match_id == 3
+    assert find_loaded_pending(4, tmp_path) is None
+    assert claimed_match_ids(tmp_path) == {3}
+    assert claimed_match_ids(tmp_path, excluding=loaded.pending_name) == set()
+
+
+def test_confirm_point_refuses_non_boolean_flags_and_skips_other_points():
+    record = _sample_record(needs_review=True)
+    record.sets[0].points.insert(0, PointRecord(1, 2, True, True, "winner", needs_review=True))
+    with pytest.raises(ConfirmationError, match="true or false"):
+        confirm_point(record, set_number=1, game_number=1, point_number=1,
+                      point_end_type="winner", point_won="yes", net_approach=False)
+    confirm_point(record, set_number=1, game_number=1, point_number=1,
+                  point_end_type="winner", point_won=True, net_approach=False)
+    assert [p.needs_review for p in record.sets[0].points] == [True, False]
+
+
+def test_check_outcome_refuses_endings_from_the_wrong_side_of_the_serve():
+    from swingvision_import.review import check_outcome
+
+    serving = PointRecord(1, 1, True, True, "winner")
+    receiving = PointRecord(1, 2, False, True, "winner")
+    with pytest.raises(ConfirmationError, match="not a valid"):
+        check_outcome(serving, "smash", True)
+    with pytest.raises(ConfirmationError, match="server's ending"):
+        check_outcome(receiving, "ace", True)
+    with pytest.raises(ConfirmationError, match="receiver's ending"):
+        check_outcome(serving, "return_winner", True)
+
+
+def test_apply_outcome_keeps_the_serve_facts_in_step():
+    from swingvision_import.review import apply_outcome
+
+    double = PointRecord(1, 1, True, True, "winner", first_serve_in=True)
+    apply_outcome(double, "double_fault", False, False)
+    assert (double.first_serve_in, double.second_serve_in) == (False, False)
+    second = PointRecord(1, 2, True, True, "winner", first_serve_in=False)
+    apply_outcome(second, "winner", True, False)
+    assert second.second_serve_in is True
+    first = PointRecord(1, 3, True, True, "winner", first_serve_in=True, second_serve_in=True)
+    apply_outcome(first, "winner", True, False)
+    assert first.second_serve_in is None
+
+
+def test_a_tracked_matchs_last_game_counts_only_if_it_finished():
+    from swingvision_import.review import retally_sets
+
+    def game(number, *won):
+        return [
+            PointRecord(number, n, True, w, "winner" if w else "unforced_error")
+            for n, w in enumerate(won, start=1)
+        ]
+
+    def tally(*last_game):
+        points = game(1, True, True, True, True) + game(2, *last_game)
+        record = MatchRecord(date="2026-08-06", opponent="Alex", result="W",
+                             sets=[SetRecord(1, 0, 0, points=points)])
+        record.tracking = {"score": {"sets": []}}
+        retally_sets(record)
+        return record.sets[0].games_won, record.sets[0].games_lost
+
+    assert tally(False, False, False, False) == (1, 1)  # finished: counted
+    assert tally(True, True) == (1, 0)  # cut off by the recording: nobody's
+    assert tally(True, True, True, True, False) == (1, 0)  # runs on past its end
+
+
+def _large_tracked_record() -> MatchRecord:
+    """A record shaped like a tracked match: nested tracking dicts on match and points."""
+    points = [
+        PointRecord(
+            game_number=1,
+            point_number=n,
+            is_serving=n % 2 == 0,
+            point_won=None,
+            point_end_type=None,
+            needs_review=True,
+            tracking={"shots": [{"t": n + k / 10, "xy": (k, n)} for k in range(5)]},
+        )
+        for n in range(1, 4)
+    ]
+    return MatchRecord(
+        date="2026-08-21",
+        opponent="Opponent",
+        result="W",
+        sets=[SetRecord(set_number=1, games_won=7, games_lost=6, points=points)],
+        tracking={"score": {"sets": [{"games_won": 7, "source": "entered"}]}, "pair": (1, 2)},
+    )
+
+
+def test_save_pending_writes_exactly_what_to_dict_would(tmp_path):
+    record = _large_tracked_record()
+    path = save_pending(record, tmp_path)
+    assert path.read_text(encoding="utf-8") == json.dumps(record.to_dict(), indent=2)
+    assert load_pending(path) == MatchRecord.from_dict(json.loads(json.dumps(record.to_dict())))
+
+
+def test_save_pending_does_not_deep_copy_the_record(tmp_path, monkeypatch):
+    # dataclasses.asdict deep-copies every nested tracking dict: on the real
+    # tracked match (5.8 MB staged) that copy was 1.2 s of each 2.2 s
+    # confirmation. Saving serializes the fields in place instead.
+    def copying(self):
+        raise AssertionError("save_pending should not deep-copy the record")
+
+    monkeypatch.setattr(MatchRecord, "to_dict", copying)
+    path = save_pending(_large_tracked_record(), tmp_path)
+    assert json.loads(path.read_text(encoding="utf-8"))["tracking"]["pair"] == [1, 2]
+
+
+def test_save_pending_still_refuses_a_value_json_cannot_hold(tmp_path):
+    record = _large_tracked_record()
+    record.tracking = {"bad": {1, 2}}
+    with pytest.raises(TypeError, match="set"):
+        save_pending(record, tmp_path)
+    assert not list(tmp_path.iterdir())  # nothing half-written is left behind

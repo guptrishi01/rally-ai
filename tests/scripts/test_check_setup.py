@@ -55,6 +55,35 @@ def test_no_court_exits_2_with_hints(tmp_path, capsys):
     assert "  - Stand behind the middle" in out
 
 
+def test_readings_that_disagree_say_not_confirmed_rather_than_not_measured(
+    tmp_path, capsys, monkeypatch
+):
+    # Review 2026-12-10: a court found in two places was headed "Could not
+    # measure the setup", although every reading but one measured a court.
+    confirmation = check_setup.setup_check.Confirmation(
+        "samplings",
+        ("all 9 frames", "frames 1, 3, 5, 7, 9", "frames 2, 4, 6, 8"),
+        ("all 9 frames", "frames 2, 4, 6, 8"),
+        (("frames 1, 3, 5, 7, 9", 140.0),),
+        (),
+        2,
+        False,
+        "Two courts may be in view.",
+    )
+    disagreed = check_setup.setup_check.SetupCheck(
+        reason="The court could not be confirmed. Two courts may be in view.",
+        hints=("Frame only the court you will play on.",),
+        confirmation=confirmation,
+    )
+    monkeypatch.setattr(check_setup.setup_check, "check_setup", lambda *a, **k: disagreed)
+
+    status = check_setup.main([str(_photo(tmp_path))])
+
+    out = capsys.readouterr().out
+    assert status == 2
+    assert out.startswith("Could not confirm the court. The court could not be confirmed.")
+
+
 def test_an_unreadable_file_exits_3(tmp_path, capsys):
     bad = tmp_path / "x.jpg"
     bad.write_bytes(b"nope")

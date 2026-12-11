@@ -25,14 +25,24 @@ function mmss(seconds: number): string {
   return `${Math.floor(whole / 60)}:${String(whole % 60).padStart(2, '0')}`
 }
 
-function shortDate(iso: string): string {
+/** A date with hours and minutes, so two pairings on one day can be told apart. */
+function pairedTime(iso: string): string {
   const parsed = new Date(iso)
   return Number.isNaN(parsed.getTime())
     ? iso
-    : parsed.toLocaleDateString(undefined, { day: 'numeric', month: 'short', year: 'numeric' })
+    : parsed.toLocaleString(undefined, {
+        day: 'numeric',
+        month: 'short',
+        year: 'numeric',
+        hour: 'numeric',
+        minute: '2-digit',
+      })
 }
 
 function stateLabel(item: InboxSubmission): { text: string; color: string } {
+  if (item.state === 'staged' && item.track_video) {
+    return { text: 'Sent to tracking', color: 'var(--color-win)' }
+  }
   if (item.state === 'staged') return { text: 'Staged', color: 'var(--color-win)' }
   if (item.state === 'failed') return { text: 'Could not stage', color: 'var(--color-loss)' }
   if (item.ready) return { text: 'Ready to process', color: 'var(--color-accent-deep)' }
@@ -202,8 +212,8 @@ export default function PhoneCompanion({ onReview, onStaged }: PhoneCompanionPro
               {pairing.links.length > 1 && codeLive && (
                 <div className="mt-4">
                   <p className="text-[12px] text-[var(--color-dim)]">
-                    Not connecting? This computer has more than one network address &mdash; try
-                    another:
+                    This computer has more than one network address. If the phone can&rsquo;t
+                    open it, try the next address:
                   </p>
                   <div className="mt-2 flex flex-wrap gap-2">
                     {pairing.links.map((item, index) => (
@@ -222,6 +232,13 @@ export default function PhoneCompanion({ onReview, onStaged }: PhoneCompanionPro
                     ))}
                   </div>
                 </div>
+              )}
+              {codeLive && (
+                <p className="mt-4 text-[12px] text-[var(--color-dim)]" data-testid="connect-help">
+                  Still can&rsquo;t connect? Set this Wi-Fi to Private in Windows, allow Python
+                  through the firewall on Private networks, and keep the phone on the same Wi-Fi
+                  (guest networks often block devices from reaching each other).
+                </p>
               )}
               <button
                 type="button"
@@ -307,8 +324,8 @@ export default function PhoneCompanion({ onReview, onStaged }: PhoneCompanionPro
                 >
                   <div className="flex flex-wrap items-baseline justify-between gap-x-4 gap-y-1">
                     <p className="min-w-0 break-words">
-                      <span className="h3">{opponent}</span>
-                      <span className="num ml-2 text-[12px] text-[var(--color-dim)]">
+                      <span className="h3">{opponent}</span>{' '}
+                      <span className="num ml-1 text-[12px] text-[var(--color-dim)]">
                         {String(item.metadata.date ?? '')} &middot; {result}
                       </span>
                     </p>
@@ -374,13 +391,28 @@ export default function PhoneCompanion({ onReview, onStaged }: PhoneCompanionPro
                       Details arrived; the files haven&rsquo;t started yet.
                     </p>
                   )}
+                  {(item.upload_notes ?? []).length > 0 && (
+                    <ul
+                      className="mt-3 space-y-1 border-l-2 border-[var(--color-accent)] pl-3 text-[13px] leading-relaxed"
+                      data-testid={`inbox-notes-${item.submission_id}`}
+                      aria-label="Notes about this upload"
+                    >
+                      {(item.upload_notes ?? []).map((note, index) => (
+                        <li key={index} className="break-words">
+                          {note}
+                        </li>
+                      ))}
+                    </ul>
+                  )}
                   {item.error && (
                     <p className="mt-2 text-[12px]" style={{ color: 'var(--color-loss)' }}>
                       {item.error}
                     </p>
                   )}
                   <div className="mt-3 flex flex-wrap gap-2">
-                    {item.state === 'staged' && item.json_filename && (
+                    {/* A video sent for tracking has nothing to review until the
+                        tracker stages it; it is under "Tracking from video". */}
+                    {item.state === 'staged' && item.json_filename && !item.track_video && (
                       <button
                         type="button"
                         className="btn btn-sm"
@@ -403,7 +435,9 @@ export default function PhoneCompanion({ onReview, onStaged }: PhoneCompanionPro
                           ? 'Staging…'
                           : item.state === 'failed'
                             ? 'Try staging again'
-                            : 'Stage now'}
+                            : item.track_video
+                              ? 'Send to tracking'
+                              : 'Stage now'}
                       </button>
                     )}
                     <button
@@ -440,9 +474,9 @@ export default function PhoneCompanion({ onReview, onStaged }: PhoneCompanionPro
                 className="flex flex-wrap items-baseline justify-between gap-3 border-t border-[var(--color-line)] py-3"
               >
                 <span className="text-[14px]">
-                  {device.name}
-                  <span className="num ml-2 text-[12px] text-[var(--color-dim)]">
-                    paired {shortDate(device.paired_at)}
+                  {device.name}{' '}
+                  <span className="num ml-1 text-[12px] text-[var(--color-dim)]">
+                    paired {pairedTime(device.paired_at)}
                   </span>
                 </span>
                 <button

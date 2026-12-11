@@ -169,3 +169,25 @@ def test_finalize_rolls_back_the_entire_match_on_a_constraint_violation(tmp_path
     assert connection.execute("SELECT COUNT(*) FROM match").fetchone()[0] == 0
     assert connection.execute('SELECT COUNT(*) FROM "set"').fetchone()[0] == 0
     assert connection.execute("SELECT COUNT(*) FROM point").fetchone()[0] == 0
+
+
+def test_finalize_refuses_a_set_of_more_than_thirteen_games(tmp_path):
+    # A set that was never split (no score entered, no tiebreak to mark its
+    # end) is refused with a plain message, not stored or left to the schema.
+    connection = _connection(tmp_path)
+    record = _record(needs_review=False)
+    record.sets[0].games_won, record.sets[0].games_lost = 8, 7
+
+    with pytest.raises(ValueError, match="Set 1 has 15 games; no set has more than 13"):
+        finalize_and_load(connection, record)
+    assert connection.execute("SELECT COUNT(*) FROM match").fetchone()[0] == 0
+
+
+def test_a_match_tiebreak_counted_in_points_is_not_taken_for_a_long_set(tmp_path):
+    connection = _connection(tmp_path)
+    record = _record(needs_review=False)
+    record.sets[0].games_won, record.sets[0].games_lost = 10, 8  # "10-8", in points
+    record.sets[0].points[0].is_tiebreak_game = True
+
+    finalize_and_load(connection, record)
+    assert connection.execute("SELECT COUNT(*) FROM match").fetchone()[0] == 1

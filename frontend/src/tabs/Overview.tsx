@@ -13,6 +13,7 @@ import Marquee from '../components/Marquee'
 import Dropzone from '../components/Dropzone'
 import PartPairing from '../components/PartPairing'
 import TrackingJobs from '../components/TrackingJobs'
+import { TRACK_DETECTORS, TRACK_TIME_CAVEAT } from '../trackDetectors'
 import SetupCheck from '../components/SetupCheck'
 import PhoneCompanion from '../components/PhoneCompanion'
 
@@ -331,8 +332,9 @@ export default function Overview({ onMatchFinalized }: OverviewProps) {
           <div className="border-y border-[var(--color-line)] py-14 text-center">
             <p className="h2 mx-auto max-w-[18ch]">Nothing on record yet.</p>
             <p className="lede mx-auto mt-4 text-center">
-              Stage your first SwingVision export below and it will appear here the moment you
-              finish confirming its flagged points.
+              Load your first match below &mdash; a SwingVision export, or just the video for
+              the tracker &mdash; and it will appear here the moment you finish confirming its
+              flagged points.
             </p>
           </div>
         </Reveal>
@@ -367,7 +369,7 @@ export default function Overview({ onMatchFinalized }: OverviewProps) {
                       {match.source === 'tracker' && 'tracked from video \u00b7 '}
                       {match.flags_remaining} of {match.total_points} points still flagged
                       {(match.games_remaining ?? 0) > 0 &&
-                        ` · ${match.games_remaining} games/sets not adding up`}
+                        ` · ${match.games_remaining} games/sets to check`}
                       {match.confirmed_by_footage > 0 &&
                         ` · ${match.confirmed_by_footage} confirmed by footage`}
                     </p>
@@ -404,7 +406,7 @@ export default function Overview({ onMatchFinalized }: OverviewProps) {
           <SectionHead
             index="Step 01"
             title="Load a match"
-            lede="The export goes to a staging file first, never straight into your stats. Anything the reconstruction wasn't sure about comes back to you for a decision."
+            lede="A SwingVision export, or just the video for Rally AI's own tracker. Either way the match goes to a staging file first, never straight into your stats, and anything that wasn't certain comes back to you for a decision."
           />
         </Reveal>
 
@@ -501,10 +503,10 @@ export default function Overview({ onMatchFinalized }: OverviewProps) {
                     <p>
                       No SwingVision export? Rally AI&rsquo;s own tracker reads the video: the
                       court, both players, the ball, every hit and bounce. It runs on this
-                      computer&rsquo;s processor in its own process &mdash; roughly{' '}
-                      <span className="num">8 hours</span> for a full match and about{' '}
-                      <span className="num">730 MB</span> of memory &mdash; so start it and
-                      leave it running.
+                      computer&rsquo;s processor in its own process &mdash; hours for a full
+                      match (estimates below) and about <span className="num">730 MB</span> of
+                      memory &mdash; so start it and leave it running, overnight for a whole
+                      match.
                     </p>
                     <p className="mt-2 text-[var(--color-dim)]">
                       Every shot it produces is a guess from pixels, labelled with what was
@@ -575,6 +577,32 @@ export default function Overview({ onMatchFinalized }: OverviewProps) {
                       <span className="field-label">No-ad scoring</span>
                     </label>
                   </div>
+                  <fieldset data-testid="track-detector">
+                    <legend className="field-label">Ball detector</legend>
+                    <div className="mt-2 space-y-2">
+                      {TRACK_DETECTORS.map((option) => (
+                        <label key={option.value} className="flex items-start gap-2 text-[13px]">
+                          <input
+                            type="radio"
+                            name="ball_detector"
+                            value={option.value}
+                            defaultChecked={option.value === 'default'}
+                            className="mt-1"
+                          />
+                          <span>
+                            <span className="font-medium">{option.label}</span>{' '}
+                            <span className="num">({option.estimate})</span>
+                            <span className="block text-[12px] text-[var(--color-dim)]">
+                              {option.tradeoff}
+                            </span>
+                          </span>
+                        </label>
+                      ))}
+                    </div>
+                    <p className="mt-2 text-[12px] text-[var(--color-dim)]">
+                      {TRACK_TIME_CAVEAT}
+                    </p>
+                  </fieldset>
                 </>
               ) : (
               <div className="grid gap-6 sm:grid-cols-2">

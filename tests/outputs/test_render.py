@@ -174,3 +174,26 @@ def test_even_size():
     assert render.even_size(1920, 1080, None) == (1920, 1080)
     assert render.even_size(1920, 1080, 1281) == (1280, 720)
     assert render.even_size(1919, 1081, 4000) == (1918, 1080)
+
+
+def test_render_reports_progress_every_30_frames_and_at_the_end(record):
+    timeline = Timeline(record, fake_artifacts())
+    source = _frames([9.75 + k / 50 for k in range(150)])
+    reports = []
+    render.render_overlay_segment(
+        Path("x.ts"),
+        timeline,
+        10.0,
+        11.25,  # 75 frames at 60 fps: reports at 30, 60 and the last
+        Path("out.ts"),
+        INFO,
+        SETTINGS,
+        fps=60.0,
+        frame_source=lambda video, start, end: iter(source),
+        encoder_factory=Recorder,
+        progress=reports.append,
+        segment=(2, 3),
+    )
+    assert [(r.frames_done, r.frames_total) for r in reports] == [(30, 75), (60, 75), (75, 75)]
+    assert {(r.stage, r.segment, r.segments) for r in reports} == {("rendering", 2, 3)}
+    assert reports[-1].message == "segment 2/3: frame 75/75"

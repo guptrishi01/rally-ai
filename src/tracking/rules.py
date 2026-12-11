@@ -83,6 +83,7 @@ ENTERED_SCORE = "entered_score"
 SET_ILLEGAL = "set_illegal"
 SET_ENDS = "set_ends"
 NO_SERVER = "no_server"
+MISSING_POINT = "missing_point"
 
 _TIEBREAK_PROBE = 4
 _SCORE = re.compile(r"(\d+)\s*-\s*(\d+)\s*(?:\(\s*(\d+)\s*\))?")
@@ -128,7 +129,7 @@ class EnteredSet:
 
 
 def parse_score(text: str | None) -> tuple[EnteredSet, ...]:
-    """Reads a score as people write it, the host's games first.
+    """Reads a score as people write it, the host's (your) games first.
 
     Args:
         text: E.g. "7-6(2), 6-2" - sets separated by commas or spaces,
@@ -147,7 +148,7 @@ def parse_score(text: str | None) -> tuple[EnteredSet, ...]:
     if _SCORE.sub("", text).strip(" ,;"):
         raise ValueError(
             f"cannot read the score {text.strip()!r}: write each set as 6-4, or 7-6(2) with "
-            "the tiebreak loser's points in brackets, the host's games first."
+            "the tiebreak loser's points in brackets, your games first."
         )
     sets = tuple(
         EnteredSet(int(host), int(guest), int(tiebreak) if tiebreak else None)
@@ -439,17 +440,61 @@ def _same(one: RulePoint, two: RulePoint) -> bool:
     return one.server is not None and one.server == two.server and ends
 
 
+_OTHER_END = {"near": "far", "far": "near"}
+
+
+def _tiebreak_expects(
+    number: int, first: str, first_end: str | None, swapped: bool
+) -> tuple[str, str | None, str]:
+    """Who serves a tiebreak's point `number`, from which end and side.
+
+    Args:
+        number: The point, counted from 1.
+        first: Who served the first point.
+        first_end: The end the first point was served from; None when
+            unknown.
+        swapped: Whether the tracker is known to have the two players the
+            other way round by now (a change of ends it missed).
+
+    Returns:
+        (the server as the tracker would name them, the end they serve
+        from - None when the first end is unknown -, the serving side).
+    """
+    server = tiebreak_server(number, first)
+    changes = (number - 1) // 6
+    end = first_end
+    if first_end is not None and (server == first) != (changes % 2 == 0):
+        end = _OTHER_END.get(first_end)
+    named = other(server) if swapped else server
+    return named, end, serving_side(number - 1)
+
+
+def _fits_number(point: RulePoint, number: int, first: str, swapped: bool = False) -> bool:
+    """Whether a point is served as a tiebreak's point `number` is."""
+    named, _, side = _tiebreak_expects(number, first, None, swapped)
+    return point.server == named and point.zone in (None, side)
+
+
 def _fits_tiebreak(points: Sequence[RulePoint], start: int) -> bool:
-    """Whether the points from `start` are served as a tiebreak's first few are."""
+    """Whether the points from `start` are served as a tiebreak's first few are.
+
+    One point may be missing among them (a serve the tracker did not see):
+    the points either side of the gap must then fit the rotation as the
+    points before and after it.
+    """
     first = points[start].server
     probe = points[start : start + _TIEBREAK_PROBE]
     if first is None or len(probe) < _TIEBREAK_PROBE - 1:
         return False
-    return all(
-        point.server == tiebreak_server(number, first)
-        and point.zone in (None, serving_side(number - 1))
-        for number, point in enumerate(probe, start=1)
-    )
+    number = 1
+    missed = False
+    for point in probe:
+        if not _fits_number(point, number, first):
+            if missed or number == 1 or not _fits_number(point, number + 1, first):
+                return False
+            missed, number = True, number + 1
+        number += 1
+    return True
 
 
 def tiebreak_length(entered: EnteredSet | None, target: int) -> int | None:
@@ -469,48 +514,146 @@ def tiebreak_length(entered: EnteredSet | None, target: int) -> int | None:
     return lost + max(target, lost + 2)
 
 
+@dataclass(frozen=True)
+class _Tiebreak:
+    """A tiebreak as `_take_tiebreak` read it.
+
+    Attributes:
+        stop: Index just past its last point.
+        keys: Its points' keys, in order.
+        dropped: Key -> why, for each point read first as a point and left
+            out of it.
+        missing: (number, when the point before it ended, when the point
+            after it began) for each point the rotation shows was played
+            but the tracker did not find.
+        swapped: (number, point) from which the tracker has the two
+            players the other way round (a change of ends it missed), or
+            None.
+    """
+
+    stop: int
+    keys: tuple[int, ...]
+    dropped: dict[int, str]
+    missing: tuple[tuple[int, float, float], ...] = ()
+    swapped: tuple[int, RulePoint] | None = None
+
+
 def _take_tiebreak(
     points: Sequence[RulePoint], start: int, target: int, length: int | None = None
-) -> tuple[int, list[int], dict[int, str]]:
+) -> _Tiebreak:
     """Takes the points of a tiebreak beginning at `start`.
 
     A point belongs while it is served by whoever the rotation says, from
-    the side the count says. Before `target` points have been played the
-    tiebreak cannot be over, so a point there that does not fit - with
-    the one after it fitting in its place - is not a tiebreak point. From
-    then on the first point that does not fit ends it - and so does
-    reaching `length`, the number of points the user's entered tiebreak
-    score gives, even when the next point would fit the rotation.
+    the side the count says. Before the tiebreak can be over - `target`
+    points, or `length` when the user's entered tiebreak score gives it -
+    two things are read rather than ending it: a point that does not fit,
+    with the one after it fitting in its place, is not a tiebreak point;
+    and a point that fits the place after its own is one served after a
+    point the tracker did not find (the missing point is reported, never
+    added). From then on the first point that does not fit ends it - and
+    so does reaching `length`, even when the next point would fit.
+
+    Ends change before points 7, 13, 19...: a point there served from the
+    end the rotation says, but by the player the tracker names the other
+    one, shows the tracker missed that change of ends. The rest of the
+    tiebreak is read with the two players the other way round; nothing
+    is changed, and it is reported.
 
     Returns:
-        (index just past it, its points' keys, key -> why for each point
-        left out).
+        The tiebreak's points, what was left out of it, missing points and
+        where the players were found swapped.
     """
     first = points[start].server
-
-    def fits(point: RulePoint, number: int) -> bool:
-        """Whether a point can be the tiebreak's point `number`."""
-        zone_ok = point.zone in (None, serving_side(number - 1))
-        return point.server == tiebreak_server(number, first) and zone_ok
-
+    first_end = points[start].end
+    limit = length or target
     keys: list[int] = []
     dropped: dict[int, str] = {}
+    missing: list[tuple[int, float, float]] = []
+    swapped_at = None
+    last = points[start]
+    number = 1
     at = start
-    while at < len(points) and len(keys) != length:
-        number = len(keys) + 1
+    while at < len(points) and (length is None or number <= length):
         point = points[at]
-        if fits(point, number):
+        swapped = swapped_at is not None
+        named, end, side = _tiebreak_expects(number, first, first_end, swapped)
+        nxt = points[at + 1] if at + 1 < len(points) else None
+        if _fits_number(point, number, first, swapped):
             keys.append(point.key)
-        elif number <= target and at + 1 < len(points) and fits(points[at + 1], number):
+            last = point
+            number += 1
+        elif (
+            tiebreak_ends_change_before(number)
+            and not swapped
+            and end is not None
+            and point.end == end
+            and point.server == other(named)
+            and point.zone in (None, side)
+        ):
+            swapped_at = (number, point)
+            keys.append(point.key)
+            last = point
+            number += 1
+        elif number <= limit and nxt is not None and _fits_number(nxt, number, first, swapped):
             dropped[point.key] = (
                 f"in a tiebreak the server changes after the first point and every two after "
-                f"it, and point {number} is served from the {serving_side(number - 1)} side: "
+                f"it, and point {number} is served from the {side} side: "
                 "this one fits neither and the next one does, so it is not a tiebreak point"
             )
+        elif number < limit and _fits_number(point, number + 1, first, swapped):
+            missing.append((number, last.finish, point.start))
+            keys.append(point.key)
+            last = point
+            number += 2
         else:
             break
         at += 1
-    return at, keys, dropped
+    return _Tiebreak(at, tuple(keys), dropped, tuple(missing), swapped_at)
+
+
+def _tiebreak_findings(
+    taken: _Tiebreak, names: Mapping[str, str]
+) -> tuple[list[Finding], str]:
+    """What a tiebreak read with missing points or swapped players needs to say.
+
+    Returns:
+        (the findings, the tiebreak's problem in a few words - "" when it
+        can be counted on).
+    """
+    findings = []
+    problems = []
+    for number, before, after in taken.missing:
+        span = f"{before:.0f}-{after:.0f}s"
+        findings.append(
+            Finding(
+                MISSING_POINT,
+                taken.keys,
+                f"UNDETERMINED - tiebreak point {number}: the points either side of "
+                f"{span} fit the tiebreak's rotation as its points {number - 1} and "
+                f"{number + 1}, so point {number} was played there and not found. It is not "
+                "added, and no unseen winner in this tiebreak is settled by the score. What "
+                f"would resolve it: watching {span}.",
+            )
+        )
+        problems.append(f"point {number} not found")
+    if taken.swapped is not None:
+        number, point = taken.swapped
+        findings.append(
+            Finding(
+                ENDS,
+                (point.key,),
+                f"UNDETERMINED - who is who from {point.start:.0f}s: in a tiebreak the players "
+                "change ends after every six points, and from there the points are served from "
+                "the ends the rotation says by the player the tracker names the other one - "
+                "the tracker missed that change of ends. The rest of the tiebreak was read "
+                f"that way round; nothing was changed, so whatever is credited to "
+                f"{names['A']} or {names['B']} from {point.start:.0f}s belongs to the other "
+                "until the tracker's next change of ends. What would resolve it: looking at who "
+                f"serves at {point.start:.0f}s.",
+            )
+        )
+        problems.append(f"players swapped from point {number}")
+    return findings, "; ".join(problems)
 
 
 def _stray(before: RulePoint, stray: RulePoint, after: RulePoint) -> tuple[str, str]:
@@ -591,24 +734,57 @@ def _before(points: Sequence[RulePoint], number: int) -> str:
 
 
 def _fit_entered(
-    games: Sequence[Game], entered: Sequence[EnteredSet], scoring: ScoringConfig
-) -> list[SetSpan] | None:
-    """Splits the games into sets as the entered score says, if it fits."""
+    games: Sequence[Game],
+    entered: Sequence[EnteredSet],
+    scoring: ScoringConfig,
+    by_key: Mapping[int, RulePoint],
+) -> tuple[list[SetSpan] | None, str]:
+    """Splits the games into sets as the entered score says, if it fits.
+
+    Returns:
+        (the sets, "") when it fits; (None, where it first fails to, in
+        words) otherwise.
+    """
     spans = []
     at = 0
-    for one in entered:
+
+    def when(index: int) -> str:
+        """When game `index` began."""
+        return f"{by_key[games[index].keys[0]].start:.0f}s"
+
+    for number, one in enumerate(entered, start=1):
         length = 1 if _is_match_tiebreak(one, scoring) else one.games
         chunk = games[at : at + length]
-        if len(chunk) != length or any(game.tiebreak for game in chunk[:-1]):
-            return None
+        name = f"set {number} ({one.host}-{one.guest})"
+        if len(chunk) != length:
+            return None, (
+                f"{name} needs {length} game(s) from game {at + 1} on, and {len(chunk)} "
+                "were found"
+            )
+        early = next((place for place, game in enumerate(chunk[:-1]) if game.tiebreak), None)
+        if early is not None:
+            return None, (
+                f"a tiebreak was found as game {at + early + 1} (from {when(at + early)}), "
+                f"before {name}'s {length} games were played"
+            )
         tiebreak_set = length == 1 or (
             scoring.tiebreak_at is not None and length == 2 * scoring.tiebreak_at + 1
         )
         if chunk[-1].tiebreak != tiebreak_set:
-            return None
+            last = at + length - 1
+            what = "ends in a tiebreak, and" if tiebreak_set else "has no tiebreak, and"
+            found = "is not one" if tiebreak_set else "is one"
+            return None, (
+                f"{name} {what} its last game, game {last + 1} (from {when(last)}), {found}"
+            )
         spans.append(SetSpan(at, at + length, True, one))
         at += length
-    return spans if at == len(games) else None
+    if at != len(games):
+        return None, (
+            f"{len(games) - at} game(s) from {when(at)} are left over after the last "
+            "entered set"
+        )
+    return spans, ""
 
 
 def _is_match_tiebreak(entered: EnteredSet, scoring: ScoringConfig) -> bool:
@@ -750,6 +926,7 @@ def build_structure(
     from_entered: set[int] = set()
     start_known = True
     unknown_ends = False
+    said_not_tiebreak = -1
     at = 0
     while at < len(points):
         point = points[at]
@@ -783,7 +960,8 @@ def build_structure(
             target = scoring.match_tiebreak_points
         elif plausible and _fits_tiebreak(points, at):
             target = scoring.tiebreak_points
-        elif set_games == six_all and start_known:
+        elif set_games == six_all and start_known and said_not_tiebreak != sets_done:
+            said_not_tiebreak = sets_done
             findings.append(
                 Finding(
                     NOT_A_TIEBREAK,
@@ -807,11 +985,16 @@ def build_structure(
                     set_starts.append(begins)
                     sets_done += 1
             stated = entered[sets_done] if start_known and sets_done < len(entered) else None
-            at, keys, extra = _take_tiebreak(
-                points, at, target, tiebreak_length(stated, target)
+            taken = _take_tiebreak(points, at, target, tiebreak_length(stated, target))
+            dropped.update(taken.dropped)
+            found, problem = _tiebreak_findings(taken, names)
+            findings.extend(found)
+            games.append(
+                Game(
+                    taken.keys, point.server, point.end, True, target, not problem, problem
+                )
             )
-            dropped.update(extra)
-            games.append(Game(tuple(keys), point.server, point.end, True, target))
+            at = taken.stop
             set_games, sets_done = 0, sets_done + 1
             set_starts.append(len(games))
             start_known = True
@@ -896,7 +1079,7 @@ def build_structure(
             # Past six games with no score to say otherwise, the set may
             # have ended on any of them: from here its count is unknown.
             start_known = False
-    spans = _fit_entered(games, entered, scoring) if entered else None
+    spans, misfit = _fit_entered(games, entered, scoring, by_key) if entered else (None, "")
     used = spans is not None
     if entered and not used:
         wanted = ", ".join(
@@ -910,8 +1093,9 @@ def build_structure(
                 (),
                 f"UNDETERMINED - how the entered score ({wanted}) lines up with the games "
                 f"found: it needs sets of {[_span_games(one, scoring) for one in entered]} "
-                f"game(s) (a tiebreak counted as one), and the serving pattern gives {counts}. "
-                "A game was missed or an extra one found, or the score was entered wrongly. "
+                f"game(s) (a tiebreak counted as one), and the serving pattern gives {counts}: "
+                f"{misfit}. A game was missed or an extra one found, or the score was entered "
+                "wrongly. "
                 "The entered score was not used. What would resolve it: the game-by-game list "
                 "in review shows where a server served twice running or a game is short.",
             )
@@ -929,14 +1113,18 @@ def build_structure(
         ):
             unknown_ends = True
     if unknown_ends:
+        why, fix = "with no final score entered,", "entering the final score"
+        if entered:
+            why = "the entered score does not fit the games found (see above), and without it"
+            fix = "the game-by-game list in review, then the score entered again if it was wrong"
         findings.append(
             Finding(
                 SET_ENDS,
                 (),
-                "UNDETERMINED - where the sets end: with no final score entered, a set "
+                f"UNDETERMINED - where the sets end: {why} a set "
                 "that is not decided by a tiebreak has nothing in the serving pattern to "
                 "mark its end (that needs who won each game). Sets were split only at "
-                "tiebreaks. What would resolve it: entering the final score.",
+                f"tiebreaks. What would resolve it: {fix}.",
             )
         )
     for game in games:

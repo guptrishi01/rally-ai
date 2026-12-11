@@ -14,6 +14,7 @@ import pytest
 
 from scripts import train_stroke_model as train
 from tests.tracking.test_strokes import context, hit
+from tracking import benchmark
 from tracking import stroke_model as sm
 from tracking.config import StrokeModelConfig
 
@@ -75,6 +76,22 @@ def test_the_ridge_penalty_comes_from_the_grid():
     assert train.choose_l2(data.features[use], data.targets[use], 3) in train.L2_GRID
 
 
+TRAIN_SHA = "a" * 64
+
+
+def _train_run(tmp_path, checksum=TRAIN_SHA, split="train"):
+    """A work folder whose recording is registered in `split`; returns --labels-dir args."""
+    (tmp_path / "manifest.json").write_text(
+        json.dumps({"video_checksum": checksum, "plan": []}), encoding="utf-8"
+    )
+    bench = benchmark.BenchmarkConfig(labels_dir=tmp_path / "bench")
+    if checksum is not None:
+        benchmark.register_video(bench, checksum, split, "m")
+    else:  # the manifest exists; only the run's recording is unknown
+        benchmark.register_video(bench, "f" * 64, "test", "another")
+    return ["--labels-dir", str(tmp_path / "bench")]
+
+
 def test_main_writes_the_model_and_the_report_and_says_it_is_a_weak_reference(
     monkeypatch, tmp_path, capsys
 ):
@@ -94,7 +111,7 @@ def test_main_writes_the_model_and_the_report_and_says_it_is_a_weak_reference(
 
     code = train.main(
         [str(tmp_path), "--reference", "x.xlsx", "--clock-offset", "1.99", "--folds", "3",
-         "--out", str(out), "--report", str(report)]
+         "--out", str(out), "--report", str(report), *_train_run(tmp_path)]
     )
 
     printed = capsys.readouterr().out
@@ -104,6 +121,8 @@ def test_main_writes_the_model_and_the_report_and_says_it_is_a_weak_reference(
     assert "never accuracy" in saved["caveat"]
     model = sm.StrokeModel.from_dict(json.loads(out.read_text(encoding="utf-8")))
     assert model.meta["examples"] == 90
+    assert model.meta["recording_sha256"] == TRAIN_SHA and model.meta["split"] == "train"
+    assert saved["dataset"]["recording_sha256"] == TRAIN_SHA
 
 
 def test_main_refuses_too_few_paired_shots(monkeypatch, tmp_path):
@@ -117,7 +136,51 @@ def test_main_refuses_too_few_paired_shots(monkeypatch, tmp_path):
     )
 
     with pytest.raises(SystemExit, match="too few"):
-        train.main([str(tmp_path), "--reference", "x", "--clock-offset", "1.99", "--no-save"])
+        train.main(
+            [str(tmp_path), "--reference", "x", "--clock-offset", "1.99", "--no-save",
+             *_train_run(tmp_path)]
+        )
+
+
+@pytest.mark.parametrize(
+    ("checksum", "split", "message"),
+    [
+        ("b" * 64, "test", "held out for testing"),
+        ("b" * 64, "val", "a match never moves between splits"),
+        (None, None, "SHA-256 is not known"),
+    ],
+)
+def test_training_on_a_recording_not_registered_as_train_is_refused(
+    monkeypatch, tmp_path, capsys, checksum, split, message
+):
+    def never(work, config):
+        raise AssertionError("checkpoints must not be read before the split guard")
+
+    monkeypatch.setattr(train, "load_contexts", never)
+    labels_dir = _train_run(tmp_path, checksum, split)
+    code = train.main(
+        [str(tmp_path), "--reference", "x", "--clock-offset", "1.99", "--no-save", *labels_dir]
+    )
+    err = capsys.readouterr().err
+    assert code == 2 and "Stroke training" in err and message in err
+
+
+def test_an_unregistered_recording_or_no_manifest_is_refused(monkeypatch, tmp_path, capsys):
+    monkeypatch.setattr(train, "load_contexts", lambda work, config: pytest.fail("read"))
+    labels_dir = _train_run(tmp_path)
+    (tmp_path / "manifest.json").write_text(
+        json.dumps({"video_checksum": "c" * 64}), encoding="utf-8"
+    )
+    args = [str(tmp_path), "--reference", "x", "--clock-offset", "1.99"]
+    assert train.main([*args, *labels_dir]) == 2
+    assert "not in the split manifest" in capsys.readouterr().err
+    # No --labels-dir: the default folder has no manifest, which is a refusal.
+    assert train.main(args) == 2
+    assert "No split manifest" in capsys.readouterr().err
+    # A folder with no manifest.json at all has no recording to look up.
+    (tmp_path / "manifest.json").unlink()
+    assert train.main([*args, *labels_dir]) == 2
+    assert "SHA-256 is not known" in capsys.readouterr().err
 
 
 def test_a_folder_without_a_manifest_or_with_missing_chunks_is_refused(tmp_path):

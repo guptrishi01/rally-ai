@@ -139,6 +139,14 @@ def test_a_score_that_cannot_be_read_is_refused(text):
         rules.parse_score(text)
 
 
+def test_the_unreadable_score_message_says_your_games_first_like_the_forms():
+    with pytest.raises(ValueError) as caught:
+        rules.parse_score("six-four")
+
+    assert "your games first" in str(caught.value)
+    assert "host" not in str(caught.value)
+
+
 def test_an_entered_set_counts_its_games():
     assert EnteredSet(7, 6, 2).games == 13
 
@@ -711,3 +719,139 @@ def test_without_a_score_a_late_tiebreak_still_places_the_set_before_it():
 def test_scores_no_set_can_have_are_refused(text):
     with pytest.raises(ValueError):
         rules.parse_score(text)
+
+
+# --------------------------------------------------------------------------
+# 2026-12-10: a tiebreak read through a missed point and a missed change of
+# ends (the 2026-12-01 night match: 19 games in one "set" before this)
+# --------------------------------------------------------------------------
+
+
+def _tiebreak_as_tracked(first="A", first_end="near", length=14, missed=(), swap_from=None):
+    """A tiebreak's points as a tracker reports them.
+
+    Each point is served from the end the rules say. `missed` points are
+    left out; from point `swap_from` on, the tracker names each server the
+    other player (a change of ends it did not see).
+    """
+    runs = []
+    for number in range(1, length + 1):
+        if number in missed:
+            continue
+        server = rules.tiebreak_server(number, first)
+        changes = (number - 1) // 6
+        end = first_end
+        if (server == first) != (changes % 2 == 0):
+            end = "far" if first_end == "near" else "near"
+        named = rules.other(server) if swap_from and number >= swap_from else server
+        runs.append((named, [rules.serving_side(number - 1)], end))
+    return runs
+
+
+def test_a_tiebreak_point_the_tracker_missed_is_reported_not_added():
+    # Point 4 of the tiebreak was not found: points 1-3 and 5 still fit.
+    played = points(*twelve_games(), *_tiebreak_as_tracked(length=9, missed=(4,)), ("B", 4))
+    structure = rules.build_structure(played)
+    tiebreak = structure.games[12]
+    assert tiebreak.tiebreak and len(tiebreak.keys) == 8
+    assert not tiebreak.trusted and tiebreak.problem == "point 4 not found"
+    assert not structure.dropped
+    text = next(f.text for f in structure.findings if f.kind == rules.MISSING_POINT)
+    assert text.startswith("UNDETERMINED - tiebreak point 4: the points either side of")
+    assert "It is not added" in text
+    assert [g.server for g in structure.games[13:]] == ["B"]
+
+
+def test_a_tiebreak_missing_its_first_point_or_two_of_its_first_five_does_not_start_there():
+    starts_on_ad = points(*_tiebreak_as_tracked(length=9)[1:])
+    assert not rules._fits_tiebreak(starts_on_ad, 0)
+    two_missed = points(*_tiebreak_as_tracked(length=9, missed=(2, 4)))
+    assert not rules._fits_tiebreak(two_missed, 0)
+    one_missed = points(*_tiebreak_as_tracked(length=9, missed=(2,)))
+    assert rules._fits_tiebreak(one_missed, 0)
+
+
+def test_a_change_of_ends_missed_inside_a_tiebreak_is_read_through_and_said_so():
+    played = points(*twelve_games(), *_tiebreak_as_tracked(length=9, swap_from=7), ("B", 4))
+    structure = rules.build_structure(played)
+    tiebreak = structure.games[12]
+    assert tiebreak.tiebreak and len(tiebreak.keys) == 9
+    assert not tiebreak.trusted and tiebreak.problem == "players swapped from point 7"
+    assert not structure.servers and not structure.dropped  # nothing changed
+    text = next(
+        f.text for f in structure.findings if f.kind == rules.ENDS and "who is who" in f.text
+    )
+    assert "the tracker missed that change of ends" in text
+    assert "player A or player B" in text
+
+
+def test_a_wrong_server_where_ends_do_not_change_is_not_a_missed_change():
+    # Point 5 named the other player: not a point where ends change.
+    runs = _tiebreak_as_tracked(length=9)
+    runs[4] = (rules.other(runs[4][0]), runs[4][1], runs[4][2])
+    played = points(*twelve_games(), *runs, ("B", 4))
+    tiebreak = rules.build_structure(played).games[12]
+    assert len(tiebreak.keys) < 9 and tiebreak.trusted
+
+
+def test_the_night_match_tiebreak_is_found_and_the_entered_score_fits():
+    # Shaped on 2026-12-01: tiebreak points 4 and 10 not found, the change
+    # of ends after six points missed, and a stray before point 12. Before
+    # 2026-12-10 no tiebreak was read and all 20 games were one "set".
+    runs = _tiebreak_as_tracked(missed=(4, 10), swap_from=7)
+    stray = (runs[9][0], ["deuce"], runs[9][2])  # served before point 12, wrong side
+    runs.insert(9, stray)
+    played = points(*twelve_games(), *runs, *_games(7, first="B"))
+    structure = rules.build_structure(played, entered=rules.parse_score("7-6(6), 6-1"))
+    assert structure.entered_used
+    assert [(s.first, s.stop) for s in structure.sets] == [(0, 13), (13, 20)]
+    tiebreak = structure.games[12]
+    assert len(tiebreak.keys) == 12
+    assert tiebreak.problem == (
+        "point 4 not found; point 10 not found; players swapped from point 7"
+    )
+    assert len(structure.dropped) == 1
+    assert "it is not a tiebreak point" in next(iter(structure.dropped.values()))
+
+
+def test_a_misfitting_entered_score_says_where_it_stops_fitting():
+    cases = [
+        (points(*_games(9)), "6-4", "set 1 (6-4) needs 10 game(s) from game 1 on, and 9"),
+        (points(*_games(11)), "6-4", "1 game(s) from 1230s are left over"),
+        (
+            points(*twelve_games(), ("A", 4), ("B", 4)),
+            "7-6(5)",
+            "set 1 (7-6) ends in a tiebreak, and its last game, game 13 (from 1470s), is not",
+        ),
+    ]
+    for played, score, wanted in cases:
+        structure = rules.build_structure(played, entered=rules.parse_score(score))
+        text = next(f.text for f in structure.findings if f.kind == rules.ENTERED_SCORE)
+        assert wanted in text, (score, text)
+
+
+def test_a_deciding_tiebreak_where_the_score_has_a_set_says_so():
+    one_set = [*twelve_games(), *TIEBREAK_OF_NINE]
+    played = points(*one_set, *one_set, *TIEBREAK_OF_NINE, *_games(8))
+    structure = rules.build_structure(
+        played, ScoringConfig(match_tiebreak=True), rules.parse_score("7-6 6-7 6-3")
+    )
+    text = next(f.text for f in structure.findings if f.kind == rules.ENTERED_SCORE)
+    assert "a tiebreak was found as game 27 (from 3450s), before set 3 (6-3)'s 9 games" in text
+
+
+def test_set_ends_says_an_entered_score_was_set_aside_rather_than_missing():
+    played = points(*_games(16))
+    structure = rules.build_structure(played, entered=rules.parse_score("6-4"))
+    text = next(f.text for f in structure.findings if f.kind == rules.SET_ENDS)
+    assert "with no final score entered" not in text
+    assert "the entered score does not fit the games found" in text
+
+
+def test_a_missing_tiebreak_is_reported_once_however_many_strays_follow():
+    # Two single points between games at six-all used to report it three
+    # times (2026-12-01 at 3988s, 4018s and 4495s).
+    played = points(*twelve_games(), ("A", ["deuce"], "far"), ("B", ["ad"], "near"), ("A", 4))
+    structure = rules.build_structure(played, entered=rules.parse_score("7-6(5)"))
+    kinds = [f.kind for f in structure.findings]
+    assert kinds.count(rules.NOT_A_TIEBREAK) == 1

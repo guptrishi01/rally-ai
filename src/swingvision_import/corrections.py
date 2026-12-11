@@ -371,8 +371,25 @@ def _snapshot(point: PointRecord) -> dict:
     return data
 
 
-def _regenerate(rows: list[dict], host: str, number: int) -> PointRecord | None:
-    """The point reconstruction now derives from the corrected rows."""
+def _regenerate(rows: list[dict], host: str, number: int) -> PointRecord:
+    """The point reconstruction now derives from the corrected rows.
+
+    When the whole-match reconstruction does not stage this attempt as a
+    point of its own (it was folded or excluded there), the point is
+    rebuilt from its own shots alone.
+
+    Args:
+        rows: Every corrected shot row (`corrected_rows`).
+        host: The tracked player's display name.
+        number: The attempt number being corrected.
+
+    Returns:
+        The regenerated point. The caller (`correct_shots`) refuses any
+        correction that would leave the point with no live shot, and
+        `rows` are those same live shots, so `own` is never empty and
+        `reconstruct_point` (which returns None only for no shots) always
+        returns a point.
+    """
     shots = [RawShotRow(**row) for row in rows]
     result = reconstruct.reconstruct_all(shots, host, **TRACKER_RULES)
     for set_record in result.sets:
@@ -381,17 +398,17 @@ def _regenerate(rows: list[dict], host: str, number: int) -> PointRecord | None:
                 return point
     own = [shot for shot in shots if shot.point_number == number]
     rebuilt = reconstruct.reconstruct_point(number, own, host)
-    if rebuilt is None:  # pragma: no cover - a point is never left without shots
-        return None
     return reconstruct._to_point_record(rebuilt, 0, 0, False)
 
 
-def _fits_serve(point: PointRecord, pair: tuple[bool | None, str | None]) -> bool:
+def _fits_serve(point: PointRecord, pair: tuple[bool, str]) -> bool:
     """Whether a regenerated (winner, ending) obeys the confirmation rules.
 
     The same check a person's confirmation must pass (`review.check_outcome`):
     the pair agrees with itself and the ending can happen on the side of the
-    serve the point now has. An unknown pair fits trivially.
+    serve the point now has. Called only when a person stated how the last
+    shot landed, so the pair is never unknown: a stated (or added, "In" by
+    default) last result always names a winner and an ending.
 
     Args:
         point: The point, with its corrected serve facts already applied.
@@ -401,8 +418,6 @@ def _fits_serve(point: PointRecord, pair: tuple[bool | None, str | None]) -> boo
         True when the pair may be staged.
     """
     won, end_type = pair
-    if won is None or end_type is None:
-        return True
     try:
         review.check_outcome(point, end_type, won)
     except review.ConfirmationError:
@@ -572,8 +587,6 @@ def correct_shots(
 
     rows = corrected_rows(working)
     regenerated = _regenerate(rows, host, number)
-    if regenerated is None:  # pragma: no cover - guarded by the no-empty-point check above
-        raise CorrectionError(f"Point {number} could not be rebuilt from its shots.")
     memo = block["points"].setdefault(str(number), {"original": _snapshot(point)})
     live = [s for s in current_shots(working, number) if s.status != "deleted"]
     last = live[-1]

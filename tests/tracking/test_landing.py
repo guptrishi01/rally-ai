@@ -158,6 +158,25 @@ def test_a_hidden_far_landing_is_recovered_from_the_flight(camera, shot, value):
     assert record["court_xy"] and record["sigma_m"] and "samples" not in record
 
 
+def test_the_region_adds_the_seen_bounce_floor_to_the_refits_spread(camera):
+    # Measured 2026-12-10: the refits' spread alone held hidden seen bounces
+    # 0-44% of the time and could be a centimetre or two wide. The region is
+    # that spread plus the floor a seen bounce carries, in every direction.
+    times, positions, truth, _ = fly(launch(x=0.5, vx=-0.3, vy=22.0, vz=4.5))
+    seen_times, pixels = observe(camera, times, positions, truth[2] - 0.15)
+    estimate = landing.estimate_landing(
+        camera, seen_times, pixels, hit_pts=0.0, hitter_side=NEAR, feet=(0.5, -0.5), config=FAST
+    )
+    floor = landing.REGION_FLOOR_M**2
+    assert landing.REGION_FLOOR_M == 0.3
+    region, refits = np.array(estimate.covariance), np.array(estimate.refit_covariance)
+    assert region - refits == pytest.approx(np.eye(2) * floor)
+    assert min(estimate.sigma_m) >= landing.REGION_FLOOR_M
+    record = estimate.to_dict()
+    assert np.array(record["refit_covariance"]) == pytest.approx(refits, abs=1e-4)
+    assert landing.LandingEstimate(False, "no flight").to_dict()["refit_covariance"] is None
+
+
 def test_a_landing_next_to_the_line_is_unclear(camera):
     near_line = launch(x=0.0, vy=31.0, vz=4.5)  # comes down 0.1m inside the baseline
     times, positions, truth, _ = fly(near_line)
@@ -510,3 +529,130 @@ def test_without_estimates_assembly_is_unchanged():
     assert plain.export.shots[-1].result is None
     assert all(t.landing is None and "landing" not in t.to_dict() for t in plain.traces)
     assert TrackerConfig().landing == LandingConfig()
+
+
+# --------------------------------------------------------------------------
+# Edge cases of the camera and the fit
+# --------------------------------------------------------------------------
+
+
+def test_a_line_of_sight_parallel_to_the_plane_never_reaches_it():
+    # Rays here are (u, 1, v) for at_height's plane and (u, v, 1) for at_depth's.
+    origin = np.zeros(3)
+    upright = landing.Camera(
+        np.array([[1.0, 0, 0, 0], [0, 0, 1.0, 0], [0, 1.0, 0, 0]]), origin
+    )
+    assert upright.at_height((5.0, 0.0), 1.0) is None  # level with the camera
+    assert upright.at_height((5.0, 2.0), 1.0) == pytest.approx([2.5, 0.5, 1.0])
+    level = landing.Camera(np.hstack([np.eye(3), np.zeros((3, 1))]), origin)
+    assert level.at_depth((5.0, 0.0), 10.0) is None
+    assert level.at_depth((5.0, 2.0), 10.0) == pytest.approx([25.0, 10.0, 5.0])
+
+
+def test_an_abstention_has_no_spread():
+    abstained = landing.LandingEstimate(False, "no flight")
+    assert abstained.sigma_m is None
+    assert abstained.to_dict()["sigma_m"] is None
+
+
+def test_with_no_line_of_sight_to_start_from_the_prior_is_the_only_start():
+    blind = SimpleNamespace(at_height=lambda pixel, height: None)
+    prior = np.arange(10, dtype=float)
+    starts = landing._starts(
+        blind, np.array([0.1, 0.2, 0.3]), np.zeros((3, 2)), prior, [(np.zeros(3), 0.0)]
+    )
+    assert starts.tolist() == [prior.tolist()]
+
+
+def _groundstroke(camera):
+    shot = launch(vy=22.0, vz=4.5)
+    times, positions, truth, _ = fly(shot)
+    seen_times, pixels = observe(camera, times, positions, truth[2] - 0.15)
+    return shot, truth, seen_times, pixels
+
+
+def _estimate(camera, shot, times, pixels, **options):
+    settings = dict(hit_pts=0.0, hitter_side=NEAR, feet=(shot[0], shot[1]), config=FAST)
+    settings.update(options)
+    return landing.estimate_landing(camera, times, pixels, **settings)
+
+
+def test_the_ball_seen_at_the_hit_anchors_the_flight_and_is_not_counted_as_a_sighting(camera):
+    shot, truth, times, pixels = _groundstroke(camera)
+    at_hit, _ = camera.project(np.array([shot[:3]]))
+    estimate = _estimate(camera, shot, times, pixels, contact_pixel=at_hit[0])
+    assert estimate.ok, estimate.reason
+    assert estimate.observations == len(times)  # the contact pixel is a prior, not a sighting
+    assert np.hypot(*np.subtract(estimate.court_xy, truth[:2])) < 1.0
+
+
+def test_a_contact_pixel_nowhere_near_the_hitter_is_not_believed(camera):
+    shot, _, times, pixels = _groundstroke(camera)
+    # More than 3m from the hitter's feet at contact height: the start falls
+    # back to the feet, and a flight forced through that pixel fits nothing.
+    estimate = _estimate(camera, shot, times, pixels, contact_pixel=(100.0, 1000.0))
+    assert not estimate.ok and "no flight from the hit fits the track" in estimate.reason
+
+
+def test_an_uncertain_hit_seen_late_is_still_fitted(camera):
+    shot, truth, times, pixels = _groundstroke(camera)
+    late = times > 0.2  # first seen 0.2s after the reported hit, whose time is unsure
+    estimate = _estimate(camera, shot, times[late], pixels[late], time_sd=0.1)
+    assert estimate.ok, estimate.reason
+    assert abs(estimate.court_xy[1] - truth[1]) < 1.5
+
+
+def test_a_flight_seen_for_too_short_a_time_abstains(camera):
+    shot, _, times, pixels = _groundstroke(camera)
+    estimate = _estimate(camera, shot, np.linspace(0.02, 0.2, 10), pixels[:10])
+    assert not estimate.ok and estimate.reason == "the tracked flight is too short to fit"
+
+
+@pytest.mark.parametrize(
+    "good, reason",
+    [
+        (6, "only 6 tracked positions fit one flight from the hit"),
+        (12, "the part of the track that fits a flight is too short"),
+    ],
+)
+def test_a_flight_buried_in_junk_abstains_when_too_little_of_it_fits(camera, good, reason):
+    shot, _, times, pixels = _groundstroke(camera)
+    rng = np.random.default_rng(0)
+    junk_times = times[good - 1] + np.arange(1, 15) / 30
+    junk = np.column_stack([rng.uniform(100, 1800, 14), rng.uniform(100, 1000, 14)])
+    estimate = _estimate(
+        camera, shot, np.concatenate([times[:good], junk_times]), np.vstack([pixels[:good], junk])
+    )
+    assert not estimate.ok and estimate.reason == reason
+    assert estimate.observations == good
+
+
+def test_refits_that_cannot_match_their_own_track_make_it_abstain(camera):
+    shot, _, times, pixels = _groundstroke(camera)
+    # Jitter far beyond what a refit may miss by: no refit counts.
+    strict = LandingConfig(
+        samples=8, iterations=25, sample_iterations=5, pixel_sigma=4.0, max_rms_px=1.5
+    )
+    estimate = _estimate(camera, shot, times, pixels, config=strict)
+    assert not estimate.ok
+    assert estimate.reason == "only 0 of 8 refits of the flight matched the track"
+
+
+def test_a_fit_that_cannot_be_solved_stops_instead_of_failing(camera, monkeypatch):
+    shot, _, times, pixels = _groundstroke(camera)
+
+    def singular(*args, **kwargs):
+        raise np.linalg.LinAlgError("Singular matrix")
+
+    monkeypatch.setattr(landing.np.linalg, "solve", singular)
+    estimate = _estimate(camera, shot, times, pixels)
+    # No step is ever taken, so the unrefined starting guess is judged - and fails.
+    assert not estimate.ok and "fit one flight" in estimate.reason
+
+
+def test_no_landing_is_estimated_without_a_camera_above_the_court():
+    events = SimpleNamespace(ball=None, hits=[], shots=[_shot(10.0, NEAR)])
+    # An identity homography recovers no camera standing above the court.
+    below = SimpleNamespace(homography=np.diag([1.0, 1.0, 1.0]), image_size=WIDE)
+    assert landing.Camera.from_calibration(below) is None
+    assert landing.estimate_shots(events, below, FAST) == {}

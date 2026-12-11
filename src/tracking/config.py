@@ -47,6 +47,70 @@ class VideoConfig:
 
 
 @dataclass(frozen=True)
+class CameraBounds:
+    """Where a camera recording *this* court can be: behind its near baseline.
+
+    The tracker is built for a fixed camera behind one baseline, looking
+    down the court (`court.detect_court` says so when it abstains). Every
+    homography fixes a camera position (`court.camera_geometry`), so a court
+    placement can be checked against that: the lines of a neighbouring
+    court, seen through a fence, fit only with the camera far to that
+    court's side or far behind it - which is not where a camera recording
+    a match on it would be. These are physical limits, not tuned values:
+    on the four recordings measured (2026-08-21, 2026-08-18 parts 1 and 2,
+    2026-12-01) the camera sat 6.2-6.3 m behind the baseline, 0.0-0.8 m
+    from the centre line and 2.2-2.8 m up, yawed 0-3 degrees; the wrong
+    fits on 2026-08-18 part 2 put it 18 m and 31 m to the side, 57 m back,
+    or nowhere a real camera could be.
+
+    Attributes:
+        enabled: Check court placements against these limits. Off restores
+            the search's behaviour before the check existed.
+        min_setback_m: Closest the camera may be to the near baseline,
+            metres behind it (negative: standing on the court).
+        max_setback_m: Furthest behind the near baseline it may be. A
+            court's back run-off is about 6.4 m; this allows a stand far
+            behind the fence, not a court beyond another one.
+        max_lateral_m: Furthest from the centre line, sideways, it may be.
+            Half the doubles width (5.49 m) plus 1.5 m: a camera further
+            out is beside the court, not behind it - and a court whose
+            lines fit only from there is another court.
+        min_height_m: Lowest the lens may be above the court surface.
+        max_height_m: Highest it may be.
+        max_yaw_deg: Largest angle, either way, between the camera's view
+            and the court's long axis: it must look down the court.
+        min_baseline_share: Smallest share of the frame's width the near
+            singles baseline (8.23 m) may span, unclipped. The court being
+            played on is the picture's subject: from 6.3 m behind it with a
+            73-degree lens (all four recordings) it spans 0.86-0.9 of the
+            width; 0.4 still allows a main lens about 14 m back or an
+            ultra-wide about 7 m back. Measured wrong fits on 2026-08-18
+            part 2 spanned 0.07-0.26. Unlike the camera position, this is
+            read straight off the picture, so it holds even for a skewed
+            fit whose recovered camera is unreliable.
+        max_centre_offset: Furthest either baseline's centre mark may lie
+            from the frame's vertical midline, as a fraction of its width
+            (the near one may be below the frame, as from a high camera;
+            the far one must be inside it top to bottom). Players play
+            either side of the centre line and both must be in view, so a
+            camera recording this court has it near the middle: 0.00-0.09
+            on all four recordings. Wrong fits on 2026-08-18 part 2 put a
+            centre mark 0.24-0.79 of the width off the middle. Read off the
+            picture, like `min_baseline_share`.
+    """
+
+    enabled: bool = True
+    min_setback_m: float = -2.0
+    max_setback_m: float = 30.0
+    max_lateral_m: float = 7.0
+    min_height_m: float = 0.3
+    max_height_m: float = 12.0
+    max_yaw_deg: float = 45.0
+    min_baseline_share: float = 0.4
+    max_centre_offset: float = 0.3
+
+
+@dataclass(frozen=True)
 class CourtConfig:
     """Settings for finding the court's painted lines in a frame.
 
@@ -80,6 +144,13 @@ class CourtConfig:
             a sideline/centre-line candidate.
         max_transverse: Most baseline/service-line candidates searched.
         max_longitudinal: Most sideline/centre-line candidates searched.
+        vanishing_hypotheses: Most vanishing points the sideline candidates
+            are drawn from (`court.line_family_hypotheses`): the strongest,
+            then the strongest among the steep lines left over, and so on.
+            Trees, fences and a neighbouring court can outvote the court's
+            own sidelines for the first; each point is searched and the
+            placements compete on score as before. 1 restores searching
+            only the strongest.
         min_focal: Shortest focal length, as a fraction of image width, a
             candidate fit may imply (see `court.plausible_camera`).
         max_focal: Longest focal length it may imply.
@@ -130,6 +201,12 @@ class CourtConfig:
         keypoint_margin: How far outside the frame, as a fraction of its
             width/height, a line intersection may fall and still be used.
         templates: Court templates tried, in order.
+        camera: Where the camera may be for a placement to count at all
+            (`CameraBounds`). Placements that put it anywhere else are
+            dropped from the search before scoring, so they neither win
+            nor make the right court look ambiguous as a runner-up, and
+            the final fit is checked against them again
+            (`calibrate.calibrate_frame`).
     """
 
     line_reach: float = 0.006
@@ -145,6 +222,7 @@ class CourtConfig:
     vanishing_tolerance: float = 0.02
     max_transverse: int = 9
     max_longitudinal: int = 9
+    vanishing_hypotheses: int = 3
     min_focal: float = 0.3
     max_focal: float = 6.0
     max_axis_skew: float = 0.2
@@ -166,6 +244,7 @@ class CourtConfig:
     net_zone_pad: float = 0.001
     keypoint_margin: float = 0.35
     templates: tuple[str, ...] = ("doubles", "singles")
+    camera: CameraBounds = field(default_factory=CameraBounds)
 
 
 @dataclass(frozen=True)
@@ -716,6 +795,40 @@ class EventConfig:
         inferred_confidence: Confidence given to a result concluded from
             what happened next rather than seen.
         court: Lines shots are judged against: "singles" or "doubles".
+        toward_camera_needs_far: A seen kink (or junction) that sends the
+            ball down the picture from the near player, below the horizon,
+            is given no strength as their hit - it looks like a ball coming
+            toward the camera - *unless*, with this on, the ball is then
+            seen at the far end (a kink within the far player's reach, or a
+            bounce on the far half). Off restores the unconditional zero.
+            On the 2026-08-21 recording the zero discarded 9 of the 12
+            near-end shots missed as "not hard enough" (real returns,
+            serve+1 shots, a volley, rally balls) and 54 of 131 such
+            discards match-wide had strength 0. A bounce-like kink keeps
+            the zero either way. See `events._choose`.
+        toward_camera_far_seconds: ...seen at the far end within this many
+            seconds of the kink: long enough for a ball to cross to the
+            far player, short of the next point.
+        serve_replaces_appearance: A seen, serve-like kink refused as too
+            soon (under `rehit_seconds`) after a hit accepted for the same
+            player - usually an *appearance* - replaces that hit when the
+            kink opens play (`serve_quiet_seconds`): the earlier one was
+            likely the toss or a bounce before the serve. On the
+            2026-08-21 recording the too-soon rule rejected 6 of the 9
+            missed near first serves, 0.6-0.9s after such a hit (5 of the
+            6 an appearance, 1 a kink). See `events._serve_replaces` for
+            every condition. **Off by default** (owner, 2026-12-06):
+            restaged on four recordings it recovered no export serve on the
+            two full matches and also fired at the far end.
+        serve_quiet_seconds: The serve-like kink must follow at least this
+            long with no other hit (`SegmentConfig.serve_quiet_seconds`
+            reads serves the same way).
+        serve_behind_m: The server's feet must be no further inside their
+            baseline than this (`StrokeConfig.serve_behind_m`).
+        serve_replace_after_seconds: The serve-like kink must come at
+            least this long after the hit it replaces: toss to contact took
+            0.6-0.9s in every measured case, while a wobble in a real
+            serve's own flight comes within a few tenths of a second.
     """
 
     fit_seconds: float = 0.17
@@ -762,6 +875,12 @@ class EventConfig:
     min_speed_seconds: float = 0.1
     inferred_confidence: float = 0.5
     court: str = "singles"
+    toward_camera_needs_far: bool = True
+    toward_camera_far_seconds: float = 2.5
+    serve_replaces_appearance: bool = False
+    serve_quiet_seconds: float = 4.0
+    serve_behind_m: float = 0.6
+    serve_replace_after_seconds: float = 0.4
 
 
 @dataclass(frozen=True)
@@ -1046,12 +1165,28 @@ class EndsConfig:
         candidate_grace_seconds: An arrangement judged up to this long
             after a break ended is evidence about that break (it settles
             a few seconds into the next point).
+        first_change_margin: Before the tracker has recorded any change
+            of ends, nobody has been seen at the other end, so "they
+            changed" can only be scored against how each person looked
+            at the *other* end, while "they stayed" is scored at the same
+            end (`SwapCandidate.same_end` False). By the similarities
+            measured in `players` (same person across ends 0.33-0.45,
+            same end 0.61-0.70, the other person 0.17-0.32) a real change
+            judged that way scores a margin of about 0.0 to +0.28 and no
+            change about -0.3 or less, so the tracker's own 0.15 misses
+            many first changes. Such an arrangement - tracks not seen to
+            stay, after a break long enough to change ends - is taken
+            for the first change when its margin is over this: 0.0, the
+            "changed" reading winning despite its handicap. Logged on the
+            four recordings: first changes +0.02, +0.05, +0.10, +0.55;
+            arrangements that were not changes -0.24 to -0.76.
     """
 
     min_run_points: int = 8
     min_changeover_seconds: float = 30.0
     lean_margin: float = 0.10
     candidate_grace_seconds: float = 20.0
+    first_change_margin: float = 0.0
 
 
 @dataclass(frozen=True)
@@ -1289,6 +1424,17 @@ class RetrainingConfig:
             (0.67) is flagged; the bench measured a clear loss at 540p.
         min_fps_ratio: Footage whose nominal frame rate is below this
             share of the reference's is flagged (30 against 60 fps is).
+        min_crispness_ratio: Footage whose median frame-to-frame
+            crispness (`conditions.crispness`) is below this share of the
+            reference's median is flagged as smeared. A judgement between
+            measurements (2026-12-10, reference median 1.39): eight 300 s
+            stretches of the four real recordings (day and night) had run
+            medians 1.16-1.62 (0.83-1.17 of it), the bench's CRF 38 clips
+            1.09-1.13 (0.78-0.81), its three-frame blend 0.45 (0.32).
+        crispness_bursts: Bursts of consecutive frames crispness is
+            measured on, spread evenly over the tracked range at staging
+            (so a re-stage measures it too). 0 measures nothing.
+        crispness_burst_seconds: Length of each burst.
     """
 
     reference_path: Path | None = field(
@@ -1307,6 +1453,9 @@ class RetrainingConfig:
     max_abstention: float = 0.6
     min_height_ratio: float = 0.75
     min_fps_ratio: float = 0.75
+    min_crispness_ratio: float = 0.6
+    crispness_bursts: int = 16
+    crispness_burst_seconds: float = 1.0
 
 
 @dataclass(frozen=True)
@@ -1381,6 +1530,29 @@ class PipelineConfig:
         check_drift: Re-calibrate at the start of every chunk and note
             any chunk where the court has moved in the picture.
         drift_warn_px: Movement, in pixels, above which that note is made.
+        drift_probe_seconds: At staging, the court is also looked for
+            inside every chunk this often and at its end (`tracking.drift`),
+            so a camera that moves mid-chunk - or in a run shorter than
+            one chunk - is noticed. Warn-only: it changes no tracked value
+            and is not part of the settings fingerprint, so a re-stage of
+            older checkpoints is checked too. None turns it off.
+        drift_probe_span_seconds: Seconds of video one look's frames are
+            spread over.
+        drift_probe_frames: Frames per look, blended by median.
+        drift_screen_px: A look whose calibration in use lies further than
+            this (mean px, `calibrate.line_alignment_px`) from the painted
+            lines is calibrated afresh to measure how far the court moved;
+            nearer, it is taken as steady without that cost. Measured on
+            the reference recording (2026-12-10): a calibration on its own
+            frames reads 0.1-0.4 px; moved 6 px diagonally 1.9 px, but
+            moved 6 px sideways only 0.9 px and 10 px sideways 1.5 px
+            (few painted lines run across a sideways shift). At 1.0 a
+            sideways slide under about 7 px can pass unmeasured.
+        drift_rise_px: Past the screen, a look must also read this much
+            worse than the same calibration on the chunk's opening frames
+            before the court is calibrated afresh - so a recording whose
+            lines always read high (2026-08-18 part 1: 2.5-3.5 px) is not
+            taken for one that moved.
         recalibrate: Adopt a chunk's re-calibration when the court has
             moved and the new calibration lies closer to the painted lines
             (see `pipeline.TrackerPipeline._chunk_calibration`).
@@ -1389,6 +1561,16 @@ class PipelineConfig:
             noise: two re-calibrations 20s apart on the real recording
             differed by 0.7-3.4px (median 1.9px, 9 pairs), while the camera
             itself crept 5-6.5px over the match.
+        max_recalibrate_jump: Movement from the calibration in use, as a
+            fraction of the image diagonal, above which a re-calibration is
+            not taken for the camera creeping but for a different court
+            placement, and is refused however well it lines up - line
+            alignment is measured only on the part of a court inside the
+            frame, so a small, wrong court in a corner can score as well
+            as the right one. 0.05 is 110 px at 1080p: creep measured on
+            the real recordings was 5-12 px between chunks, and the wrong
+            jumps on 2026-08-18 part 2 were 567-1553 px. A refused jump is
+            named in an UNDETERMINED note. None never refuses on distance.
         alignment_frames: Frames, from the middle of the chunk, the two
             calibrations are compared on (blended by median).
         decode_hole_frames: A run of at least this many frames that the
@@ -1396,6 +1578,26 @@ class PipelineConfig:
             as a hole in the footage.
         calibrate_at: Where in the run the court is calibrated from,
             seconds after its start.
+        calibrate_retry_seconds: When the court calibration abstains at
+            `calibrate_at` (or is not yet confirmed, see
+            `calibration_confirmations`), it is tried again this many
+            seconds later, in order, before the run gives up - a player
+            or a passer-by in front of a line, or a camera still being
+            settled, at the very start is common (on the 2026-12-01 recording it abstained at
+            0s and succeeded from 10s). A moment whose sampled stretch
+            (`CalibrationConfig.median_span_seconds`) would run past the
+            run's end is not tried. Empty means no retries. Not part of
+            the settings fingerprint; the moment used is the run's
+            `calibration_source` ("auto@<seconds>").
+        calibration_confirmations: How many of those moments must find the
+            same court placement (within `max_recalibrate_jump`) before
+            the run's calibration is trusted; the earliest is used. A
+            chance fit to fences, trees or another court is rarely found
+            twice in the same place; the court being played on is. When the
+            moments run out first, the placement found most often is used
+            with an UNDETERMINED note. 1 trusts the first calibration, as
+            before. Not part of the settings fingerprint (the moment used
+            is the run's `calibration_source`).
         discard_pad_seconds: A discarded kink this close to a point is
             listed with it in the staged match (`pipeline.discards_block`).
         max_staged_discards: Most discarded kinks listed there.
@@ -1418,11 +1620,19 @@ class PipelineConfig:
     keep_checkpoints: bool = True
     check_drift: bool = True
     drift_warn_px: float = 6.0
+    drift_probe_seconds: float | None = 75.0
+    drift_probe_span_seconds: float = 3.0
+    drift_probe_frames: int = 3
+    drift_screen_px: float = 1.0
+    drift_rise_px: float = 0.5
     recalibrate: bool = True
     recalibrate_px: float = 4.0
+    max_recalibrate_jump: float | None = 0.05
     alignment_frames: int = 5
     decode_hole_frames: int = 3
     calibrate_at: float = 0.0
+    calibrate_retry_seconds: tuple[float, ...] = (10.0, 20.0, 40.0, 80.0)
+    calibration_confirmations: int = 2
     discard_pad_seconds: float = 1.0
     max_staged_discards: int = 500
     save_candidates: bool = True

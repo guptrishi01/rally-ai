@@ -308,3 +308,53 @@ def test_validate_metadata_keeps_the_footage_fields():
 
     assert cleaned["player_appearance"] == "grey shirt"
     assert cleaned["footage_rally_count"] == 123
+
+
+# --- Windows replace race (R5-S4) -----------------------------------------
+
+
+def test_record_saves_and_reads_survive_concurrent_readers(store):
+    """The phone polls its record while chunks are being recorded.
+
+    On Windows a replace is refused while a reader has the file open, and
+    an open is refused mid-replace; both used to surface (a chunk record
+    left unsaved, or a poll answered as an unknown submission).
+    """
+    import threading
+    import time
+
+    submission, _ = store.create(_METADATA, "key-race")
+    stop = threading.Event()
+    counts = {"write_errors": 0, "read_errors": 0, "reads": 0}
+    guard = threading.Lock()
+
+    def reader() -> None:
+        while not stop.is_set():
+            try:
+                ok = store.get(submission.submission_id) is not None
+            except Exception:  # every failure counts
+                ok = False
+            with guard:
+                counts["reads"] += 1
+                counts["read_errors"] += 0 if ok else 1
+            time.sleep(0.001)
+
+    threads = [threading.Thread(target=reader) for _ in range(2)]
+    for thread in threads:
+        thread.start()
+    try:
+        for _ in range(200):
+            try:
+                with store._lock:
+                    store._save(submission)
+            except OSError:
+                counts["write_errors"] += 1
+    finally:
+        stop.set()
+        for thread in threads:
+            thread.join()
+
+    assert counts["reads"] > 0
+    assert counts["write_errors"] == 0
+    assert counts["read_errors"] == 0
+    assert store.get(submission.submission_id) is not None

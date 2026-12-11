@@ -31,7 +31,15 @@ its labeller was not sure of; scoring reports those apart.
 Matches, not frames, are split between train / val / test
 (`assign_split`, a manifest beside the label files): adjacent frames leak,
 so a match's labels all live in one split, and a test-split match's labels
-are refused for training (`ball_training_rows`).
+are refused for training (`ball_training_rows`). Training uses take a
+split only from the manifest, by the recording's SHA-256
+(`check_export_split`, `check_label_file_split`, `check_recording_split`),
+and fail closed.
+
+A label file is bound to its recording, not to its name: staged names
+collide (2026-08-18 part 1 and part 2), so `label_path` gives a match whose
+plain name another recording's file holds a file keyed by its own video's
+SHA-256, and `open_labels` refuses a file that names another recording.
 
 The label file's schema is `LABEL_FORMAT` version `LABEL_VERSION`; see
 `new_label_file` for its shape. Times are on the video's own clock (PTS,
@@ -67,6 +75,17 @@ LABEL_VERSION = 1
 MANIFEST_FORMAT = "rally-ai-benchmark-manifest"
 SPLITS = ("train", "val", "test")
 VISIBILITIES = ("visible", "not_visible")
+# Optional finer state of a ball label (added without a version bump: older
+# files simply lack it, and older readers ignore it). Each tier implies one
+# `visibility`: a partly hidden ball still has a position; a hidden one is
+# there but cannot be placed (behind a player or the net tape); "absent"
+# means no ball in play in the frame.
+VISIBILITY_TIERS = {
+    "visible": "visible",
+    "partly_hidden": "visible",
+    "hidden": "not_visible",
+    "absent": "not_visible",
+}
 EVENT_KINDS = ("hit", "bounce", "net")
 NOT_REAL_AS = ("none", "bounce", "hit", "net")
 SIDES = ("host", "guest")
@@ -761,17 +780,141 @@ def match_key(record) -> str:
     return Path(name).stem
 
 
+def record_checksum(record) -> str | None:
+    """The SHA-256 of the recording a staged match was tracked from, if it has one.
+
+    Args:
+        record: The staged match.
+
+    Returns:
+        The video's SHA-256, or None when the record carries no valid one.
+    """
+    video = (getattr(record, "tracking", None) or {}).get("video") or {}
+    checksum = video.get("checksum")
+    return checksum if is_sha256(checksum) else None
+
+
+def label_recording(data: Mapping) -> str | None:
+    """The SHA-256 of the recording a label file says it labels.
+
+    Args:
+        data: A parsed label file.
+
+    Returns:
+        Its `match.video.sha256`, or None when it names no valid one (an
+        older or hand-made file).
+    """
+    match = data.get("match") if isinstance(data.get("match"), Mapping) else {}
+    video = match.get("video") if isinstance(match.get("video"), Mapping) else {}
+    checksum = video.get("sha256")
+    return checksum if is_sha256(checksum) else None
+
+
+def _file_recording(path: Path) -> str | None:
+    """The recording a label file on disk names; None when unreadable or unnamed."""
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError):
+        return None
+    return label_recording(data) if isinstance(data, Mapping) else None
+
+
 def label_path(config: BenchmarkConfig, record) -> Path:
-    """Where a match's label file lives.
+    """Where a match's label file lives - bound to its recording, not only its name.
+
+    Staged-file stems collide (08-18 part 1, a train recording, and part 2,
+    a test recording, stage under the same name), so the plain
+    `<match key>.labels.json` is this match's file only when it is free or
+    names this match's recording. When it already belongs to another
+    recording, this match's file is `<match key>.<sha256[:12]>.labels.json`,
+    keyed by its own video's SHA-256; once that file exists it is always
+    the one used. A plain file that names no recording, or cannot be read,
+    is still returned: `open_labels` then refuses it or says it is
+    unverified, never silently. A record with no SHA-256 gets the plain
+    name, which `open_labels` likewise reports as unverified.
 
     Args:
         config: The benchmark settings.
         record: The staged match.
 
     Returns:
-        `<labels_dir>/<match key>.labels.json`.
+        The label file's path.
     """
-    return Path(config.labels_dir) / f"{match_key(record)}.labels.json"
+    folder = Path(config.labels_dir)
+    plain = folder / f"{match_key(record)}.labels.json"
+    checksum = record_checksum(record)
+    if checksum is None:
+        return plain
+    keyed = folder / f"{match_key(record)}.{checksum[:12]}.labels.json"
+    if keyed.exists() or (plain.exists() and _file_recording(plain) not in (None, checksum)):
+        return keyed
+    return plain
+
+
+def check_label_file_for(data: Mapping, record, *, name: str = "The label file") -> str | None:
+    """Refuses a label file that labels another recording than this match's.
+
+    For labelling and scoring. A file and a match that both name a
+    recording must name the same one. When either names none, the file
+    is allowed - for labelling and scoring only - and a note says so;
+    training uses refuse such a file (`check_label_file_split`).
+
+    Args:
+        data: The label file.
+        record: The staged match it is opened for.
+        name: How to call the file in messages.
+
+    Returns:
+        None when the recording is confirmed, else a note saying why it
+        could not be.
+
+    Raises:
+        LabelFileError: When the file names another recording.
+    """
+    labelled = label_recording(data)
+    own = record_checksum(record)
+    if labelled is not None and own is not None:
+        if labelled != own:
+            match = data.get("match") if isinstance(data.get("match"), Mapping) else {}
+            raise LabelFileError(
+                f"{name} labels another recording ({labelled[:16]}..., "
+                f"{match.get('key')!r}) than this match's ({own[:16]}..., "
+                f"{match_key(record)!r}); staged names collide, so it was not opened."
+            )
+        return None
+    if labelled is None:
+        return (
+            f"{name} does not say which recording it labels (no match.video.sha256; an older "
+            "file), so it is opened by its name only: fine for labelling and scoring, but it "
+            "is refused for training."
+        )
+    return (
+        f"This match carries no SHA-256 of its video, so it cannot be checked that {name} "
+        f"(for recording {labelled[:16]}...) is about the same recording; opened by its name "
+        "only."
+    )
+
+
+def open_labels(config: BenchmarkConfig, record) -> tuple[Path, dict | None, str | None]:
+    """A match's label file, checked to be about the match's own recording.
+
+    Args:
+        config: The benchmark settings.
+        record: The staged match.
+
+    Returns:
+        `(path, label file or None when there is none yet, note or None)`
+        - the note from `check_label_file_for` when the recording could not
+        be confirmed.
+
+    Raises:
+        LabelFileError: When the file is invalid or labels another recording.
+    """
+    path = label_path(config, record)
+    if not path.exists():
+        return path, None, None
+    data = load_labels(path)
+    return path, data, check_label_file_for(data, record, name=path.name)
 
 
 def new_label_file(
@@ -955,6 +1098,14 @@ def _check_ball(label: Mapping) -> None:
     if label["visibility"] == "visible":
         _number(label.get("x"), "A visible ball's x")
         _number(label.get("y"), "A visible ball's y")
+    tier = label.get("visibility_tier")
+    if tier is not None:
+        if tier not in VISIBILITY_TIERS:
+            raise LabelFileError(f"visibility_tier must be one of {tuple(VISIBILITY_TIERS)}.")
+        if VISIBILITY_TIERS[tier] != label["visibility"]:
+            raise LabelFileError(
+                f"visibility_tier {tier!r} needs visibility {VISIBILITY_TIERS[tier]!r}."
+            )
 
 
 def _check_event(label: Mapping) -> None:
@@ -971,6 +1122,8 @@ def _check_event(label: Mapping) -> None:
         raise LabelFileError(f"An event's stroke must be one of {STROKES} or null.")
     if label.get("result") not in (None, *RESULTS):
         raise LabelFileError(f"An event's result must be one of {RESULTS} or null.")
+    if label.get("end") not in (None, "near", "far"):
+        raise LabelFileError("An event's end must be 'near', 'far' or null.")
 
 
 def _check_point(label: Mapping) -> None:
@@ -999,6 +1152,22 @@ def _sample(data: Mapping, sample_id: str, kinds: Sequence[str]) -> dict:
     raise LabelFileError(f"No sample {sample_id!r} in this label file.")
 
 
+def is_hidden(label: Mapping) -> bool:
+    """Whether a ball label says the ball is there but cannot be seen.
+
+    Such a label (tier "hidden") is neither a position nor a no-ball frame:
+    training exports must not make it a negative, and scoring must not
+    count a tracker ball on it as a false ball.
+
+    Args:
+        label: A ball label.
+
+    Returns:
+        True when the label is not visible and its tier is "hidden".
+    """
+    return label.get("visibility") != "visible" and label.get("visibility_tier") == "hidden"
+
+
 def _ball_changed(label: Mapping, before: Mapping | None, tolerance_px: float = 3.0) -> bool:
     """Whether a ball label differs from the tracker's prefill."""
     if before is None or before.get("state") in (None, "none"):
@@ -1021,6 +1190,7 @@ def set_ball_label(
     uncertain: bool = False,
     by: str,
     at: str | None = None,
+    visibility_tier: str | None = None,
 ) -> dict:
     """Records (or replaces) the label for one ball frame.
 
@@ -1036,9 +1206,13 @@ def set_ball_label(
         uncertain: The labeller was not sure.
         by: Who labelled it.
         at: ISO time; now when omitted.
+        visibility_tier: Optional finer state (`VISIBILITY_TIERS`), which
+            must agree with `visibility`; stored as None when not given.
 
     Returns:
-        The label.
+        The label. Its `pts`/`frame` are the frame actually shown when
+        saved, so a label on a frame the labeller stepped to is told apart
+        from one on the sampled frame by comparing with the sample's.
 
     Raises:
         LabelFileError: For an unknown sample or a malformed label.
@@ -1053,6 +1227,7 @@ def set_ball_label(
         "pts": float(pts if pts is not None else sample["pts"]),
         "frame": frame if frame is not None else sample.get("frame"),
         "visibility": visibility,
+        "visibility_tier": visibility_tier,
         "x": None if visibility != "visible" else round(float(x), 2),
         "y": None if visibility != "visible" else round(float(y), 2),
         "end": view.image_end(x, y) if visibility == "visible" else None,
@@ -1158,6 +1333,8 @@ def set_window_labels(
             "by": by,
             "at": stamp,
         }
+        if event.get("end") is not None:  # optional: the court end it happened at
+            label["end"] = event["end"]
         _check_event(label)
         label["changed"] = _event_changed(label, before, tolerance)
         saved_events.append(label)
@@ -1358,7 +1535,12 @@ def manifest_path(config: BenchmarkConfig) -> Path:
 
 
 def read_manifest(config: BenchmarkConfig) -> dict:
-    """Reads the split manifest, or an empty one.
+    """Reads the split manifest, or an empty one when there is none yet.
+
+    An absent manifest reads as empty on purpose: the labelling tool and
+    `assign_split` start one. A training export never uses this reading -
+    it goes through `check_export_split`, which refuses an absent
+    manifest (`require_manifest`).
 
     Args:
         config: The benchmark settings.
@@ -1368,7 +1550,8 @@ def read_manifest(config: BenchmarkConfig) -> dict:
         "match", "label_file"}}}`.
 
     Raises:
-        LabelFileError: If the file exists but is not a manifest.
+        LabelFileError: If the file exists but cannot be read, is not JSON,
+            or is not a manifest.
     """
     path = manifest_path(config)
     if not path.exists():
@@ -1377,10 +1560,51 @@ def read_manifest(config: BenchmarkConfig) -> dict:
             "rule": "One split per whole match (never per frame): adjacent frames leak.",
             "matches": {},
         }
-    data = json.loads(path.read_text(encoding="utf-8"))
-    if data.get("format") != MANIFEST_FORMAT:
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError) as error:
+        raise LabelFileError(
+            f"The split manifest {path} could not be read ({error}); fix or restore it."
+        ) from error
+    if not isinstance(data, dict) or data.get("format") != MANIFEST_FORMAT:
         raise LabelFileError(f"{path.name} is not a benchmark split manifest.")
+    if not isinstance(data.get("matches"), dict):
+        raise LabelFileError(f"The split manifest {path} has no 'matches' object.")
     return data
+
+
+def _register_hint(config: BenchmarkConfig, split: str) -> str:
+    """How to register a recording's split, for a refusal message."""
+    return (
+        f"Register the recording deliberately first: python scripts/register_split.py "
+        f"<video> --split {split} --name <label> --labels-dir \"{config.labels_dir}\" "
+        "(a test recording is never registered as train). Nothing was exported."
+    )
+
+
+def require_manifest(config: BenchmarkConfig, split: str) -> dict:
+    """The split manifest, for a training export: absent means refuse.
+
+    Args:
+        config: The benchmark settings.
+        split: The split being exported (named in the message).
+
+    Returns:
+        The manifest.
+
+    Raises:
+        LabelFileError: If there is no manifest, or it is unreadable or
+            malformed. Never an empty one: "no manifest" must not read as
+            "no match is held out".
+    """
+    path = manifest_path(config)
+    if not path.is_file():
+        raise LabelFileError(
+            f"No split manifest at {path}, so it cannot be checked that this recording is not "
+            "held out for testing. Point --labels-dir at the folder that holds the real "
+            "splits.json. " + _register_hint(config, split)
+        )
+    return read_manifest(config)
 
 
 def _write_manifest(config: BenchmarkConfig, manifest: Mapping) -> Path:
@@ -1462,17 +1686,58 @@ def lookup_split(
     return found[0]
 
 
+def export_checksum(record, checksum: str | None = None) -> str:
+    """The one SHA-256 identifying the recording a training export reads.
+
+    Args:
+        record: The staged match.
+        checksum: The video's SHA-256 when the caller hashed it.
+
+    Returns:
+        The SHA-256.
+
+    Raises:
+        LabelFileError: When none is known, or the record and the caller
+            name two different recordings.
+    """
+    video = (getattr(record, "tracking", None) or {}).get("video") or {}
+    known = {value for value in (video.get("checksum"), checksum) if is_sha256(value)}
+    if len(known) > 1:
+        raise LabelFileError(
+            f"The staged record and the video name two different recordings "
+            f"({', '.join(sorted(v[:16] + '...' for v in known))}); nothing was exported."
+        )
+    if not known:
+        raise LabelFileError(
+            f"{match_key(record)} carries no SHA-256 of its video and the video could not be "
+            "hashed, so which recording it is cannot be checked against the split manifest; "
+            "give the recording with --video. Nothing was exported."
+        )
+    return known.pop()
+
+
 def check_export_split(
     config: BenchmarkConfig, record, requested: str, *, checksum: str | None = None
-) -> str | None:
-    """Refuses to export a match for a split other than the one it is recorded in.
+) -> str:
+    """Refuses a training export unless the recording is registered in that split.
+
+    It fails closed. The export goes ahead only when the split manifest
+    exists and reads, the recording's video SHA-256 is known, that SHA-256
+    is listed in the manifest, and it is listed in the split asked for.
+    Everything else is a refusal: no manifest (which must never read as
+    "nothing is held out"), an unreadable one, a recording not listed, a
+    recording listed only by its staged file's name (names collide: 08-18
+    part 2's labels share part 1's stem), and a name this recording shares
+    with another recording's entry.
 
     Above all, a match recorded as **test** is never exported for train or
     val - not its human labels, not its corrections, and not the tracker's
     pseudo-labels from its footage, which are held-out frames all the
     same. A match recorded in train or val is likewise exported only for
-    that split (a match never moves between splits). There is no override
-    here: releasing a test match for training would be a separate,
+    that split (a match never moves between splits). Nothing here records
+    anything: registering a recording is a deliberate act
+    (`register_video`, `scripts/register_split.py`), and there is no
+    override - releasing a test match for training would be a separate,
     explicit decision by the owner, made in the manifest itself.
 
     Args:
@@ -1482,32 +1747,205 @@ def check_export_split(
         checksum: The video's SHA-256 when the record has none.
 
     Returns:
-        The recorded split, or None when the match is not recorded yet.
+        The recorded split (always `requested`).
 
     Raises:
-        LabelFileError: For an unknown split, a contradiction with the
-            manifest, or a conflicting manifest.
+        LabelFileError: For an unknown split, a missing or malformed
+            manifest, an unidentified or unregistered recording, an
+            ambiguous name, a contradiction with the manifest, or a
+            conflicting manifest.
     """
     if requested not in SPLITS:
         raise LabelFileError(f"split must be one of {SPLITS}, not {requested!r}.")
+    matches = require_manifest(config, requested)["matches"]
+    # Looked up under every key first (record's checksum, the caller's,
+    # the staged name), so a test match gets the test-set refusal even
+    # when it cannot be identified by SHA-256.
     found = lookup_split(config, record, checksum=checksum)
-    if found is None:
-        return None
+    if found is not None and found[1].get("split") == "test" and requested != "test":
+        _refuse_split(record, found, requested)
+    sha = export_checksum(record, checksum)
+    if sha not in matches:
+        if found is not None:
+            raise LabelFileError(
+                f"Recording {sha[:16]}... is in the split manifest {manifest_path(config)} "
+                f"only by its staged file's name ({found[0]!r}), and names are not unique. "
+                + _register_hint(config, found[1].get("split") or requested)
+            )
+        raise LabelFileError(
+            f"Recording {sha[:16]}... ({match_key(record)}) is not in the split manifest "
+            f"{manifest_path(config)}, so it is not known to be outside the test set. "
+            + _register_hint(config, requested)
+        )
+    key = match_key(record)
+    label_file = label_path(config, record).name
+    others = [
+        (other, entry)
+        for other, entry in matches.items()
+        if other != sha
+        and is_sha256(other)
+        and isinstance(entry, Mapping)
+        and (entry.get("match") == key or entry.get("label_file") == label_file)
+    ]
+    if others:
+        where = ", ".join(
+            f"{other[:16]}... ({entry.get('split')}, {entry.get('match')!r})"
+            for other, entry in others
+        )
+        raise LabelFileError(
+            f"The name {key!r} is ambiguous: the split manifest {manifest_path(config)} also "
+            f"gives it to another recording ({where}). Rename the staged file or fix the "
+            "manifest by hand; nothing was exported."
+        )
+    found = (sha, matches[sha])
+    if found[1].get("split") != requested:
+        _refuse_split(record, found, requested)
+    return requested
+
+
+def _refuse_split(record, found: tuple[str, Mapping], requested: str) -> None:
+    """Raises the refusal for a recording recorded in another split.
+
+    Args:
+        record: The staged match.
+        found: `(key, entry)` from the manifest.
+        requested: The split asked for.
+
+    Raises:
+        LabelFileError: Always.
+    """
     key, entry = found
     recorded = entry.get("split")
-    if recorded != requested:
-        why = (
-            "its footage is held out for testing, and exporting any of it - human labels, "
-            "corrections or tracker pseudo-labels - for training leaks the test set"
-            if recorded == "test"
+    why = (
+        "its footage is held out for testing, and exporting any of it - human labels, "
+        "corrections or tracker pseudo-labels - for training leaks the test set"
+        if recorded == "test"
+        else "a match never moves between splits"
+    )
+    raise LabelFileError(
+        f"Match {entry.get('match') or match_key(record)!r} (split manifest key "
+        f"{key[:16]}...) is recorded in the {recorded} split, so it cannot be exported "
+        f"for {requested}: {why}."
+    )
+
+
+def check_label_file_recording(data: Mapping, checksum: str | None) -> None:
+    """Refuses a label file that is not about the recording being exported.
+
+    Label files are named after a staged file's stem, and stems collide
+    (08-18 part 2's blind labels carry part 1's stem), so the file's own
+    record of its video's SHA-256 is what says whose labels they are.
+
+    Args:
+        data: The label file.
+        checksum: The exported recording's SHA-256.
+
+    Raises:
+        LabelFileError: When the file names no SHA-256, names another
+            recording, or the exported recording's SHA-256 is unknown.
+    """
+    if not is_sha256(checksum):
+        raise LabelFileError(
+            "The exported recording has no SHA-256, so a label file cannot be matched to it; "
+            "nothing was exported."
+        )
+    match = data.get("match") if isinstance(data.get("match"), Mapping) else {}
+    video = match.get("video") if isinstance(match.get("video"), Mapping) else {}
+    labelled = video.get("sha256")
+    if not is_sha256(labelled):
+        raise LabelFileError(
+            "The label file does not say which recording it labels (no match.video.sha256), "
+            "so it cannot be shown to belong to this one; nothing was exported."
+        )
+    if labelled != checksum:
+        raise LabelFileError(
+            f"The label file is for another recording ({labelled[:16]}..., "
+            f"{match.get('key')!r}), not this one ({checksum[:16]}...); nothing was exported."
+        )
+
+
+def check_label_file_split(config: BenchmarkConfig, data: Mapping, requested: str) -> str:
+    """Refuses a label file for training unless its recording is registered in that split.
+
+    The label file's own `split` field and its name are not trusted: the
+    split comes from the manifest, looked up by the SHA-256 of the
+    recording the file says it labels. A file that names no recording (an
+    older one) is refused here, though the labelling tool still opens it.
+
+    Args:
+        config: The benchmark settings (the manifest's folder).
+        data: The label file.
+        requested: The split being exported or trained.
+
+    Returns:
+        The recording's SHA-256.
+
+    Raises:
+        LabelFileError: For an unknown split, a missing or malformed
+            manifest, a file naming no recording, a recording not
+            registered, or one registered in another split.
+    """
+    sha = label_recording(data)
+    if sha is None:
+        raise LabelFileError(
+            "The label file does not say which recording it labels (no match.video.sha256), "
+            "so its split cannot be looked up in the manifest; it is never used for training. "
+            "Nothing was exported."
+        )
+    check_recording_split(config, sha, requested, what="The label file")
+    return sha
+
+
+def check_recording_split(
+    config: BenchmarkConfig, checksum: str | None, requested: str, *, what: str
+) -> dict:
+    """Refuses a training input unless its recording is registered in that split.
+
+    For inputs that are not a staged match (a tracking run's checkpoint
+    folder, say): the recording is known only by its SHA-256, which must
+    be a key of the manifest, in the split asked for. Fails closed like
+    `check_export_split`.
+
+    Args:
+        config: The benchmark settings (the manifest's folder).
+        checksum: The recording's SHA-256, or None when it is unknown.
+        requested: The split being trained or exported.
+        what: What is being refused, for the message (e.g. "Stroke training").
+
+    Returns:
+        The recording's manifest entry.
+
+    Raises:
+        LabelFileError: For an unknown split, a missing or malformed
+            manifest, an unknown or unregistered recording, or one
+            registered in another split.
+    """
+    if requested not in SPLITS:
+        raise LabelFileError(f"split must be one of {SPLITS}, not {requested!r}.")
+    matches = require_manifest(config, requested)["matches"]
+    if not is_sha256(checksum):
+        raise LabelFileError(
+            f"{what}: the recording's SHA-256 is not known, so it cannot be checked against "
+            f"the split manifest {manifest_path(config)}; refused."
+        )
+    entry = matches.get(checksum)
+    if not isinstance(entry, Mapping):
+        raise LabelFileError(
+            f"{what}: recording {checksum[:16]}... is not in the split manifest "
+            f"{manifest_path(config)}, so it is not known to be outside the test set. "
+            + _register_hint(config, requested).replace("Nothing was exported.", "Refused.")
+        )
+    if entry.get("split") != requested:
+        reason = (
+            "it is held out for testing, and training on it leaks the test set"
+            if entry.get("split") == "test"
             else "a match never moves between splits"
         )
         raise LabelFileError(
-            f"Match {entry.get('match') or match_key(record)!r} (split manifest key "
-            f"{key[:16]}...) is recorded in the {recorded} split, so it cannot be exported "
-            f"for {requested}: {why}."
+            f"{what}: recording {checksum[:16]}... ({entry.get('match')!r}) is in the "
+            f"{entry.get('split')} split, not {requested}: {reason}. Refused."
         )
-    return recorded
+    return dict(entry)
 
 
 def assign_split(
@@ -1690,8 +2128,11 @@ def ball_training_rows(data: Mapping, record, *, split: str) -> list[dataset.Lab
     clip of the tracked point it falls in (the same clip names as
     `dataset.clips_from_record`, so `dataset.apply_corrections` replaces
     the tracker's row for that frame), or a clip of its own. A "not
-    visible" label is a real negative (visibility 0). Uncertain labels are
-    left out of training.
+    visible" label is a real negative (visibility 0) - unless its tier is
+    "hidden" (the ball is there but cannot be placed): that one is
+    visibility -1, nothing known, so an occluded ball never teaches a model
+    that the ball is absent, while still replacing the tracker's own row
+    for the frame. Uncertain labels are left out of training.
 
     Args:
         data: The label file.
@@ -1731,7 +2172,7 @@ def ball_training_rows(data: Mapping, record, *, split: str) -> list[dataset.Lab
                 frame=int(label["frame"]),
                 pts=pts,
                 file=f"frames/{name}/{int(label['frame']):07d}.jpg",
-                visibility=1 if visible else 0,
+                visibility=1 if visible else (-1 if is_hidden(label) else 0),
                 x=label["x"] if visible else None,
                 y=label["y"] if visible else None,
                 label_source=dataset.HUMAN,
@@ -1764,7 +2205,9 @@ def tracknet_csv(data: Mapping, *, include_uncertain: bool = False) -> str:
     Columns `Frame,Visibility,X,Y` (visibility 1 seen, 0 a person said not
     in the frame; X/Y full-frame pixels, empty when not visible), one row
     per labelled frame in frame order. Only labels with a frame number are
-    written.
+    written. A ball labelled hidden (tier "hidden": there, but cannot be
+    placed) is left out, since the format has no "unknown" and 0 would
+    mark an occluded ball as absent.
 
     Args:
         data: The label file.
@@ -1777,7 +2220,9 @@ def tracknet_csv(data: Mapping, *, include_uncertain: bool = False) -> str:
     labels = [
         b
         for b in data["ball"]
-        if b.get("frame") is not None and (include_uncertain or not b.get("uncertain"))
+        if b.get("frame") is not None
+        and not is_hidden(b)
+        and (include_uncertain or not b.get("uncertain"))
     ]
     for label in sorted(labels, key=lambda b: int(b["frame"])):
         if label["visibility"] == "visible":

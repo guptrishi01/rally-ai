@@ -48,6 +48,12 @@ camera is recovered from the homography (`camera_from_homography`), the tape
 is projected (`net_tape_zone`), and its pixels are barred from being read as
 a painted line. A line also must not look far thicker than paint would.
 
+That assumption is also checked, not only stated: every candidate placement
+fixes where the camera would have to be (`camera_geometry`), and one that
+puts it beside the court or far behind it (`CameraBounds`) is dropped before
+scoring. A neighbouring court seen through a fence fits only from such a
+place, so it can neither win nor pass as a rival of the right court.
+
 This assumes the camera stands **behind one baseline looking down the
 court**, roughly upright: baselines within about 12 degrees of horizontal,
 sidelines converging upward. A side-on or overhead view is not supported and
@@ -60,12 +66,12 @@ import itertools
 import logging
 import math
 from collections.abc import Iterable
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 
 import cv2
 import numpy as np
 
-from .config import CourtConfig
+from .config import CameraBounds, CourtConfig
 
 logger = logging.getLogger(__name__)
 
@@ -84,6 +90,23 @@ _FAR_SERVICE_Y = NET_Y_M + SERVICE_LINE_FROM_NET_M
 
 TRANSVERSE = "transverse"
 LONGITUDINAL = "longitudinal"
+
+BESIDE_OR_FAR_BEHIND = (
+    "The lines found fit a court only from a camera beside it or far behind it, "
+    "not from behind its near baseline - most likely another court's lines, seen "
+    "past this one. The camera must stand behind a baseline of the court being "
+    "played on, looking down it."
+)
+"""`detect_court`'s reason when every fit implies a camera outside `CameraBounds`."""
+
+NOT_BEHIND_THIS_COURT = "The court found is not one the camera stands behind: "
+"""How `camera_problem` begins when it names the camera position a fit implies."""
+
+WRONG_COURT_TAIL = (
+    " Another court's lines seen past this one, or other straight edges, were fitted "
+    "instead of this court's."
+)
+"""How `camera_problem` ends: the tracker's reading, for a camera known to be in place."""
 
 Point = tuple[float, float]
 
@@ -709,6 +732,54 @@ def classify_lines(
     )
 
 
+def line_family_hypotheses(
+    lines: list[ImageLine], image_size: tuple[int, int], config: CourtConfig | None = None
+) -> list[LineFamilies]:
+    """Sorts image lines into families once per plausible vanishing point.
+
+    `classify_lines` keeps only the point most steep lines pass through.
+    In a frame with another court, a fence and trees beside the one being
+    played on, that point can belong to the clutter: on 2026-08-18 part 2
+    every one of the nine strongest "sidelines" it kept was a tree edge or
+    a line of the court next door, so the search could only place the
+    court on the wrong lines. Here, after each point is found its lines
+    are set aside and the next is looked for among the rest, up to
+    `CourtConfig.vanishing_hypotheses` points; each gives its own families
+    and the search tries them all.
+
+    Args:
+        lines: Lines from `merge_segments`.
+        image_size: (width, height) of the frame.
+        config: Detection settings.
+
+    Returns:
+        The families per point, the strongest point first - the first is
+        exactly `classify_lines`'s. Empty when no point was found.
+    """
+    config = config or CourtConfig()
+    flat = [ln for ln in lines if abs(ln.angle_deg) <= config.transverse_max_angle_deg]
+    remaining = [ln for ln in lines if abs(ln.angle_deg) > config.transverse_max_angle_deg]
+    tolerance = config.vanishing_tolerance * math.hypot(*image_size)
+    found_all = []
+    while len(found_all) < max(1, config.vanishing_hypotheses):
+        found = _vanishing_point(remaining, tolerance)
+        if found is None:
+            break
+        point, inliers = found
+        longitudinal = [remaining[k] for k in inliers]
+        transverse = [ln for ln in flat if min(ln.start[1], ln.end[1]) > point[1]]
+        found_all.append(
+            LineFamilies(
+                tuple(transverse[: config.max_transverse]),
+                tuple(longitudinal[: config.max_longitudinal]),
+                point,
+            )
+        )
+        used = set(inliers)
+        remaining = [ln for k, ln in enumerate(remaining) if k not in used]
+    return found_all
+
+
 # --------------------------------------------------------------------------
 # Naming the lines: the candidate-homography search
 # --------------------------------------------------------------------------
@@ -1059,6 +1130,228 @@ def camera_from_homography(
     return intrinsics @ pose
 
 
+def camera_geometry(
+    homographies: np.ndarray, image_size: tuple[int, int]
+) -> tuple[np.ndarray, np.ndarray]:
+    """Where each homography's camera stands, and which way it looks.
+
+    The vectorised counterpart of `camera_from_homography` (and of
+    `setup_check.recover_pose`, which reads the same pose from one
+    homography): square pixels, principal point at the image centre.
+
+    Args:
+        homographies: (N, 3, 3) court-to-image matrices, any sign or scale.
+        image_size: (width, height) of the frame.
+
+    Returns:
+        (centres, yaw): (N, 3) camera positions in court metres (x right,
+        y down the court - so a camera behind the near baseline has y < 0 -
+        z up), and (N,) degrees the view points right (+) or left (-) of
+        straight down the court. Both are nan where no real camera above
+        the court fits.
+    """
+    width, height = image_size
+    matrices = np.array(homographies, dtype=float).reshape(-1, 3, 3)
+    flip = matrices[:, 2] @ np.array([0.0, NET_Y_M, 1.0]) < 0
+    matrices[flip] *= -1
+    centred = matrices.copy()
+    centred[:, 0, :] -= (width / 2) * centred[:, 2, :]
+    centred[:, 1, :] -= (height / 2) * centred[:, 2, :]
+    one, two, three = centred[:, :, 0], centred[:, :, 1], centred[:, :, 2]
+    cross = one[:, 0] * two[:, 0] + one[:, 1] * two[:, 1]
+    cross_depth = one[:, 2] * two[:, 2]
+    size = (one[:, 0] ** 2 + one[:, 1] ** 2) - (two[:, 0] ** 2 + two[:, 1] ** 2)
+    size_depth = one[:, 2] ** 2 - two[:, 2] ** 2
+    with np.errstate(divide="ignore", invalid="ignore"):
+        focal = np.sqrt(
+            -(cross * cross_depth + size * size_depth) / (cross_depth**2 + size_depth**2)
+        )
+        undo = np.stack([1 / focal, 1 / focal, np.ones_like(focal)], axis=1)
+        first, second, shift = one * undo, two * undo, three * undo
+        first_length = np.linalg.norm(first, axis=1, keepdims=True)
+        second_length = np.linalg.norm(second, axis=1, keepdims=True)
+        scale = 2.0 / (first_length + second_length)
+        first, second = first / first_length, second / second_length
+    third = np.cross(first, second)
+    rotation = np.stack([first, second, third], axis=2)  # columns: court axes in camera
+    centres = np.full((len(matrices), 3), np.nan)
+    yaw = np.full(len(matrices), np.nan)
+    usable = np.isfinite(rotation).all(axis=(1, 2)) & np.isfinite(scale * shift).all(axis=1)
+    usable &= np.abs(np.linalg.det(np.where(usable[:, None, None], rotation, np.eye(3)))) > 1e-9
+    if usable.any():
+        found = -np.linalg.solve(rotation[usable], (scale * shift)[usable][..., None])[..., 0]
+        # The viewing direction in court axes is the third row of the nearest
+        # true rotation (as `setup_check.recover_pose` takes it).
+        left, _, right = np.linalg.svd(rotation[usable])
+        forward = (left @ right)[:, 2, :]
+        above = found[:, 2] > 0
+        index = np.flatnonzero(usable)[above]
+        centres[index] = found[above]
+        yaw[index] = np.degrees(np.arctan2(forward[above, 0], forward[above, 1]))
+    return centres, yaw
+
+
+def _baseline_share(homographies: np.ndarray, image_size: tuple[int, int]) -> np.ndarray:
+    """How much of the frame's width the near singles baseline spans, unclipped.
+
+    Returns:
+        (N,) ratios; inf where the baseline cannot be projected.
+    """
+    ends = _project_many(homographies, np.array([[-_HALF_SINGLES, 0.0], [_HALF_SINGLES, 0.0]]))
+    length = np.linalg.norm(ends[:, 1] - ends[:, 0], axis=-1)
+    return np.where(np.isfinite(length), length / image_size[0], np.inf)
+
+
+def _centre_offsets(
+    homographies: np.ndarray, image_size: tuple[int, int]
+) -> tuple[np.ndarray, np.ndarray]:
+    """Where the two baselines' centre marks fall, relative to the frame.
+
+    Returns:
+        (sideways, inside): (N,) the larger distance of either mark from
+        the frame's vertical midline, as a fraction of its width (inf
+        where a mark cannot be projected; the near one counts even when
+        it is below the frame, where a high camera puts it); and (N,)
+        whether the far mark is within the frame's height - the far end
+        has to be in view for the far player to be.
+    """
+    width, height = image_size
+    marks = _project_many(homographies, np.array([[0.0, 0.0], [0.0, COURT_LENGTH_M]]))
+    marks = np.where(np.isfinite(marks), marks, np.inf)
+    sideways = (np.abs(marks[..., 0] - width / 2) / width).max(axis=1)
+    inside = (marks[:, 1, 1] >= 0) & (marks[:, 1, 1] <= height)
+    return sideways, inside
+
+
+def _camera_checks(
+    homographies: np.ndarray, image_size: tuple[int, int], bounds: CameraBounds
+) -> dict[str, np.ndarray]:
+    """Each `CameraBounds` limit, per placement: True where it holds."""
+    centres, yaw = camera_geometry(homographies, image_size)
+    setback = -centres[:, 1]
+    sideways, inside = _centre_offsets(homographies, image_size)
+    with np.errstate(invalid="ignore"):
+        return {
+            "camera": np.isfinite(yaw),
+            "setback": (setback >= bounds.min_setback_m) & (setback <= bounds.max_setback_m),
+            "lateral": np.abs(centres[:, 0]) <= bounds.max_lateral_m,
+            "height": (centres[:, 2] >= bounds.min_height_m)
+            & (centres[:, 2] <= bounds.max_height_m),
+            "yaw": np.abs(yaw) <= bounds.max_yaw_deg,
+            "share": _baseline_share(homographies, image_size) >= bounds.min_baseline_share,
+            "centre": (sideways <= bounds.max_centre_offset) & inside,
+        }
+
+
+def camera_fits(
+    homographies: np.ndarray, image_size: tuple[int, int], bounds: CameraBounds | None = None
+) -> np.ndarray:
+    """Tells which court placements a camera behind this court could see.
+
+    Args:
+        homographies: (N, 3, 3) court-to-image matrices.
+        image_size: (width, height) of the frame.
+        bounds: Where the camera may be; `CameraBounds()` when omitted.
+
+    Returns:
+        (N,) boolean array: True where the camera the placement implies is
+        within `bounds` and the court sits in and fills the picture as one
+        filmed from there does (always True when the check is turned off).
+    """
+    bounds = bounds or CameraBounds()
+    matrices = np.asarray(homographies, dtype=float).reshape(-1, 3, 3)
+    if not bounds.enabled:
+        return np.ones(len(matrices), dtype=bool)
+    return np.logical_and.reduce(list(_camera_checks(matrices, image_size, bounds).values()))
+
+
+def camera_problem(
+    homography: np.ndarray, image_size: tuple[int, int], bounds: CameraBounds | None = None
+) -> str | None:
+    """Says, in words, why a court placement cannot be the court filmed.
+
+    Args:
+        homography: 3x3 court-to-image matrix.
+        image_size: (width, height) of the frame.
+        bounds: Where the camera may be; `CameraBounds()` when omitted.
+
+    Returns:
+        None when the placement passes `camera_fits` (or the check is off);
+        otherwise what is wrong, naming the camera position it implies.
+    """
+    bounds = bounds or CameraBounds()
+    matrix = np.asarray(homography, dtype=float).reshape(1, 3, 3)
+    if not bounds.enabled:
+        return None
+    found = _camera_checks(matrix, image_size, bounds)
+    checks = {name: bool(held[0]) for name, held in found.items()}
+    if all(checks.values()):
+        return None
+    if not checks["camera"]:
+        return "The court found cannot be seen by any real camera above it." + WRONG_COURT_TAIL
+    centres, yaw = camera_geometry(matrix, image_size)
+    lateral, back, up = float(centres[0, 0]), float(-centres[0, 1]), float(centres[0, 2])
+    share = float(_baseline_share(matrix, image_size)[0])
+    wrong = []
+    if not checks["centre"]:
+        sideways = float(_centre_offsets(matrix, image_size)[0][0])
+        wrong.append(
+            f"its centre line is not in the middle of the picture (a centre mark lies "
+            f"{sideways:.0%} of the width from the middle, at most "
+            f"{bounds.max_centre_offset:.0%}, or the far one is above or below the frame)"
+        )
+    if not checks["share"]:
+        wrong.append(
+            f"its near baseline spans only {share:.0%} of the picture's width (a court filmed "
+            f"from behind its baseline spans at least {bounds.min_baseline_share:.0%})"
+        )
+    if not checks["lateral"]:
+        wrong.append(
+            f"the camera would be {abs(lateral):.1f} m {'right' if lateral > 0 else 'left'} of "
+            f"its centre line (at most {bounds.max_lateral_m:.1f} m)"
+        )
+    if not checks["setback"]:
+        wrong.append(
+            f"the camera would be {back:.1f} m behind its near baseline ({bounds.min_setback_m:.0f}"
+            f" to {bounds.max_setback_m:.0f} m)"
+        )
+    if not checks["height"]:
+        wrong.append(
+            f"the camera would be {up:.1f} m up ({bounds.min_height_m:.1f} to "
+            f"{bounds.max_height_m:.0f} m)"
+        )
+    if not checks["yaw"]:
+        wrong.append(
+            f"the camera would look {abs(float(yaw[0])):.0f} degrees off its length (at most "
+            f"{bounds.max_yaw_deg:.0f})"
+        )
+    return NOT_BEHIND_THIS_COURT + "; ".join(wrong) + "." + WRONG_COURT_TAIL
+
+
+def outside_camera_bounds(reason: str | None) -> bool:
+    """Tells whether an abstention says the camera is not behind the court's baseline.
+
+    Both `detect_court` (no fit at all from behind the baseline) and
+    `camera_problem` (the chosen fit implies a camera elsewhere) word this
+    for the tracker, whose camera is already in place, so they blame
+    another court's lines. A caller checking a camera that is still being
+    placed - the pre-match check - uses this to say the likelier thing: the
+    phone itself is beside the court or far behind it.
+
+    Args:
+        reason: An abstention reason, or None.
+
+    Returns:
+        True when the reason is one of those two; False otherwise, including
+        for a camera no real lens could be (that is a wrong fit, not a place).
+    """
+    if reason is None:
+        return False
+    return reason == BESIDE_OR_FAR_BEHIND or (
+        reason.startswith(NOT_BEHIND_THIS_COURT) and reason.endswith(WRONG_COURT_TAIL)
+    )
+
+
 def net_tape_zone(
     homography: np.ndarray, image_size: tuple[int, int], pad: float
 ) -> np.ndarray | None:
@@ -1119,14 +1412,29 @@ def _best_fit(
     template: CourtTemplate,
     hit: np.ndarray,
     config: CourtConfig,
-) -> _Fit | None:
-    """Searches one template's candidate homographies for the best-supported."""
+) -> tuple[_Fit | None, int]:
+    """Searches one template's candidate homographies for the best-supported.
+
+    Only placements a real camera could produce (`plausible_camera`) from
+    behind this court's near baseline (`camera_fits`, `CourtConfig.camera`)
+    are scored, so another court's lines can neither win nor count as the
+    runner-up that makes the right court look ambiguous.
+
+    Returns:
+        (the winner, or None; how many otherwise-plausible placements were
+        dropped for putting the camera somewhere it cannot be).
+    """
     height, width = hit.shape[1:]
     candidates = _candidates(families, template, (width, height))
     if len(candidates):
         candidates = candidates[plausible_camera(candidates, (width, height), config)]
+    elsewhere = 0
+    if len(candidates):
+        behind = camera_fits(candidates, (width, height), config.camera)
+        elsewhere = int((~behind).sum())
+        candidates = candidates[behind]
     if not len(candidates):
-        return None
+        return None, elsewhere
     samples, kinds = _template_samples(template, config.samples_per_line)
     scores = np.empty(len(candidates))
     supports = np.empty(len(candidates))
@@ -1142,7 +1450,7 @@ def _best_fit(
         )
     winner = int(np.argmax(scores))
     if not np.isfinite(scores[winner]) or scores[winner] <= 0:
-        return None
+        return None, elsewhere
     # Two fits are "different" when they disagree about where the court is
     # *inside the frame*; a corner far outside it is extrapolation.
     marks = np.array(list(template.keypoints.values()))
@@ -1154,13 +1462,42 @@ def _best_fit(
     moved = np.linalg.norm(placed - placed[winner], axis=-1).max(axis=-1)
     different = (moved > config.distinct_fit * math.hypot(width, height)) & np.isfinite(scores)
     runner_up = float(scores[different].max()) if different.any() else 0.0
-    return _Fit(
+    fit = _Fit(
         homography=candidates[winner],
         template=template,
         score=float(scores[winner]),
         support=float(supports[winner]),
         runner_up=max(0.0, runner_up) / float(scores[winner]),
     )
+    return fit, elsewhere
+
+
+def _rival_share(
+    fit: _Fit, rivals: list[_Fit], image_size: tuple[int, int], config: CourtConfig
+) -> float:
+    """The best score of a *different* placement from another line hypothesis.
+
+    Judged the way `_best_fit` judges its own runner-up: different means
+    some in-frame keypoint of the winner moves by more than
+    `CourtConfig.distinct_fit` of the diagonal.
+
+    Returns:
+        That score as a share of the winner's; 0 when there is none.
+    """
+    width, height = image_size
+    marks = np.array(list(fit.template.keypoints.values()))
+    here = project(fit.homography, marks)
+    seen = (here[:, 0] >= 0) & (here[:, 0] < width) & (here[:, 1] >= 0) & (here[:, 1] < height)
+    marks = marks[seen] if seen.sum() >= 4 else np.array(fit.template.corners)
+    here = project(fit.homography, marks)
+    best = 0.0
+    for other in rivals:
+        there = np.nan_to_num(project(other.homography, marks), nan=1e9, posinf=1e9, neginf=-1e9)
+        if np.linalg.norm(there - here, axis=1).max() > config.distinct_fit * math.hypot(
+            width, height
+        ):
+            best = max(best, other.score / fit.score)
+    return best
 
 
 # --------------------------------------------------------------------------
@@ -1420,16 +1757,25 @@ def detect_court(frame: np.ndarray, config: CourtConfig | None = None) -> CourtD
             size,
         )
     hit = evidence_maps(segments, size, config)
-    fits = [
-        fit
-        for fit in (
-            _best_fit(families, court_template(kind), hit, config) for kind in config.templates
-        )
-        if fit is not None
+    hypotheses = [
+        found
+        for found in line_family_hypotheses(lines, size, config)
+        if len(found.longitudinal) >= 2 and len(found.transverse) >= 2
+    ] or [families]
+    searched = [
+        (_best_fit(found, court_template(kind), hit, config), number)
+        for number, found in enumerate(hypotheses)
+        for kind in config.templates
     ]
+    fits = [(fit, number) for (fit, _), number in searched if fit is not None]
+    searched = [result for result, _ in searched]
     if not fits:
+        if any(elsewhere for _, elsewhere in searched):
+            return CourtDetection(BESIDE_OR_FAR_BEHIND, size)
         return CourtDetection("The lines found do not fit a tennis court in any arrangement.", size)
-    fit = max(fits, key=lambda item: item.score)
+    fit, number = max(fits, key=lambda item: item[0].score)
+    rivals = [other for other, at in fits if at != number]
+    fit = replace(fit, runner_up=max(fit.runner_up, _rival_share(fit, rivals, size, config)))
     logger.info(
         "Court search: %s template, support %.2f, runner-up %.2f",
         fit.template.kind,

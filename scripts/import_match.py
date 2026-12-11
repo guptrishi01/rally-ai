@@ -18,6 +18,12 @@ which merges them into one continuous reconstruction for a match whose
 recording was cut and resumed as separate files. --suggest additionally
 runs Claude-assisted review suggestions on the staged points; it spends
 real API money, so it's opt-in via this flag rather than always running.
+
+Exit status: 0 when the match is staged; 2 when an export does not exist or
+cannot be read, the score cannot be read, the parts of a multi-part match
+do not belong together (e.g. different tracked players), or staging would
+overwrite a reviewed or already-loaded match - each reported as one plain
+sentence, never a traceback.
 """
 
 from __future__ import annotations
@@ -32,9 +38,18 @@ sys.path.insert(0, str(_REPO_ROOT))
 
 from logging_config import configure_logging  # noqa: E402
 from scripts.client import get_anthropic_client  # noqa: E402
+from swingvision_import.parse import UnreadableExportError  # noqa: E402
 from swingvision_import.pipeline import SwingVisionImportPipeline  # noqa: E402
 from swingvision_import.records import parse_footage_rally_count  # noqa: E402
-from swingvision_import.review import load_pending, unresolved_flags  # noqa: E402
+from swingvision_import.review import (  # noqa: E402
+    ReviewInProgressError,
+    load_pending,
+    unresolved_flags,
+)
+from tracking.rules import parse_score  # noqa: E402
+
+#: Exit status for input the import cannot use (a bad file, score or re-stage).
+EXIT_INPUT_ERROR = 2
 
 
 def _parse_first_server(values: list[str] | None) -> dict[int, str] | None:
@@ -84,8 +99,52 @@ def _rally_count(value: str) -> int:
     return count
 
 
-def main() -> None:
-    """Parses CLI args, runs ingest (and optionally suggest), and reports flags."""
+def _missing_file_problem(paths: list[Path]) -> str | None:
+    """Checks that every export named on the command line is a file.
+
+    A typo in a file name is the likeliest mistake here, and without this
+    check the spreadsheet library's own error surfaces as a traceback.
+
+    Args:
+        paths: The export paths as given.
+
+    Returns:
+        A plain sentence naming the first path that is not an existing
+        file, or None when all of them are.
+    """
+    for path in paths:
+        if not path.is_file():
+            return f"{path}: no such file - check the name and folder."
+    return None
+
+
+def _score_problem(score: str | None) -> str | None:
+    """Checks --score before any file is read.
+
+    Args:
+        score: The raw --score value, or None.
+
+    Returns:
+        A plain sentence saying what is wrong, or None when the score is
+        absent or readable.
+    """
+    try:
+        parse_score(score)
+    except ValueError as exc:
+        return f"Final score: {exc}"
+    return None
+
+
+def main(argv: list[str] | None = None) -> int:
+    """Parses CLI args, runs ingest (and optionally suggest), and reports flags.
+
+    Args:
+        argv: Arguments without the program name; None reads sys.argv.
+
+    Returns:
+        The exit status: 0 when staged, EXIT_INPUT_ERROR when the export,
+        the score or the re-stage was refused (one sentence on stderr).
+    """
     parser = argparse.ArgumentParser(
         description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter
     )
@@ -132,7 +191,12 @@ def main() -> None:
         action="store_true",
         help="Also run Claude-assisted review suggestions (spends real API money).",
     )
-    args = parser.parse_args()
+    args = parser.parse_args(argv)
+
+    problem = _missing_file_problem(args.xlsx_paths) or _score_problem(args.score)
+    if problem is not None:
+        print(problem, file=sys.stderr)
+        return EXIT_INPUT_ERROR
 
     configure_logging()
 
@@ -148,10 +212,23 @@ def main() -> None:
     for name in ("player_appearance", "footage_rally_count"):
         if getattr(args, name) is not None:
             ingest_kwargs[name] = getattr(args, name)
-    if len(args.xlsx_paths) == 1:
-        json_path = pipeline.ingest(args.xlsx_paths[0], **ingest_kwargs)
-    else:
-        json_path = pipeline.ingest_multi_part(args.xlsx_paths, **ingest_kwargs)
+    try:
+        if len(args.xlsx_paths) == 1:
+            json_path = pipeline.ingest(args.xlsx_paths[0], **ingest_kwargs)
+        else:
+            try:
+                json_path = pipeline.ingest_multi_part(args.xlsx_paths, **ingest_kwargs)
+            except (UnreadableExportError, ReviewInProgressError):
+                raise
+            except ValueError as exc:
+                # ingest_multi_part's own refusals: the parts disagree on the
+                # tracked player's host name, one has a Pro Points sheet, or
+                # one has no Settings sheet. Each is about the files given.
+                print(f"These files can't be staged as one match: {exc}", file=sys.stderr)
+                return EXIT_INPUT_ERROR
+    except (UnreadableExportError, ReviewInProgressError) as exc:
+        print(str(exc), file=sys.stderr)
+        return EXIT_INPUT_ERROR
     print(f"Staged: {json_path}")
 
     if args.suggest:
@@ -164,7 +241,8 @@ def main() -> None:
     print(f"{len(flags)} point(s) still need review before this match can be finalized.")
     for note in record.import_notes:
         print(f"NOTE: {note}")
+    return 0
 
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())

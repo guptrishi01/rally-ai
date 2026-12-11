@@ -164,6 +164,14 @@ def test_a_label_that_contradicts_the_winner_is_flagged_for_a_person():
     assert point.needs_review is True
 
 
+def test_an_error_label_on_a_point_the_host_won_is_the_opponents_and_flagged():
+    # "Unforced Error" on a point the host won is the opponent's error: on the
+    # tracked side the nearest name is a winner, and a person decides.
+    point = _one("host", "host", "Unforced Error")
+
+    assert (point.point_won, point.point_end_type, point.needs_review) == (True, "winner", True)
+
+
 def test_a_server_token_that_is_not_host_or_guest_is_refused():
     with pytest.raises(ValueError, match="server"):
         _one("Rishi", "host", "Winner")

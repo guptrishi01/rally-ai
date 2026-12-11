@@ -13,10 +13,12 @@ from __future__ import annotations
 import hashlib
 import io
 import json
+import types
 import zipfile
 
 import pytest
 
+import webapp.integrity as integrity
 from webapp.integrity import (
     UploadIntegrityError,
     VerifiedUpload,
@@ -317,9 +319,17 @@ def test_staging_writes_a_manifest_proving_every_copy(
 
     # The same record stays on the submission after its files are cleared,
     # and the manifest file is outside the clip folder Film Review lists.
+    # The laptop's inbox shows it in full; the phone gets it without laptop
+    # paths (only bare staged names).
+    (inboxed,) = client.get("/api/companion").get_json()["submissions"]
+    assert inboxed["manifest"]["files"] == manifest["files"]
+    assert inboxed["manifest"]["path"] == str(manifest_path)
     staged = response.get_json()
-    assert staged["manifest"]["files"] == manifest["files"]
-    assert staged["manifest"]["path"] == str(manifest_path)
+    assert "path" not in staged["manifest"]
+    bare = {"export.xlsx": "2026-08-06_Alex_export.xlsx", "clip.mp4": "clip.mp4"}
+    assert staged["manifest"]["files"] == [
+        {**entry, "staged_as": bare[entry["slot"]]} for entry in manifest["files"]
+    ]
     assert sorted(p.name for p in staged_clip.parent.iterdir()) == ["clip.mp4"]
 
 
@@ -348,6 +358,51 @@ def test_a_staged_copy_that_differs_is_refused_and_nothing_is_staged(
     assert not list(import_config.pending_dir.glob("*.json"))
     listed = client.get("/api/submissions", headers=_auth(token)).get_json()
     assert listed[0]["state"] == "failed"
+
+
+def test_an_unreadable_archive_never_sends_the_laptops_path_to_the_phone(
+    client, token, xlsx_bytes, tmp_path, monkeypatch, caplog
+):
+    """A zip read-back failure names the file, never where it sits on the laptop."""
+    sid = _create(client, token)
+    _send(client, token, sid, "export.xlsx", xlsx_bytes)
+    assert _declare(client, token, sid, "export.xlsx", _sha(xlsx_bytes)).status_code == 200
+
+    secret = str(tmp_path / "private" / "uploads" / "2026-08-06_Alex_exports.zip")
+
+    failure = OSError(f"[Errno 13] Permission denied: {secret}")
+
+    def unreadable(*args, **kwargs):
+        raise failure
+
+    # Only the read-back in integrity.py fails: staging (openpyxl) and
+    # archive_sources still use the real zipfile module.
+    monkeypatch.setattr(
+        integrity,
+        "zipfile",
+        types.SimpleNamespace(ZipFile=unreadable, BadZipFile=zipfile.BadZipFile),
+    )
+
+    with caplog.at_level("ERROR", logger="webapp.integrity"):
+        response = _complete(client, token, sid)
+
+    assert response.status_code == 422
+    body = response.get_json()
+    assert body["integrity"] == "staged_copy_mismatch"
+    [stored] = [
+        s
+        for s in client.get("/api/submissions", headers=_auth(token)).get_json()
+        if s["submission_id"] == sid
+    ]
+    assert stored["state"] == "failed"
+    for text in (body["error"], stored["error"]):
+        assert "2026-08-06_Alex_export.xlsx" in text
+        assert str(tmp_path) not in text
+        assert ":\\" not in text
+    # The laptop's own log keeps the full exception, path and all.
+    logged = [r.getMessage() for r in caplog.records if r.name == "webapp.integrity"]
+    assert str(tmp_path) in str(failure)  # the case being guarded against
+    assert any(str(failure) in message for message in logged)
 
 
 def test_the_laptop_inbox_shows_each_files_verified_status(client, xlsx_bytes):

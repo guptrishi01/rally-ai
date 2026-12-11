@@ -8,13 +8,25 @@
         --pair classic,v2_learned --pair classic,v2_hybrid \
         [--export match.xlsx --clock-offset 1.99] [--frames 1100]
 
+    # Any recording registered as TEST, from one tracked run per detector
+    # (`tracking.blind_task`: clusters, a uniform control, hard-case strata,
+    # a no-ball minimum, sampling probabilities):
+    python scripts/ball_label_task.py make-test \
+        --run hybrid=<hybrid staged.json> --run learned=<learned staged.json> \
+        --run classic=<classic staged.json> \
+        --labels-dir C:/somewhere/outside/the/repo \
+        [--work hybrid=<work folder> ...] [--label-run hybrid] \
+        [--frames 600] [--min-no-ball 150] [--control-fraction 0.25]
+
     # After labelling: score every detector (or any run made later) by stratum:
     python scripts/ball_label_task.py score <labels.json> [--task <task.json>] \
         [--source v3=<run work folder> ...] [--json results.json]
 
 `make` writes two files into --labels-dir: the label file the labelling tool
-opens (`<match>.labels.json`, marked `blind`, so the tool shows no detector's
-answer and no reason a frame was chosen), and the task file
+opens (`<match>.labels.json`, or `<match>.<sha256[:12]>.labels.json` when
+another recording's file already has the plain name - label files are bound
+to the recording's SHA-256, not to the staged file's name; marked `blind`,
+so the tool shows no detector's answer and no reason a frame was chosen), and the task file
 (`<match>.task.json`) holding why each frame was chosen and what every
 detector said there - never sent to the labelling page. It refuses to
 overwrite a label file that already holds labels.
@@ -27,6 +39,9 @@ runs of one detector over different stretches. Hits come from a SwingVision
 export (`--export`, its times shifted by `--clock-offset` onto the video's
 clock) and bounces from every run's own checkpoints.
 
+`score` refuses a task file for another recording than the label file's,
+and, with `--pending`, a label file for another recording than that staged
+match's; a label file that names no recording is scored with a note.
 `score` reads each detector's ball from its run folders by timestamp, so a
 detector run after labelling (a future model) is scored the same way:
 `--source v3=<folder>` adds it, or replaces a name the task already has.
@@ -48,7 +63,7 @@ from logging_config import configure_logging  # noqa: E402
 from swingvision_import.config import ImportConfig  # noqa: E402
 from swingvision_import.parse import SwingVisionParser  # noqa: E402
 from swingvision_import.review import load_pending  # noqa: E402
-from tracking import ball_task, benchmark  # noqa: E402
+from tracking import ball_task, benchmark, blind_task  # noqa: E402
 
 
 def _sources(values: Sequence[str]) -> dict[str, list[str]]:
@@ -131,10 +146,11 @@ def make(args: argparse.Namespace, loader=None) -> int:
     if not record.tracking or record.tracking.get("shots") is None:
         raise ValueError(f"{args.pending.name} was not staged by the tracker.")
     config = benchmark.BenchmarkConfig(labels_dir=args.labels_dir)
-    label_path = benchmark.label_path(config, record)
+    # Bound to the recording: a file of the same staged name for another
+    # recording is never reused or overwritten (`benchmark.label_path`).
+    label_path, existing, _ = benchmark.open_labels(config, record)
     task_path = label_path.with_name(label_path.name.replace(".labels.json", ".task.json"))
-    if label_path.exists():
-        existing = benchmark.load_labels(label_path)
+    if existing is not None:
         if existing["ball"] or existing["events"] or existing["points"]:
             raise ValueError(
                 f"{label_path} already holds labels; move it aside to make a new task."
@@ -202,6 +218,7 @@ def make(args: argparse.Namespace, loader=None) -> int:
         config=task_config,
         notes=args.note or [],
     )
+    task["video_sha256"] = benchmark.record_checksum(record)
     ball_task.save_json(task_path, task)
     summary = task["counts"]
     print(f"Label file: {label_path}")
@@ -209,6 +226,178 @@ def make(args: argparse.Namespace, loader=None) -> int:
     print(f"{summary['frames']} frames in {summary['runs']} runs.")
     print("By stratum: " + ", ".join(f"{k} {v}" for k, v in summary["by_stratum"].items()))
     print("By block:   " + ", ".join(f"{k} {v}" for k, v in summary["by_block"].items()))
+    return 0
+
+
+def _runs(values: Sequence[str]) -> dict[str, Path]:
+    """`NAME=STAGED_JSON` arguments as name -> path, each name once."""
+    out: dict[str, Path] = {}
+    for value in values:
+        name, sep, path = value.partition("=")
+        name, path = name.strip(), path.strip()
+        if not sep or not name or not path:
+            raise ValueError(f"--run wants NAME=STAGED_JSON, not {value!r}.")
+        if name in out:
+            raise ValueError(f"--run {name} is given twice; one run per detector.")
+        out[name] = Path(path)
+    return out
+
+
+def _stretches_of(record, path: Path | None) -> list[ball_task.Stretch]:
+    """The stretches to sample: a --stretches file, else the run's stretches of play."""
+    if path is not None:
+        return [
+            ball_task.Stretch(
+                block=str(s.get("block", "match")),
+                start=float(s["start"]),
+                end=float(s["end"]),
+                name=str(s.get("name", "")),
+            )
+            for s in json.loads(Path(path).read_text(encoding="utf-8"))
+        ]
+    tracking = record.tracking or {}
+    active = (tracking.get("dead_time") or {}).get("active") or []
+    if not active and tracking.get("range"):
+        active = [tracking["range"]]
+    if not active:
+        raise ValueError("The staged match has no stretches of play; pass --stretches.")
+    return [
+        ball_task.Stretch("match", float(a), float(b), f"play{k:04d}")
+        for k, (a, b) in enumerate(active, start=1)
+    ]
+
+
+def make_test(args: argparse.Namespace, loader=None) -> int:
+    """The `make-test` command: a blind task for any test recording (`blind_task`).
+
+    Args:
+        args: Parsed arguments.
+        loader: Checkpoint reader; tests inject one.
+
+    Returns:
+        0.
+
+    Raises:
+        ValueError: On a problem with the inputs (including a recording
+            that is not in the test split), or an existing label file that
+            already holds labels.
+    """
+    runs = _runs(args.run)
+    if len(runs) < 2:
+        raise ValueError("A blind task compares detectors: give two or more --run NAME=STAGED.")
+    records = {name: load_pending(path) for name, path in runs.items()}
+    for name, record in records.items():
+        if not record.tracking or record.tracking.get("shots") is None:
+            raise ValueError(f"--run {name}: {runs[name].name} was not staged by the tracker.")
+    config = benchmark.BenchmarkConfig(labels_dir=args.labels_dir)
+    checksums = {
+        name: blind_task.require_test_split(config, record) for name, record in records.items()
+    }
+    if len(set(checksums.values())) != 1:
+        shown = ", ".join(f"{n} {c[:12]}" for n, c in checksums.items())
+        raise ValueError(f"The runs are not of one recording ({shown}).")
+    label_name = args.label_run or next(iter(runs))
+    if label_name not in records:
+        raise ValueError(f"--label-run {label_name} is not one of the --run names.")
+    record = records[label_name]
+    sha = checksums[label_name]
+    # Bound to the recording: a file of the same staged name for another
+    # recording is never reused or overwritten (`benchmark.label_path`).
+    label_path, existing, _ = benchmark.open_labels(config, record)
+    task_path = label_path.with_name(label_path.name.replace(".labels.json", ".task.json"))
+    if existing is not None:
+        if existing["ball"] or existing["events"] or existing["points"]:
+            raise ValueError(
+                f"{label_path} already holds labels; move it aside to make a new task."
+            )
+    overrides = _sources(args.work)
+    sources = {}
+    for name, run_record in records.items():
+        folder = (run_record.tracking.get("run") or {}).get("work_folder")
+        sources[name] = overrides.get(name) or ([folder] if folder else [])
+        if not sources[name]:
+            raise ValueError(f"--run {name} names no work folder; pass --work {name}=FOLDER.")
+    unknown = set(overrides) - set(records)
+    if unknown:
+        raise ValueError(f"--work names a detector with no --run: {', '.join(sorted(unknown))}.")
+    lookups, bounces = load_sources(sources, loader)
+    hits = [
+        float(row["video_time"])
+        for run_record in records.values()
+        for row in run_record.tracking["shots"]
+        if row.get("video_time") is not None
+    ]
+    design = blind_task.DesignConfig(
+        frames=args.frames,
+        min_no_ball_frames=args.min_no_ball,
+        control_fraction=args.control_fraction,
+        run_length=args.run_length,
+        run_stride=args.run_stride,
+        seed=args.seed,
+    )
+    stretches = _stretches_of(record, args.stretches)
+    end_of = _end_of(record)
+    tables = [
+        ball_task.frame_table(
+            stretch,
+            lookups,
+            end_of=end_of,
+            events=sorted(bounces + hits),
+            config=design.table_config(),
+        )
+        for stretch in stretches
+    ]
+    samples, entries, summary = blind_task.build(tables, lookups, video_sha256=sha, config=design)
+    if not samples:
+        raise ValueError("No frame is covered by every run inside the stretches; nothing to label.")
+    data = benchmark.new_label_file(
+        record,
+        benchmark.TrackerView(
+            rows=[],
+            host=(record.tracking.get("settings") or {}).get("host_name", ""),
+            guest=(record.tracking.get("settings") or {}).get("guest_name", ""),
+        ),
+        samples,
+        split="test",
+        config=config,
+    )
+    data["blind"] = True
+    data["sampling"]["strata"] = {}  # why frames were chosen stays in the task file
+    data["sampling"]["config"] = {"task_file": task_path.name}
+    benchmark.save_labels(label_path, data)
+    notes = list(args.note or [])
+    if not summary["no_ball"]["met"]:
+        notes.append(
+            f"Only {summary['no_ball']['achieved']} no-ball candidate frames could be chosen "
+            f"(minimum {summary['no_ball']['minimum']}): the population holds no more."
+        )
+    task = blind_task.task_file(
+        match_key=benchmark.match_key(record),
+        label_file=label_path.name,
+        video_sha256=sha,
+        split="test",
+        entries=entries,
+        summary=summary,
+        sources=sources,
+        runs={name: str(path) for name, path in runs.items()},
+        stretches=stretches,
+        config=design,
+        notes=notes,
+    )
+    ball_task.save_json(task_path, task)
+    counted = task["counts"]
+    print(f"Label file: {label_path}")
+    print(f"Task file (hidden from the labeller): {task_path}")
+    print(
+        f"{counted['frames']} frames in {counted['runs']} clusters from "
+        f"{summary['population']['clusters']} in the population."
+    )
+    print(
+        f"No-ball candidate frames: {summary['no_ball']['achieved']} "
+        f"(minimum {summary['no_ball']['minimum']})."
+    )
+    print("By stratum: " + ", ".join(f"{k} {v}" for k, v in counted["by_stratum"].items()))
+    print(f"Open {runs[label_name].name} from the pending folder in the labelling tool (#/label).")
     return 0
 
 
@@ -223,17 +412,43 @@ def score(args: argparse.Namespace, loader=None) -> dict:
         The result (`ball_task.score_task`), also printed.
     """
     labels = benchmark.load_labels(args.labels)
+    labelled = benchmark.label_recording(labels)
+    if labelled is None:
+        print(
+            f"Note: {args.labels.name} does not say which recording it labels (an older "
+            "file); it is scored by its name only, and it is never used for training."
+        )
+    record = load_pending(args.pending) if args.pending is not None else None
+    if record is not None:
+        note = benchmark.check_label_file_for(labels, record, name=args.labels.name)
+        if note and labelled is not None:
+            print(f"Note: {note}")
     task_path = args.task or args.labels.with_name(
         args.labels.name.replace(".labels.json", ".task.json")
     )
     task = ball_task.load_task(task_path)
+    tasked = task.get("video_sha256")
+    if labelled is not None and benchmark.is_sha256(tasked) and tasked != labelled:
+        raise ValueError(
+            f"The task file {task_path.name} is for another recording ({tasked[:16]}...) than "
+            f"the label file ({labelled[:16]}...); nothing was scored."
+        )
     sources = {name: list(paths) for name, paths in task["sources"].items()}
     sources.update(_sources(args.source))
     lookups, _ = load_sources(sources, loader)
     end_of = None
-    if args.pending is not None:
-        end_of = _end_of(load_pending(args.pending))
-    result = ball_task.score_task(labels, task, lookups, end_of=end_of)
+    if record is not None:
+        end_of = _end_of(record)
+    result = ball_task.score_task(
+        labels,
+        task,
+        lookups,
+        end_of=end_of,
+        compare_px=args.compare_px,
+        resamples=args.resamples,
+        seed=args.seed,
+        min_no_ball=args.min_no_ball,
+    )
     result["sources"] = sources
     print("\n".join(ball_task.report_lines(result)))
     if args.json is not None:
@@ -264,12 +479,40 @@ def build_parser() -> argparse.ArgumentParser:
         "--block-weight", action="append", default=[], help="BLOCK=N: runs per turn (default 1)"
     )
     m.add_argument("--note", action="append", help="a caveat kept in the task file")
+    t = commands.add_parser(
+        "make-test", help="a blind task for any test recording, from one tracked run per detector"
+    )
+    t.add_argument(
+        "--run", action="append", default=[], help="NAME=STAGED_JSON, one per detector (2+)"
+    )
+    t.add_argument("--labels-dir", type=Path, required=True, help="where to write (not the repo)")
+    t.add_argument(
+        "--work", action="append", default=[], help="NAME=WORK_FOLDER: where its checkpoints are"
+    )
+    t.add_argument("--label-run", help="the run whose staged match the tool opens (first --run)")
+    t.add_argument("--stretches", type=Path, help="JSON list of stretches (default: play)")
+    t.add_argument("--frames", type=int, default=600, help="frames to choose")
+    t.add_argument("--min-no-ball", type=int, default=150, help="no-ball candidate frames, least")
+    t.add_argument("--control-fraction", type=float, default=0.25, help="uniform control share")
+    t.add_argument("--run-length", type=int, default=3, help="labelled frames per cluster")
+    t.add_argument("--run-stride", type=int, default=3, help="frames between a cluster's frames")
+    t.add_argument("--seed", type=int, default=2026)
+    t.add_argument("--note", action="append", help="a caveat kept in the task file")
     s = commands.add_parser("score", help="score detectors against the labels")
     s.add_argument("labels", type=Path, help="the label file")
     s.add_argument("--task", type=Path, help="the task file (beside the labels by default)")
     s.add_argument("--source", action="append", default=[], help="NAME=RUN_FOLDER: add/replace")
     s.add_argument("--pending", type=Path, help="staged match, for the far/near split")
     s.add_argument("--json", type=Path, help="also write the results here")
+    s.add_argument("--compare-px", type=float, help="hit radius for comparisons (largest scored)")
+    s.add_argument("--resamples", type=int, default=2000, help="cluster bootstrap resamples")
+    s.add_argument("--seed", type=int, default=0, help="bootstrap seed")
+    s.add_argument(
+        "--min-no-ball",
+        type=int,
+        default=ball_task.MIN_NO_BALL_FRAMES,
+        help="no-ball labels a false-ball rate needs",
+    )
     return parser
 
 
@@ -288,6 +531,8 @@ def main(argv: list[str] | None = None, loader=None) -> int:
     try:
         if args.command == "make":
             return make(args, loader)
+        if args.command == "make-test":
+            return make_test(args, loader)
         score(args, loader)
         return 0
     except (ValueError, OSError, KeyError, json.JSONDecodeError) as error:

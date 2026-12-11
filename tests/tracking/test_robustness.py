@@ -264,3 +264,62 @@ def test_evaluate_output_is_read_back_into_measures():
     assert robustness.measures_from(None, None).points_one_to_one is None
     assert robustness.measures_from(None, {"missed": [1, 2, 0]}).points_one_to_one == (0, 2)
     assert robustness._share(None) is None and robustness._share((0, 0)) is None
+
+
+def test_smeared_footage_is_read_from_the_conditions():
+    smeared = robustness.read_warnings(
+        record(
+            retraining={
+                "compared": True,
+                "conditions": [
+                    "moving things smeared from frame to frame, unlike the footage the ball "
+                    "detector was tuned on: crispness 0.40 against a median of 1.39"
+                ],
+                "measures": {"crispness": 0.4},
+            }
+        )
+    )
+    assert smeared.fired() == {perturb.EXPECT_SMEAR} and smeared.crispness == 0.4
+    blur = perturb.STANDARD_VARIANTS["blur"]
+    assert robustness.judge(blur, measures(), smeared, baseline_shots=10).status == "held"
+    assert robustness.judge(blur, measures(), Warnings(staged=True)).missing_expected == (
+        perturb.EXPECT_SMEAR,
+    )
+
+
+def test_a_warning_the_baseline_earned_by_its_own_loss_still_counts():
+    base = Warnings(staged=True, weak_ball=True)
+    worse = measures(recall=(5, 10))
+    inherited = robustness.judge(
+        IDENTITY, worse, Warnings(staged=True, weak_ball=True), baseline_shots=10,
+        baseline=base, baseline_said=("weak_ball",),
+    )  # fmt: skip
+    assert inherited.status == "degraded-said" and inherited.told == ("weak_ball",)
+    # Raised by a baseline that held, the same warning tells nothing.
+    unearned = robustness.judge(
+        IDENTITY, worse, Warnings(staged=True, weak_ball=True), baseline_shots=10, baseline=base
+    )
+    assert unearned.status == "silent" and unearned.told == ()
+
+
+def test_one_point_is_not_a_rate():
+    one = robustness.judge(
+        IDENTITY, measures(points=(0, 1)), Warnings(staged=True), baseline_shots=10
+    )
+    assert one.status == "held"
+    two = robustness.judge(
+        IDENTITY, measures(points=(0, 2)), Warnings(staged=True), baseline_shots=10
+    )
+    assert two.degraded == ("points one-to-one 0%",)
+
+
+def test_shots_found_but_mistimed_are_degraded():
+    timed = robustness.measures_from(
+        {"shot_recall": {"hits": 14, "total": 17}},
+        None,
+        timed={"shot_recall": {"hits": 5, "total": 17}},
+    )
+    assert timed.timed_recall == (5, 17)
+    verdict = robustness.judge(IDENTITY, timed, Warnings(staged=True), baseline_shots=17)
+    assert verdict.degraded == ("timed recall 29%",)
+    assert robustness.measures_from({}, None).timed_recall is None

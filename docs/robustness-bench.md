@@ -26,7 +26,9 @@ python scripts/robustness_bench.py score    <video> --window A=5258:5298 --out <
 `--out` must be outside the repository (the script refuses otherwise); the source video is
 only read. `run` tracks one clip at a time and waits for `--min-free-mb` of free memory
 before each. `run --restage` re-stages finished runs from their checkpoints (seconds) after
-a change to notes or scoring.
+a change to notes or scoring. `run --ball-detector classic|learned|hybrid` passes the
+tracker's ball detector to every run (its own default otherwise); use one detector for a
+whole bench.
 
 * **Perturbations** (`src/tracking/perturb.py`, all unit-tested on synthetic frames):
   exposure/gamma and sensor noise (dusk, night), court-colour change by hue band (clay,
@@ -47,11 +49,13 @@ a change to notes or scoring.
   from its checkpoint) at its end.
 * **Scoring.** Shots are paired within 0.5 s ("found") and within 0.15 s ("timed", the
   `eval_tracker` default); points are aligned with `evaluate.align_points`. A run is
-  *degraded* when found recall or precision falls below 80%, an end with 3+ shots below
-  67%, one-to-one points below 75%, the court is more than 6 px off (the tracker's own
-  `drift_warn_px`), or nothing was staged. A warning counts as *said* only if the
-  baseline run did not raise it too. These thresholds are a judgement, stated in
-  `BenchThresholds`.
+  *degraded* when found recall or precision falls below 80%, timed recall below 50%
+  (since 2026-12-10), an end with 3+ shots below 67%, one-to-one points below 75% (judged
+  only with 2+ baseline points, since 2026-12-10), the court is more than 6 px off (the
+  tracker's own `drift_warn_px`), or nothing was staged. A warning counts as *said* only if
+  the baseline run did not raise it too - unless the baseline was itself degraded and that
+  warning was how it said so (since 2026-12-10; see the update below). These thresholds
+  are a judgement, stated in `BenchThresholds`.
 * All runs used `--no-pose` (strokes from the ball alone), so they are comparable and
   cheap; pose is not under test. The tracker's own default motion ball detector was used
   (no learned ball weights are pinned in this commit).
@@ -247,7 +251,8 @@ the detector leans on ball colour - entirely).
 
 ### Open, for the owner
 
-1. **Camera movement inside a chunk is never noticed.** Drift is checked only at chunk
+1. **Camera movement inside a chunk is never noticed.** *(Addressed 2026-12-10 - see the
+   update below: looks inside every chunk at staging, warn-only.)* Drift is checked only at chunk
    starts (`PipelineConfig.chunk_seconds = 150`), so any run of up to 150 s - and the first
    150 s of every match - never checks it, and a bump mid-chunk is caught only at the next
    chunk start. The single-chunk creep clip ended 40 px off with no drift note. Suggested:
@@ -280,6 +285,146 @@ the detector leans on ball colour - entirely).
    bench's calibration error for a re-calibrating run needs the chunk checkpoints, since the
    staged match stores only the first calibration (`tracking.calibration`). Worth storing
    the per-chunk calibrations in the staged block.
+
+## Update 2026-12-10: camera creep and blur are named; the verdict rule
+
+A GPU run of the bench on 2026-12-09 (default hybrid ball detector) left five runs
+`silent`: `creep` in both windows, and `drops`, `blur`, `crf38` and `rotcrop` in window A
+(blur in window B was `held` only because the verdict ignored hit timing). What changed:
+
+### Camera movement inside a chunk (`tracking.drift`, warn-only)
+
+At **staging**, every chunk is looked at every `PipelineConfig.drift_probe_seconds` (75 s)
+and at its end: three frames over `drift_probe_span_seconds` (3 s), blended by median, with
+the chunk's calibration in use laid over them (`calibrate.line_alignment_px`). Cheapest
+test first:
+
+1. at or under `drift_screen_px` (1.0 px) the court is where it was - nothing more is done;
+2. otherwise the same calibration is laid over the chunk's own opening frames (once per
+   chunk); a look that reads no more than `drift_rise_px` (0.5 px) worse than that is steady
+   - some recordings simply read high;
+3. only then is the court calibrated afresh on the look's frames; a movement counts when it
+   is over `drift_warn_px` (6 px), under the `max_recalibrate_jump` limit (else it is another
+   court) **and** the fresh calibration lies closer to the painted lines than the one in use.
+
+A movement makes an import note starting "The court moved in the picture inside a tracked
+chunk", naming each span ("between 5258s and 5298s, by 37px") and the largest size, and
+`tracking["drift_probes"]` keeps every look. Nothing is re-calibrated and nothing tracked
+changes; the settings fingerprint is untouched (the new settings are not in it), so
+**`--restage` of existing checkpoints gets the check** - no re-track. It reads the video,
+like the restage's audio pass already does.
+
+Measured to set the screen (2026-08-21 recording): a calibration reads 0.1-0.4 px on its
+own frames and 0.1-1.8 px over the whole 95 minutes (the camera crept about 5 px). Moving
+the court 6 px diagonally reads 1.9 px, 6 px sideways only 0.9 px and 10 px sideways 1.5 px
+- few painted lines run across a sideways shift, so **a purely sideways slide under about
+7 px can pass unmeasured**. Rule 2 exists because of 2026-08-18 part 1: there a calibration
+read 2.6-3.5 px on frames 30-150 s after it was made, and a fresh 3-frame calibration 75 s
+later put the court 9 px away while the old one fitted those frames no worse (3.0 px) than
+its own opening frames - fit noise, which the first version of the check (screen and fresh
+calibration only) reported as a 9 px movement.
+
+Cost: one look is about 3 s (three seeks plus the line check) on the machine used, a fresh
+calibration about 3 s more; a 95-minute match in 150 s chunks gets 76 looks, so about 4 min
+added to a re-stage when nothing moved. `drift_probe_seconds=150` halves it (one look per
+chunk, at its end); `None` turns the check off.
+
+### Smeared footage (`conditions.crispness`)
+
+The bench's `blur` is a slow shutter: three consecutive frames blended. The court does not
+move, so a still-picture sharpness measure cannot see it (calibration error stayed 0.0 px at
+every severity). What it changes is how moving things change from one frame to the next:
+`crispness` is the energy of the second temporal difference over that of the first, over
+the pixels that moved (brightness change over 12 of 255, frames reduced to 960 px wide).
+Sharp footage of a fast ball or a swinging arm changes abruptly and reverses; smeared
+footage changes smoothly. Brightness and contrast cancel out.
+
+At staging, 16 one-second bursts spread over the run are measured
+(`RetrainingConfig.crispness_bursts`, `crispness_burst_seconds`) and their median is
+compared with the reference recording's; below `min_crispness_ratio` (0.6) of the
+reference's median the retraining note names it: "moving things smeared from frame to frame
+... a slow shutter (low light or an exposure setting) or blur added by the phone or an edit;
+the ball turns into a faint streak, so hits are timed late or missed". The reference
+(`models/ball_conditions_reference.json`, new `crispness` spread) was measured on the
+2026-08-21 recording itself (SHA-256 checked against the reference's): 96 bursts, median
+1.389, 5th-95th percentile 0.87-1.83, so the floor is 0.83. A reference without the field
+(an older or retrained one) records crispness and does not judge it. Measured at staging
+cost: about 3.5 s a burst, so about 1 min a run.
+
+### The verdict rule (task: were `crf38`, `drops`, `rotcrop` in window A really silent?)
+
+Partly the rule, partly the tracker:
+
+* **`rotcrop` A - the rule.** Its only "degradation" was points one-to-one 0 of 1: 12 of
+  13 shots matched, and one moved point boundary turned "1 of 1" into "0 of 1". One point
+  is not a rate, as 4 shots were not before (`min_shots`). `BenchThresholds.min_points = 2`:
+  the point measure is judged only with two or more baseline points.
+* **`crf38` / `blur` / `drops` A - the rule.** Window A's own re-encode (`identity`) had
+  already lost 5 of 17 shots against `original` and said "ball tracking was weak"; every A
+  clip is made from that re-encode and inherits the loss. The old rule discounted any
+  warning the baseline also raised, so the same, still-true warning on a further-degraded
+  run counted for nothing. Now (`judge(baseline_said=...)`) a warning counts when the
+  baseline was itself degraded and that warning was how it said so; a warning raised by a
+  baseline that held still counts for nothing. `blur` additionally has its own named
+  condition now, and its expected warning (`conditions_smear`) is still required, so a
+  smear check that stopped firing would show as `missing-warning`.
+* **`drops` A - also the tracker.** On the GPU run the clip lost its only point, so no
+  frame gap could fall "inside a point" and the staged note said the opposite of the truth
+  ("no gap long enough ... fell inside a point"). With gaps and no point, the note now says
+  "The recording drops frames: N gap(s) ... No point was found to place them in"
+  (`pipeline._footage_notes`).
+* **Blur B - the rule.** It was `held` because only found recall (0.5 s) was judged: 14 of
+  17 found, 5 of 17 timed. `min_timed_recall = 0.5` (a halving) now counts mistimed shots.
+
+Re-scoring the GPU run's own staged files (no re-tracking; `gpu-rescore` under the
+overnight output) with the new rule alone: A `rotcrop` silent -> held, A `crf38` silent ->
+degraded-said, A `drops`/`blur`/`creep` silent -> missing-warning (their staged files
+predate the new notes), B `blur` held -> missing-warning, A `res720` degraded-said -> held
+(its only loss was the one-point measure); nothing else changed. (A `creep-chunked`'s end
+error reads 40 px there because the GPU checkpoints' paths do not resolve locally - a
+re-scoring artefact.)
+
+### Bench after the changes (2026-12-10, local CPU, `--ball-detector classic`)
+
+All 16 runs tracked fresh from clips made locally (`make`), so the shot figures differ
+from the GPU run (hybrid detector). Every variant this update touched now says so:
+
+| window | variant | court err start/end | found rec | timed rec | warnings fired | verdict (GPU 12-09 -> now) |
+|---|---|---|---|---|---|---|
+| A | creep | 4.4/40.3 | 10/12 | 9/12 | drift, weak_ball | silent -> degraded-said |
+| A | blur | 0.3/0.3 | 1/12 | 1/12 | conditions_smear, weak_ball | silent -> degraded-said |
+| A | crf38 | 1.1/1.1 | 8/12 | 7/12 | weak_ball | silent -> degraded-said |
+| A | drops | 0.1/0.1 | 11/12 (prec 79%) | 9/12 | frame_drops | silent -> degraded-said |
+| A | rotcrop | 0.7/0.7 | 12/12 | 10/12 | - | silent -> held |
+| A | creep-chunked | 4.4/8.5 | 11/12 | 11/12 | drift | degraded-said -> degraded-said |
+| B | creep | 3.9/39.7 | 14/17 | 13/17 | drift | silent -> degraded-said |
+| B | blur | 0.1/0.1 | 10/17 | 4/17 | conditions_smear, weak_ball | held -> degraded-said |
+| B | crf38 | 0.6/0.6 | 13/17 | 11/17 | weak_ball | held -> degraded-said |
+| B | drops | 0.1/0.1 | 16/17 | 14/17 | frame_drops | held -> held |
+| B | rotcrop | 0.6/0.6 | 15/17 | 14/17 | - | held -> held |
+| B | creep-chunked | 3.9/12.6 | 14/17 | 12/17 | drift, weak_ball | degraded-said -> degraded-said |
+
+The creep notes: A "between 5258s and 5298s, by 37px", B "by 40px"; `creep-chunked` A adds
+"between 5258s and 5273s, by 12px; between 5273s and 5288s, by 11px" beside the chunk-start
+note. Crispness: `blur` 0.45 in both windows (flagged), `crf38` 1.09-1.13, every other clip
+1.31-1.49 (not flagged). With the classic detector, A `identity` itself lost 4 of 16 shots
+against `original` and timed only 7 of 16, with no warning - it is `silent`, which is open
+item 2 (a visually lossless re-encode moves results), not something this update changed.
+
+### Quiet on normal footage
+
+The unperturbed `original` runs (A and B): no drift note (A's look read 0.45 px), crispness
+1.45 and 1.47, no smear. Eight 300 s stretches of the four real recordings (2026-08-18 part 1
+at 600-900 and 1400-1700 s, part 2 at 800-1100 and 2000-2300 s, 2026-08-21 at 2000-2300 and
+4000-4300 s, 2026-12-01 night at 2000-2300 and 3500-3800 s), each looked at as two 150 s
+chunks calibrated at their starts: 32 looks, **0 drift notes** (2 looks unjudged - a fresh
+calibration on a 3-frame median found too few lines, a player in front of them - which
+says nothing), crispness medians 1.16-1.62, **0 smear flags**. Before the opening-frames
+rule (rule 2) the 2026-08-18 part 1 stretch made one false 9 px note; that is why the rule
+exists. Eight stretches are a small sample of four recordings: a false note on other
+footage remains possible, and the per-look record in `tracking["drift_probes"]` is there to
+judge one.
+
 
 ## Limits of this bench
 

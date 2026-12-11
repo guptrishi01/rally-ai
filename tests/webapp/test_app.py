@@ -2,14 +2,16 @@ from __future__ import annotations
 
 import io
 import json
+import sqlite3
 import zipfile
 
 import pytest
+from openpyxl import Workbook
 
 from swingvision_import import footage
 from swingvision_import.review import load_pending, unresolved_flags
 from tests.ai.conftest import FakeMessage, FakeTextBlock
-from tests.swingvision_import.conftest import settle_games
+from tests.swingvision_import.conftest import add_settings_and_shots_sheets, settle_games
 
 
 def _upload(client, xlsx_bytes: bytes, *, filename: str = "export.xlsx", **extra_form):
@@ -218,6 +220,72 @@ def test_finalize_refuses_while_flags_remain(client, xlsx_bytes):
 
     assert response.status_code == 409
     assert response.get_json()["flags"]
+
+
+def _untyped_export_bytes() -> bytes:
+    """A non-Pro export whose Shots rows all have Type "none".
+
+    The shape of a real export seen on 2026-12-01 (841 rows, all "none");
+    the same workbook tests/swingvision_import/test_pipeline.py builds.
+    """
+    workbook = Workbook()
+    sets_sheet = workbook.active
+    sets_sheet.title = "Sets"
+    sets_sheet.append(["Set", "Host Score", "Guest Score", "Set Winner"])
+    sets_sheet.append([1, 0, 0, "draw"])
+    workbook.create_sheet("Games").append(["Game", "Set", "Server", "Game Winner"])
+    workbook.create_sheet("Points").append(
+        ["Point", "Game", "Set", "Match Server", "Point Winner", "Detail"]
+    )
+    add_settings_and_shots_sheets(
+        workbook,
+        shot_rows=[
+            [1, 1, "Test Player", "none", "Serve", "In"],
+            [1, 2, "Test Opponent", "none", "Backhand", "Net"],
+            [2, 1, "Test Opponent", "none", "Serve", "In"],
+            [2, 2, "Test Player", "none", "Forehand", "Out"],
+        ],
+    )
+    buffer = io.BytesIO()
+    workbook.save(buffer)
+    return buffer.getvalue()
+
+
+@pytest.mark.parametrize("final_score", [None, "6-4, 6-3"])
+def test_finalize_of_an_empty_reconstruction_names_the_empty_export(
+    client, import_config, final_score
+):
+    """An all-"none" Type export is refused with the empty-export reason.
+
+    The finalize route checks for an empty reconstruction before the review
+    flags and the Games & sets step, so the empty-export reason comes first
+    whatever those later checks would say. On this small workbook (no sets
+    staged) the Games & sets step was not seen to report anything, with or
+    without a score, so the "not a games message" assertions below cannot
+    fail here: they guard the response wording, not the check order. What
+    fails without the route's guard is the missing ``flags`` key.
+    """
+    extra = {"final_score": final_score} if final_score else {}
+    staged = _upload(client, _untyped_export_bytes(), **extra)
+    assert staged.status_code == 200, staged.get_json()
+    pending = import_config.pending_dir / "2026-08-06_Alex.json"
+    assert pending.exists()
+
+    response = client.post("/api/pending/2026-08-06_Alex.json/finalize")
+
+    assert response.status_code == 409
+    body = response.get_json()
+    assert "no points and cannot be loaded" in body["error"]
+    assert "4 shot row(s)" in body["error"]
+    assert "Re-export" in body["flags"][0]
+    assert "Games & sets" not in body["error"]
+    assert "games and sets" not in body["error"]
+    connection = sqlite3.connect(import_config.db_path)
+    try:
+        assert connection.execute("SELECT COUNT(*) FROM match").fetchone() == (0,)
+    finally:
+        connection.close()
+    assert load_pending(pending).loaded_match_id is None
 
 
 def test_confirm_point_rejects_an_inconsistent_pair(client, xlsx_bytes, import_config):
@@ -751,3 +819,222 @@ def test_landscape_reads_staged_points_and_is_cached(client, xlsx_bytes):
     assert client.get("/api/landscape?provisional=1").get_json() == first
     confirmed = client.get("/api/landscape").get_json()
     assert confirmed["counts"]["basis_points"] == 0 and confirmed["overall"] is None
+
+
+def test_data_dir_moves_every_data_folder_under_one_root(tmp_path):
+    from swingvision_import.config import ImportConfig
+    from webapp.app import configs_from_args, webapp_config_from_args
+    from webapp.config import WebAppConfig
+
+    chosen = configs_from_args(["--data-dir", str(tmp_path)])
+    web = webapp_config_from_args(["--data-dir", str(tmp_path)])
+
+    imp = chosen["import_config"]
+    assert isinstance(imp, ImportConfig)
+    for path in (imp.pending_dir, imp.db_path):
+        assert tmp_path in path.parents
+    assert isinstance(web, WebAppConfig)
+    for path in (web.uploads_dir, web.media_dir, web.submissions_dir, web.pairing_path):
+        assert tmp_path in path.parents
+    # The schema is code, not data: it stays in the repo.
+    assert imp.schema_path == ImportConfig().schema_path
+    assert chosen["benchmark_config"] is None
+    assert web.lan is False
+
+
+def test_data_dir_leaves_the_defaults_alone_without_the_flag():
+    from webapp.app import configs_from_args, webapp_config_from_args
+    from webapp.config import WebAppConfig
+
+    assert configs_from_args([]) == {"import_config": None, "benchmark_config": None}
+    assert webapp_config_from_args([]) == WebAppConfig()
+    assert webapp_config_from_args(["--lan"]) == WebAppConfig(lan=True)
+
+
+def test_data_dir_with_pending_dir_lets_pending_dir_decide_staged_matches(tmp_path):
+    from webapp.app import configs_from_args
+
+    imp = configs_from_args(
+        ["--data-dir", str(tmp_path / "d"), "--pending-dir", str(tmp_path / "p")]
+    )["import_config"]
+    assert imp.pending_dir == tmp_path / "p"
+    assert imp.db_path == tmp_path / "d" / "rallyai.db"
+
+
+def test_data_dir_keeps_lan(tmp_path):
+    from webapp.app import webapp_config_from_args
+
+    web = webapp_config_from_args(["--lan", "--data-dir", str(tmp_path)])
+    assert web.lan is True
+    assert tmp_path in web.pairing_path.parents
+
+
+def test_data_dir_main_passes_the_moved_config_with_lan_to_create_app(tmp_path, monkeypatch):
+    import runpy
+    import sys
+    from pathlib import Path
+
+    import flask
+
+    import webapp.app as app_module
+
+    ran = {}
+
+    def fake_run(self, **kwargs):
+        ran["app"] = self
+        ran.update(kwargs)
+
+    monkeypatch.setattr(flask.Flask, "run", fake_run)
+    monkeypatch.setattr(sys, "argv", ["app.py", "--lan", "--data-dir", str(tmp_path)])
+    runpy.run_path(str(Path(app_module.__file__)), run_name="__main__")
+
+    assert ran["host"] == "0.0.0.0" and ran["debug"] is False
+    # The pairing code printed at start-up was minted into the data dir's
+    # pairing file - the same file the app checks tokens against.
+    assert (tmp_path / "submissions" / "pairing.json").exists()
+
+
+# --- An export the laptop can't read is refused in plain words -------------
+
+
+def _workbook_without_settings(xlsx_bytes: bytes) -> bytes:
+    from openpyxl import load_workbook
+
+    workbook = load_workbook(io.BytesIO(xlsx_bytes))
+    del workbook["Settings"]
+    buffer = io.BytesIO()
+    workbook.save(buffer)
+    return buffer.getvalue()
+
+
+def _assert_nothing_left(webapp_config, import_config) -> None:
+    for folder in (webapp_config.uploads_dir, import_config.pending_dir):
+        assert not folder.exists() or not list(folder.iterdir()), folder
+    assert not (webapp_config.media_dir / "2026-08-06_Alex").exists()
+
+
+@pytest.mark.parametrize("kind", ["not_a_workbook", "no_settings_sheet"])
+def test_an_unreadable_export_is_refused_in_plain_words_and_leaves_nothing(
+    client, xlsx_bytes, webapp_config, import_config, kind
+):
+    body = b"not a workbook" if kind == "not_a_workbook" else _workbook_without_settings(
+        xlsx_bytes
+    )
+
+    response = _upload(
+        client,
+        body,
+        filename="junk.xlsx",
+        video_files=(io.BytesIO(b"fake video bytes"), "clip.mp4"),
+    )
+
+    assert response.status_code == 400
+    assert response.is_json
+    payload = response.get_json()
+    error = payload["error"]
+    assert error.startswith("junk.xlsx isn't a SwingVision .xlsx export: ")
+    for word in ("zip", "Zip", "KeyError", "StopIteration", '"', "2026-08-06_Alex_junk"):
+        assert word not in error
+    assert payload["export"] == "unreadable"
+    _assert_nothing_left(webapp_config, import_config)
+
+
+def test_an_export_with_a_renamed_column_is_refused_as_unreadable(
+    client, xlsx_bytes, webapp_config, import_config
+):
+    # A SwingVision header rename: retrying the same file fails the same way,
+    # so the answer must say "unreadable" (no dead-end "Try again") in words
+    # the person can act on, and keep no copy of anything uploaded.
+    from openpyxl import load_workbook
+
+    workbook = load_workbook(io.BytesIO(xlsx_bytes))
+    header = workbook["Shots"][1]
+    assert "Stroke" in [cell.value for cell in header]
+    for cell in header:
+        if cell.value == "Stroke":
+            cell.value = "Stroke Type"
+    buffer = io.BytesIO()
+    workbook.save(buffer)
+
+    response = _upload(
+        client,
+        buffer.getvalue(),
+        filename="renamed.xlsx",
+        video_files=(io.BytesIO(b"fake video bytes"), "clip.mp4"),
+    )
+
+    assert response.status_code == 400
+    payload = response.get_json()
+    assert payload["export"] == "unreadable"
+    error = payload["error"]
+    assert error.startswith("renamed.xlsx isn't a SwingVision .xlsx export: ")
+    assert "'Shots' sheet" in error and "'Stroke' column" in error
+    assert "ImportConfig" not in error
+    _assert_nothing_left(webapp_config, import_config)
+
+
+def test_a_refused_export_keeps_footage_and_exports_saved_before_it(
+    client, xlsx_bytes, webapp_config
+):
+    first = _upload(
+        client, xlsx_bytes, video_files=(io.BytesIO(b"earlier footage"), "clip.mp4")
+    )
+    assert first.status_code == 200
+    match_media = webapp_config.media_dir / "2026-08-06_Alex"
+    uploads_before = sorted(webapp_config.uploads_dir.iterdir())
+
+    response = _upload(
+        client,
+        b"not a workbook",
+        filename="junk.xlsx",
+        video_files=(io.BytesIO(b"new footage"), "other.mp4"),
+    )
+
+    assert response.status_code == 400
+    assert sorted(path.name for path in match_media.iterdir()) == ["clip.mp4"]
+    assert (match_media / "clip.mp4").read_bytes() == b"earlier footage"
+    assert sorted(webapp_config.uploads_dir.iterdir()) == uploads_before
+
+
+def test_any_failed_staging_removes_the_files_it_saved(
+    client, xlsx_bytes, webapp_config, import_config, monkeypatch
+):
+    # A ValueError from deeper in staging (here, a reconstruction refusal)
+    # must not strand the copies either.
+    from swingvision_import.pipeline import SwingVisionImportPipeline
+
+    def refuse(self, *args, **kwargs):
+        raise ValueError("Could not reconstruct this match.")
+
+    monkeypatch.setattr(SwingVisionImportPipeline, "ingest", refuse)
+
+    response = _upload(
+        client, xlsx_bytes, video_files=(io.BytesIO(b"fake video bytes"), "clip.mp4")
+    )
+
+    assert response.status_code == 400
+    assert response.get_json() == {"error": "Could not reconstruct this match."}
+    _assert_nothing_left(webapp_config, import_config)
+
+
+def test_an_unreadable_part_of_a_multi_part_upload_is_named_as_uploaded(
+    client, xlsx_bytes, webapp_config, import_config
+):
+    data = {
+        "xlsx_files": [
+            (io.BytesIO(xlsx_bytes), "set1.xlsx"),
+            (io.BytesIO(b"not a workbook"), "set2.xlsx"),
+        ],
+        "video_files": [(io.BytesIO(b"a"), "set1.mp4"), (io.BytesIO(b"b"), "set2.mp4")],
+        "date": "2026-08-06",
+        "opponent": "Alex",
+        "result": "W",
+    }
+
+    response = client.post("/api/import", data=data, content_type="multipart/form-data")
+
+    assert response.status_code == 400
+    assert response.get_json()["error"].startswith(
+        "set2.xlsx isn't a SwingVision .xlsx export: "
+    )
+    _assert_nothing_left(webapp_config, import_config)

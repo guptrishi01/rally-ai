@@ -16,6 +16,7 @@ const TEXT_FIELDS = [
   'date',
   'opponent',
   'result',
+  'final_score',
   'tracked_identity',
   'location',
   'player_appearance',
@@ -29,6 +30,12 @@ const TEXT_FIELDS = [
   'first_server_set1',
   'first_server_set2',
   'first_server_set3',
+  // The tracker's questions, asked only when no export is attached (the
+  // inputs are not on the form otherwise, so nothing is sent).
+  'host_name',
+  'host_starts',
+  'host_hand',
+  'guest_hand',
 ]
 
 function today(): string {
@@ -43,11 +50,25 @@ function today(): string {
  * (webapp/submissions.py validate_metadata, shared with every front door),
  * and its sentence is shown here verbatim if it refuses.
  */
-function localProblem(metadata: Metadata, exports: File[]): string | null {
+function localProblem(metadata: Metadata, exports: File[], videos: File[]): string | null {
   if (!metadata.date) return 'Add the match date.'
   if (!String(metadata.opponent ?? '').trim()) return "Add your opponent's name."
   if (metadata.result !== 'W' && metadata.result !== 'L') return 'Say whether you won or lost.'
-  if (exports.length === 0) return 'Add the SwingVision export (.xlsx) for this match.'
+  if (exports.length === 0) {
+    // No export: the laptop tracks the video instead (one recording at a time).
+    if (videos.length === 0) {
+      return 'Add the match video for the laptop to track, or the SwingVision export (.xlsx).'
+    }
+    if (videos.length > 1) {
+      return 'Without an export, send one video - the laptop tracks one recording at a time.'
+    }
+    if (videos[0].size === 0) return 'That video file is empty.'
+    if (!String(metadata.host_name ?? '').trim()) {
+      return 'Add your name - the tracker labels your shots with it.'
+    }
+    if (!metadata.host_starts) return 'Say which end you started at.'
+    return null
+  }
   if (exports.some((f) => !isExport(f))) return 'The export has to be the .xlsx file SwingVision saves.'
   if ([...exports].some((f) => f.size === 0)) return 'That export file is empty.'
   return null
@@ -110,6 +131,8 @@ export default function MatchForm({ draft, error, onDraft, onSubmit }: MatchForm
       const value = data.get(key)
       if (typeof value === 'string' && value.trim()) metadata[key] = value.trim()
     }
+    // A ticked box only: an unticked one is ad scoring, the server's default.
+    if (data.get('no_ad') === 'on') metadata.no_ad = 'true'
     return metadata
   }
 
@@ -122,7 +145,7 @@ export default function MatchForm({ draft, error, onDraft, onSubmit }: MatchForm
   function submit(event: React.FormEvent) {
     event.preventDefault()
     const metadata = collect()
-    const local = localProblem(metadata, exports)
+    const local = localProblem(metadata, exports, videos)
     setProblem(local)
     if (local) return
     if (!consent) {
@@ -174,6 +197,35 @@ export default function MatchForm({ draft, error, onDraft, onSubmit }: MatchForm
         defaultValue={d.result}
       />
 
+      {/* What the laptop's "Games & sets" review step checks the games against.
+          The server reads it (tracking.rules.parse_score) and its sentence is
+          shown below if it cannot. */}
+      <label className="block">
+        <span className="field-label">Final score, if you know it</span>
+        <input
+          type="text"
+          name="final_score"
+          autoComplete="off"
+          autoCapitalize="off"
+          className="field num"
+          placeholder="7-6(2), 6-2"
+          data-testid="final-score"
+          defaultValue={d.final_score ?? ''}
+        />
+        <span className="mt-2 block text-[12px] leading-relaxed text-[var(--color-dim)]">
+          Your games first in each set; a tiebreak loser&rsquo;s points in brackets.
+        </span>
+      </label>
+
+      {/* Which points are break points depends on the format. */}
+      <label className="m-consent" data-testid="no-ad">
+        <input type="checkbox" name="no_ad" defaultChecked={d.no_ad === 'true'} />
+        <span>
+          <strong className="font-medium">No-ad scoring.</strong> Tick if deuce was a single
+          deciding point.
+        </span>
+      </label>
+
       <div className="grid grid-cols-1 gap-6">
         <Segmented
           name="energy_rating"
@@ -192,8 +244,8 @@ export default function MatchForm({ draft, error, onDraft, onSubmit }: MatchForm
       <div className="m-filebox">
         <span className="field-label">SwingVision export</span>
         <p className="text-[13px] leading-relaxed text-[var(--color-dim)]">
-          The .xlsx file from SwingVision&rsquo;s Export, saved to Files. Several if the
-          recording was split.
+          If you have one: the .xlsx file from SwingVision&rsquo;s Export, saved to Files.
+          Several if the recording was split. No export? Send just the video below.
         </p>
         <label className="btn btn-ghost mt-3 w-full">
           {exports.length ? 'Change export' : '+ Attach export'}
@@ -213,7 +265,8 @@ export default function MatchForm({ draft, error, onDraft, onSubmit }: MatchForm
       <div className="m-filebox">
         <span className="field-label">Match video</span>
         <p className="text-[13px] leading-relaxed text-[var(--color-dim)]">
-          Optional. From your camera roll &mdash; the full recording if you have it.
+          From your camera roll &mdash; the full recording from a fixed camera. Optional with
+          an export; without one, the laptop tracks this video.
         </p>
         <label className="btn btn-ghost mt-3 w-full">
           {videos.length ? 'Change video' : '+ Attach video'}
@@ -229,6 +282,57 @@ export default function MatchForm({ draft, error, onDraft, onSubmit }: MatchForm
         </label>
         <FileList files={videos} />
       </div>
+
+      {exports.length === 0 && (
+        <div className="m-filebox space-y-6" data-testid="track-questions">
+          <div>
+            <span className="field-label">For the tracker</span>
+            <p className="text-[13px] leading-relaxed text-[var(--color-dim)]">
+              With no export, the laptop reads the match from the video. It waits there until
+              someone presses Start, and takes hours &mdash; most of a night for a whole match.
+            </p>
+          </div>
+          <label className="block">
+            <span className="field-label">Your name</span>
+            <input
+              type="text"
+              name="host_name"
+              autoComplete="off"
+              className="field"
+              placeholder="e.g. Rishi"
+              data-testid="host-name"
+              defaultValue={d.host_name ?? ''}
+            />
+          </label>
+          <Segmented
+            name="host_starts"
+            label="You started at"
+            options={[
+              ['near', 'Camera end'],
+              ['far', 'Far end'],
+            ]}
+            defaultValue={d.host_starts}
+          />
+          <Segmented
+            name="host_hand"
+            label="Your hand"
+            options={[
+              ['right', 'Right'],
+              ['left', 'Left'],
+            ]}
+            defaultValue={d.host_hand ?? 'right'}
+          />
+          <Segmented
+            name="guest_hand"
+            label="Opponent's hand"
+            options={[
+              ['right', 'Right'],
+              ['left', 'Left'],
+            ]}
+            defaultValue={d.guest_hand ?? 'right'}
+          />
+        </div>
+      )}
 
       <details className="m-details">
         <summary>More details (optional)</summary>

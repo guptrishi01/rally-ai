@@ -18,6 +18,19 @@ What is measured:
   tracker bounce on a labelled hit is a *confusion* - a false bounce and a
   missed hit - and is counted as such. Precision, recall and F1 per kind,
   and the timing error of matched events.
+* **Events by court end** (`events_by_end`) - the same matching, its
+  true positives, false positives and misses split near / far (unknown
+  when neither the label nor the tracker says which), with timing median
+  / P90 per end and labels set aside as uncertain per end. Each precision,
+  recall and F1 carries a 95% **cluster-bootstrap** interval: the complete
+  windows, not the events, are resampled, because neighbouring frames and
+  shots of one rally are not independent. A statistic with events in fewer
+  than `BootstrapConfig.min_windows` windows gets no interval, with a note.
+* **Event timing, tolerance mAP** (`timing_map`) - beside the one-to-one
+  matching, SoccerNet-style average precision per class (hit, bounce) at
+  several tolerances (default 1, 2, 4 and 8 frames), ranked by the
+  tracker's confidence, and its mean over tolerances; split near / far
+  where the labels (or the hitter's end) say which.
 * **Hitter, stroke, result** - on matched hits: accuracy over the hits
   the tracker gave an answer for, and its abstain rate ("Unclear", or no
   hitter). Corrections made in review are scored **apart**: a reviewer
@@ -35,10 +48,173 @@ from collections import Counter
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 
-from .benchmark import TrackerView
+import numpy as np
+
+from .benchmark import TrackerView, end_of, is_hidden
 from .evaluate import Distribution, Ratio, compare_footage, stroke_family
 
 _JOINT = ("hit", "bounce")
+MAP_TOLERANCES_FRAMES = (1, 2, 4, 8)
+MAP_CLASSES = ("hit", "bounce")
+EVENT_KINDS = ("hit", "bounce", "net")
+ENDS = ("near", "far", "unknown")
+_STATISTICS = ("precision", "recall", "f1")
+
+
+@dataclass(frozen=True)
+class BootstrapConfig:
+    """How the per-end event intervals are resampled.
+
+    Attributes:
+        resamples: Bootstrap resamples of the complete windows.
+        seed: Seed of the resampling, so a report can be reproduced.
+        level: Coverage of the percentile interval (0.95 = 95%).
+        min_windows: Fewest windows holding a statistic's events that an
+            interval is given for; with fewer, resampling them says little
+            and none is claimed.
+    """
+
+    resamples: int = 2000
+    seed: int = 0
+    level: float = 0.95
+    min_windows: int = 3
+
+    def __post_init__(self) -> None:
+        """Checks the settings.
+
+        Raises:
+            ValueError: For fewer than one resample, a level outside (0, 1)
+                or fewer than two windows as the minimum.
+        """
+        if self.resamples < 1:
+            raise ValueError("The bootstrap needs at least one resample.")
+        if not 0 < self.level < 1:
+            raise ValueError("The bootstrap's interval level must be between 0 and 1.")
+        if self.min_windows < 2:
+            raise ValueError("A bootstrap interval needs at least two windows to resample.")
+
+
+def _ratio_values(numerator: np.ndarray, denominator: np.ndarray) -> np.ndarray:
+    """A ratio per resample, NaN where its denominator is 0 (undefined)."""
+    out = np.full(numerator.shape, np.nan)
+    defined = denominator > 0
+    out[defined] = numerator[defined] / denominator[defined]
+    return out
+
+
+def _informative_windows(table: np.ndarray) -> dict[str, int]:
+    """How many windows can move each statistic: those holding its terms.
+
+    A window with no tracker event says nothing about precision, one with
+    no labelled event nothing about recall, and an empty one nothing about
+    F1; resampling such windows only changes how often the others are
+    drawn, so they are not counted towards an interval's windows.
+    """
+    tp, fp, fn = table[:, 0], table[:, 1], table[:, 2]
+    return {
+        "precision": int(((tp + fp) > 0).sum()),
+        "recall": int(((tp + fn) > 0).sum()),
+        "f1": int(((tp + fp + fn) > 0).sum()),
+    }
+
+
+def cluster_bootstrap(
+    counts: Sequence[tuple[int, int, int]],
+    config: BootstrapConfig = BootstrapConfig(),
+) -> tuple[dict | None, str | None]:
+    """Cluster-bootstrap intervals of precision, recall and F1 (95% by default).
+
+    Each cluster is one complete labelled window, given as its (true
+    positives, false positives, false negatives). Windows are drawn with
+    replacement, their counts summed, and the statistic recomputed; the
+    interval is the percentile interval, at `config.level`, of the
+    resamples where the statistic is defined (a resample with no tracker
+    event has no precision, for instance).
+
+    A statistic gets an interval only when at least `config.min_windows`
+    windows hold its terms (`_informative_windows`): one window with
+    events among several empty ones would otherwise give a zero-width
+    interval that claims a certainty the labels do not have.
+
+    Args:
+        counts: (tp, fp, fn) per window, in a fixed order.
+        config: Resampling settings.
+
+    Returns:
+        (intervals, note). `intervals` maps "precision", "recall" and
+        "f1" to `{"low", "high", "level", "resamples", "of", "windows",
+        "complete_windows"}` (`resamples` defined out of `of` drawn;
+        `windows` the windows holding the statistic's terms, out of
+        `complete_windows`), or to None when it has no interval. It is
+        None altogether when no statistic has one. `note` says plainly
+        why each missing interval is missing, or is None.
+    """
+    windows = len(counts)
+    table = np.asarray(counts, dtype=float).reshape(windows, 3)
+    informative = _informative_windows(table)
+    level = f"{config.level:.0%}"
+    reasons = [
+        f"{name} has events in {informative[name]} of {windows} complete window(s)"
+        for name in _STATISTICS
+        if informative[name] < config.min_windows
+    ]
+    note = (
+        (
+            f"no {level} interval for " + "; ".join(reasons) + f" - it needs events in at "
+            f"least {config.min_windows} windows, because windows, not events, are resampled"
+        )
+        if reasons
+        else None
+    )
+    if len(reasons) == len(_STATISTICS):
+        return None, note + "."
+    rng = np.random.default_rng(config.seed)
+    draws = rng.integers(0, windows, size=(config.resamples, windows))
+    tp, fp, fn = (table[draws, k].sum(axis=1) for k in range(3))
+    values = {
+        "precision": _ratio_values(tp, tp + fp),
+        "recall": _ratio_values(tp, tp + fn),
+        "f1": _ratio_values(2 * tp, 2 * tp + fp + fn),
+    }
+    tail = (1.0 - config.level) / 2 * 100
+    intervals: dict = {}
+    undefined = []
+    for name in _STATISTICS:
+        defined = values[name][~np.isnan(values[name])]
+        if informative[name] < config.min_windows:
+            intervals[name] = None
+            continue
+        if not len(defined):
+            intervals[name] = None
+            undefined.append(name)
+            continue
+        low, high = np.percentile(defined, [tail, 100 - tail])
+        intervals[name] = {
+            "low": round(float(low), 4),
+            "high": round(float(high), 4),
+            "level": config.level,
+            "resamples": int(len(defined)),
+            "of": config.resamples,
+            "windows": informative[name],
+            "complete_windows": windows,
+        }
+    if undefined:
+        missing = f"no {level} interval for " + ", ".join(undefined) + ": no resample defined it"
+        note = missing if note is None else f"{note}; {missing}"
+    return intervals, None if note is None else note + "."
+
+
+def _interval_text(interval: Mapping | None) -> str:
+    """An interval for a person, with how many resamples and windows made it.
+
+    E.g. " [95% CI 0.40-0.90; 1385/2000 resamples, 3 windows]".
+    """
+    if interval is None:
+        return ""
+    return (
+        f" [{interval['level']:.0%} CI {interval['low']:.2f}-{interval['high']:.2f};"
+        f" {interval['resamples']}/{interval['of']} resamples, {interval['windows']} windows]"
+    )
 
 
 def _frame(pts: float, fps: float) -> int:
@@ -73,6 +249,132 @@ def match_events(
             used_t.add(j)
             pairs.append((i, j))
     return sorted(pairs)
+
+
+def average_precision(
+    labels: Sequence[float],
+    predictions: Sequence[tuple[float, float]],
+    tolerance_frames: int,
+    fps: float,
+) -> float | None:
+    """Average precision of event spotting at one frame tolerance.
+
+    Predictions are taken in falling confidence (ties: earlier first); each
+    takes the nearest labelled event within the tolerance not yet taken (a
+    true positive) or is a false positive. AP is the area under the
+    precision-recall curve with precision made non-increasing (all-point
+    interpolation), computed per tolerance as SoccerNet's action spotting
+    does.
+
+    Args:
+        labels: Labelled moments (PTS seconds).
+        predictions: (moment, confidence) pairs.
+        tolerance_frames: Largest frame difference a match may have.
+        fps: Frames per second.
+
+    Returns:
+        AP in [0, 1]; None when there is no labelled event (undefined).
+    """
+    if not labels:
+        return None
+    truth = sorted(_frame(t, fps) for t in labels)
+    taken = [False] * len(truth)
+    hits = []
+    for moment, _ in sorted(predictions, key=lambda p: (-float(p[1]), float(p[0]))):
+        at = _frame(moment, fps)
+        best = None
+        for k, frame in enumerate(truth):
+            gap = abs(frame - at)
+            if not taken[k] and gap <= tolerance_frames and (best is None or gap < best[0]):
+                best = (gap, k)
+        if best is not None:
+            taken[best[1]] = True
+        hits.append(best is not None)
+    tp = 0
+    precision, recall = [], []
+    for n, hit in enumerate(hits, start=1):
+        tp += hit
+        precision.append(tp / n)
+        recall.append(tp / len(truth))
+    for k in range(len(precision) - 2, -1, -1):
+        precision[k] = max(precision[k], precision[k + 1])
+    area, last = 0.0, 0.0
+    for p, r in zip(precision, recall, strict=True):
+        area += p * (r - last)
+        last = r
+    return area
+
+
+def tolerance_map(
+    labels: Sequence[Mapping],
+    predictions: Sequence[Mapping],
+    fps: float,
+    *,
+    tolerances_frames: Sequence[int] = MAP_TOLERANCES_FRAMES,
+    classes: Sequence[str] = MAP_CLASSES,
+) -> dict:
+    """Tolerance mAP per class, and split by court end, for event spotting.
+
+    Args:
+        labels: Labelled events `{"kind", "pts", "end"?}` (`end` "near" /
+            "far" when known).
+        predictions: Tracker events `{"kind", "pts", "confidence"?,
+            "end"?}`; a missing confidence ranks as 1.0.
+        fps: Frames per second (tolerances are frames of this video).
+        tolerances_frames: The tolerances.
+        classes: Event kinds scored.
+
+    Returns:
+        `{"fps", "tolerances_frames", "tolerances_s", "classes": {kind:
+        {"labels", "predictions", "ap": {tolerance: AP}, "map", "by_end":
+        {end: same}}}, "map"}`. A class's `map` is its mean AP over the
+        tolerances; the top-level `map` the mean over classes with labels.
+        For an end, labels of that end are scored against predictions of
+        that end or of no stated end (an unplaced prediction can only
+        count against).
+    """
+
+    def scored(kind_labels: Sequence[Mapping], kind_preds: Sequence[Mapping]) -> dict:
+        moments = [float(e["pts"]) for e in kind_labels]
+        ranked = [
+            (float(e["pts"]), 1.0 if e.get("confidence") is None else float(e["confidence"]))
+            for e in kind_preds
+        ]
+        ap = {str(t): average_precision(moments, ranked, int(t), fps) for t in tolerances_frames}
+        known = [v for v in ap.values() if v is not None]
+        return {
+            "labels": len(moments),
+            "predictions": len(ranked),
+            "ap": ap,
+            "map": sum(known) / len(known) if known else None,
+        }
+
+    out = {
+        "fps": fps,
+        "tolerances_frames": [int(t) for t in tolerances_frames],
+        "tolerances_s": [round(int(t) / fps, 4) if fps else None for t in tolerances_frames],
+        "classes": {},
+    }
+    for kind in classes:
+        kind_labels = [e for e in labels if e.get("kind") == kind]
+        kind_preds = [e for e in predictions if e.get("kind") == kind]
+        entry = scored(kind_labels, kind_preds)
+        entry["by_end"] = {}
+        for end in ("near", "far"):
+            end_labels = [e for e in kind_labels if e.get("end") == end]
+            if end_labels:
+                entry["by_end"][end] = scored(
+                    end_labels, [e for e in kind_preds if e.get("end") in (None, end)]
+                )
+        out["classes"][kind] = entry
+    known = [c["map"] for c in out["classes"].values() if c["map"] is not None]
+    out["map"] = sum(known) / len(known) if known else None
+    return out
+
+
+def _map_text(value: float | None) -> str:
+    """An AP or mAP for a person."""
+    return "n/a" if value is None else f"{value:.2f}"
 
 
 @dataclass(frozen=True)
@@ -132,6 +434,68 @@ class EventScore:
             "f1": self.f1,
             "timing_ms": self.timing_ms.to_dict(),
         }
+
+
+@dataclass(frozen=True)
+class EndEventScore:
+    """Detection of one event kind at one court end, with its intervals.
+
+    A matched pair takes the label's end (the tracker's when the label's
+    is unknown), a miss the label's, and a false event the tracker's.
+
+    Attributes:
+        end: "near", "far" or "unknown".
+        score: Counts, precision, recall, F1 and timing at this end.
+        windows: Complete windows the counts come from.
+        set_aside: Labels of this kind at this end in those windows left
+            out as uncertain - neither found nor missed.
+        ci95: `cluster_bootstrap` intervals, or None. Named for the
+            default level; each interval records its own `level`.
+        note: Why an interval is missing, when one is.
+    """
+
+    end: str
+    score: EventScore
+    windows: int
+    set_aside: int = 0
+    ci95: dict | None = None
+    note: str | None = None
+
+    def to_dict(self) -> dict:
+        """Serialises to plain JSON-ready types.
+
+        Returns:
+            The score's own fields plus end, windows, set_aside, ci95 and
+            note.
+        """
+        return {
+            **self.score.to_dict(),
+            "end": self.end,
+            "windows": self.windows,
+            "set_aside": self.set_aside,
+            "ci95": self.ci95,
+            "note": self.note,
+        }
+
+    def line(self) -> str:
+        """The end's scores as one line, every figure with its denominator.
+
+        Returns:
+            The line.
+        """
+        score, ci = self.score, self.ci95 or {}
+        f1 = "n/a" if score.f1 is None else f"{score.f1:.2f}"
+        shown = (
+            f"      {self.end:<8} precision {score.precision}{_interval_text(ci.get('precision'))}"
+            f"  recall {score.recall}{_interval_text(ci.get('recall'))}"
+            f"  F1 {f1}{_interval_text(ci.get('f1'))}  timing ms {score.timing_ms}"
+            f"  complete windows {self.windows}"
+        )
+        if self.set_aside:
+            shown += f"  set aside {self.set_aside}"
+        if self.note:
+            shown += f"  ({self.note})"
+        return shown
 
 
 @dataclass(frozen=True)
@@ -214,12 +578,21 @@ def _tracker_events(view: TrackerView, low: float, high: float) -> list[dict]:
                     "hitter": view.side_of(row.player),
                     "stroke": row.stroke,
                     "result": result if result in ("in", "out", "net") else None,
+                    "end": row.hit_side if row.hit_side in ("near", "far") else None,
                 }
             )
     for kind, found in (("bounce", view.bounces), ("net", view.nets)):
         for event in found or []:
             if low <= event["pts"] <= high:
-                events.append({"kind": kind, "pts": float(event["pts"])})
+                half = event.get("half")
+                events.append(
+                    {
+                        "kind": kind,
+                        "pts": float(event["pts"]),
+                        "confidence": event.get("confidence"),
+                        "end": half if half in ("near", "far") else None,
+                    }
+                )
     return sorted(events, key=lambda e: e["pts"])
 
 
@@ -242,6 +615,11 @@ class BenchmarkReport:
         boundaries: Start / end error of found points, seconds.
         set_aside: Labels left out as uncertain, per kind.
         notes: Plain caveats.
+        timing_map: `tolerance_map` over the complete windows' hits and
+            bounces (empty when there are no complete windows).
+        events_by_end: `{kind: {end: EndEventScore}}` over the complete
+            windows; an end appears when it has a count or a set-aside
+            label (empty when there are no complete windows).
     """
 
     match: str
@@ -258,6 +636,8 @@ class BenchmarkReport:
     boundaries: dict
     set_aside: dict
     notes: tuple[str, ...] = ()
+    timing_map: dict = field(default_factory=dict)
+    events_by_end: dict = field(default_factory=dict)
 
     def to_dict(self) -> dict:
         """Serialises to plain JSON-ready types.
@@ -291,6 +671,8 @@ class BenchmarkReport:
             "  Ball",
             f"    seen by person, tracker had a ball  {ball['detected']}",
             f"    person saw none, tracker had one    {ball['false_ball']}",
+            f"    hidden (there, not seen), not scored {ball['hidden']} "
+            f"(tracker had a ball on {ball['hidden_tracker_ball']})",
             f"    error px, all                       {ball['error_px']['all']}",
         ]
         for name in ("near", "far", "unknown"):
@@ -303,6 +685,15 @@ class BenchmarkReport:
             f"  Events in {self.events['windows']} complete window(s), matched within "
             f"{self.tolerance_frames} frame(s) ({self.tolerance_s:.2f} s)"
         )
+        for kind, entry in ((self.timing_map or {}).get("classes") or {}).items():
+            if not entry["labels"]:
+                continue
+            aps = ", ".join(f"{t}f {_map_text(v)}" for t, v in entry["ap"].items())
+            ends = "".join(f"; {end} {_map_text(e['map'])}" for end, e in entry["by_end"].items())
+            out.append(
+                f"    {kind:<7} tolerance AP {aps}; mAP {_map_text(entry['map'])} "
+                f"({entry['labels']} labelled){ends}"
+            )
         for kind in ("hit", "bounce", "net"):
             score = self.events[kind]
             if not score.available:
@@ -313,6 +704,7 @@ class BenchmarkReport:
                 f"    {kind:<7} precision {score.precision}  recall {score.recall}  F1 {f1}  "
                 f"timing ms {score.timing_ms}"
             )
+            out.extend(e.line() for e in (self.events_by_end.get(kind) or {}).values())
         if self.confusions:
             shown = ", ".join(f"{k} {v}" for k, v in sorted(self.confusions.items()))
             out.append(f"    hit/bounce confusions  {shown}")
@@ -355,15 +747,65 @@ class BenchmarkReport:
         return out
 
 
+def _label_end(label: Mapping, view: TrackerView) -> str | None:
+    """The court end of a labelled event: its own, else (a hit) its hitter's."""
+    end = label.get("end")
+    if end is None and label.get("kind") == "hit":
+        end = end_of(view, label.get("hitter"), float(label["pts"]))
+    return end if end in ("near", "far") else None
+
+
+def _by_end(
+    per_window: Sequence[Counter],
+    timing: Mapping[tuple[str, str], list[float]],
+    set_aside: Counter,
+    available: Mapping[str, bool],
+    config: BootstrapConfig,
+) -> dict:
+    """Per kind and end: the scores and their cluster-bootstrap intervals."""
+    out = {}
+    for kind in EVENT_KINDS:
+        ends = {}
+        for end in ENDS:
+            rows = [
+                tuple(window[(kind, end, what)] for what in ("tp", "fp", "fn"))
+                for window in per_window
+            ]
+            tp, fp, fn = (sum(row[k] for row in rows) for k in range(3))
+            aside = set_aside[(kind, end)]
+            if not (tp or fp or fn or aside):
+                continue
+            ci95, note = cluster_bootstrap(rows, config)
+            ends[end] = EndEventScore(
+                end=end,
+                score=EventScore(
+                    kind, tp, fp, fn, Distribution.of(timing[(kind, end)]), available[kind]
+                ),
+                windows=len(per_window),
+                set_aside=aside,
+                ci95=ci95,
+                note=note,
+            )
+        out[kind] = ends
+    return out
+
+
 def _hits(ratio: Mapping) -> dict:
     """A Ratio's dict back to constructor arguments."""
     return {"hits": ratio["hits"], "total": ratio["total"]}
 
 
 def _score_ball(data: Mapping, view: TrackerView, within_px: float) -> dict:
-    """The ball-localisation section."""
+    """The ball-localisation section.
+
+    A label saying the ball is there but hidden (tier "hidden") is neither
+    a position nor a no-ball frame: it is counted under `hidden` (and how
+    many of those the tracker placed a ball on under `hidden_tracker_ball`)
+    and kept out of both the detection and the false-ball rates.
+    """
     errors, by_end, by_tracker = [], {}, {}
     seen = detected = none_said = false_ball = not_covered = close = 0
+    hidden = hidden_has = 0
     for label in data["ball"]:
         if label.get("uncertain"):
             continue
@@ -382,12 +824,17 @@ def _score_ball(data: Mapping, view: TrackerView, within_px: float) -> dict:
             close += error <= within_px
             by_end.setdefault(label.get("end") or "unknown", []).append(error)
             by_tracker.setdefault(tracker["state"], []).append(error)
+        elif is_hidden(label):
+            hidden += 1
+            hidden_has += has
         else:
             none_said += 1
             false_ball += has
     return {
-        "labelled": seen + none_said,
+        "labelled": seen + none_said + hidden,
         "not_covered": not_covered,
+        "hidden": hidden,
+        "hidden_tracker_ball": hidden_has,
         "detected": Ratio(detected, seen),
         "false_ball": Ratio(false_ball, none_said),
         "within_px": within_px,
@@ -406,6 +853,8 @@ def score(
     *,
     tolerance_s: float = 0.15,
     within_px: float = 10.0,
+    map_tolerances_frames: Sequence[int] = MAP_TOLERANCES_FRAMES,
+    bootstrap: BootstrapConfig | None = None,
 ) -> BenchmarkReport:
     """Scores the tracker against a match's benchmark labels.
 
@@ -416,6 +865,10 @@ def score(
         tolerance_s: Event matching tolerance; frames = round(tolerance x
             fps), 0.15 s being the public bounce/hit benchmark's rule.
         within_px: The "close enough" ball distance reported as a ratio.
+        map_tolerances_frames: Tolerances (frames of this video) for the
+            tolerance mAP of hits and bounces.
+        bootstrap: Resampling of the per-end intervals; the defaults
+            (2000 resamples, seed 0, at least 3 windows) when omitted.
 
     Returns:
         The report.
@@ -429,16 +882,40 @@ def score(
 
     ball = _score_ball(data, view, within_px)
 
-    counts = {kind: Counter() for kind in ("hit", "bounce", "net")}
+    counts = {kind: Counter() for kind in EVENT_KINDS}
     timing = {kind: [] for kind in counts}
+    end_timing = {(kind, end): [] for kind in EVENT_KINDS for end in ENDS}
+    end_set_aside = Counter()
+    per_window = []
     confusions = Counter()
     sampled_pairs = []
+    map_labels, map_predictions = [], []
     complete = [w["sample"] for w in data["windows"] if w.get("complete")]
     for sample_id in complete:
         sample = samples[sample_id]
         low, high = float(sample["start"]), float(sample["end"])
         labels = [e for e in data["events"] if e.get("sample") == sample_id and e.get("real", True)]
         ours = _tracker_events(view, low, high)
+        map_predictions += ours
+        window = Counter()
+        per_window.append(window)
+
+        def tally(kind: str, end: str | None, what: str, window: Counter = window) -> None:
+            """Counts one outcome overall, at its end and in its window."""
+            end = end if end in ("near", "far") else "unknown"
+            counts[kind][what] += 1
+            window[(kind, end, what)] += 1
+
+        for label in labels:
+            label_end = _label_end(label, view)
+            if label.get("uncertain"):
+                if label["kind"] in EVENT_KINDS:
+                    end_set_aside[(label["kind"], label_end or "unknown")] += 1
+                continue
+            if label["kind"] in MAP_CLASSES:
+                map_labels.append(
+                    {"kind": label["kind"], "pts": float(label["pts"]), "end": label_end}
+                )
         for group in (_JOINT, ("net",)):
             group_labels = [e for e in labels if e["kind"] in group]
             group_ours = [e for e in ours if e["kind"] in group]
@@ -449,21 +926,26 @@ def score(
                 label, event = group_labels[i], group_ours[j]
                 if label.get("uncertain"):
                     continue  # an excluded label: neither found nor missed, its match ignored
+                label_end = _label_end(label, view)
                 if label["kind"] == event["kind"]:
-                    counts[label["kind"]]["tp"] += 1
-                    timing[label["kind"]].append(abs(label["pts"] - event["pts"]) * 1000)
+                    end = label_end or event.get("end")
+                    end = end if end in ("near", "far") else "unknown"
+                    tally(label["kind"], end, "tp")
+                    error = abs(label["pts"] - event["pts"]) * 1000
+                    timing[label["kind"]].append(error)
+                    end_timing[(label["kind"], end)].append(error)
                     if label["kind"] == "hit":
                         sampled_pairs.append((label, event))
                 else:
-                    counts[event["kind"]]["fp"] += 1
-                    counts[label["kind"]]["fn"] += 1
+                    tally(event["kind"], event.get("end"), "fp")
+                    tally(label["kind"], label_end, "fn")
                     confusions[f"{event['kind']}->{label['kind']}"] += 1
             for i, label in enumerate(group_labels):
                 if i not in matched_l and not label.get("uncertain"):
-                    counts[label["kind"]]["fn"] += 1
+                    tally(label["kind"], _label_end(label, view), "fn")
             for j, event in enumerate(group_ours):
                 if j not in matched_t:
-                    counts[event["kind"]]["fp"] += 1
+                    tally(event["kind"], event.get("end"), "fp")
     available = {"hit": True, "bounce": view.bounces is not None, "net": view.nets is not None}
     events = {
         kind: EventScore(
@@ -477,6 +959,9 @@ def score(
         for kind in counts
     }
     events["windows"] = len(complete)
+    events_by_end = _by_end(
+        per_window, end_timing, end_set_aside, available, bootstrap or BootstrapConfig()
+    )
 
     correction_pairs = []
     rejected = Counter({"none": 0, "bounce": 0, "other": 0})
@@ -542,4 +1027,10 @@ def score(
         boundaries=boundaries,
         set_aside=dict(set_aside),
         notes=tuple(notes),
+        timing_map=(
+            tolerance_map(map_labels, map_predictions, fps, tolerances_frames=map_tolerances_frames)
+            if complete
+            else {}
+        ),
+        events_by_end=events_by_end,
     )

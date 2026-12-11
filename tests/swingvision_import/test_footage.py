@@ -631,6 +631,8 @@ def test_predict_condensed_center_falls_inside_the_video():
 
     assert center is not None
     assert 0.0 <= center <= length
+    # A point the sheet does not have gets no prediction.
+    assert footage.predict_condensed_center(shots_by_point, 9, length, min_padding=4.0) is None
 
 
 def test_locate_point_in_condensed_parses_a_found_verdict():
@@ -1010,3 +1012,133 @@ def test_a_point_staged_with_no_winner_can_never_be_agreed_with():
     assert footage.compare(_verdict(), _point(), _window()) == "agrees"
     half = _point(point_won=True, point_end_type=None)
     assert footage.compare(_verdict(), half, _window()) == "inconclusive"
+
+
+# ---------------------------------------------------------------------------
+# Edge cases: finding ffmpeg, reading its output, and failing calls
+# ---------------------------------------------------------------------------
+
+
+def test_without_the_bundled_ffmpeg_the_one_on_path_is_used(monkeypatch):
+    monkeypatch.setitem(__import__("sys").modules, "imageio_ffmpeg", None)  # import fails
+    monkeypatch.setattr(footage.shutil, "which", lambda name: "/usr/bin/ffmpeg")
+    assert footage.ffmpeg_exe() == "/usr/bin/ffmpeg"
+
+    monkeypatch.setattr(footage.shutil, "which", lambda name: None)
+    with pytest.raises(footage.FootageError, match="No ffmpeg available"):
+        footage.ffmpeg_exe()
+
+
+def test_offset_from_audio_returns_nothing_when_no_shot_falls_inside_the_recording():
+    # Five seconds of audio, shots at 100 s and 200 s: no offset puts any
+    # shot over the audio, so every offset scores the same (nothing).
+    assert footage.offset_from_audio(_clicks([1.0, 3.0], seconds=5), [100.0, 200.0]) is None
+
+
+def test_an_ffmpeg_failure_while_extracting_frames_is_reported(monkeypatch, tmp_path):
+    def broken(command, **kwargs):
+        return subprocess.CompletedProcess(command, 1, stdout="", stderr="moov atom not found")
+
+    monkeypatch.setattr(footage.subprocess, "run", broken)
+    with pytest.raises(footage.FootageError, match="ffmpeg failed: moov atom not found"):
+        footage.extract_frames(tmp_path / "match.mp4", 1.0, 2.0, 4, 320, ffmpeg="ffmpeg")
+
+
+def test_a_frame_smaller_than_one_block_has_nothing_player_sized():
+    assert not footage._crowded(np.ones((20, 20), dtype=bool)).any()
+
+
+def test_a_ppm_stream_stops_at_a_bad_header_or_a_cut_off_frame():
+    import io
+
+    frame = b"P6\n2 1\n255\n" + bytes(range(6))
+    frames = list(footage._read_ppm_frames(io.BytesIO(frame + b"P6\n2 1\n255\n\x00\x01")))
+    assert len(frames) == 1 and frames[0].shape == (1, 2, 3)  # the cut-off second frame dropped
+    assert list(footage._read_ppm_frames(io.BytesIO(b"JUNK\nnot\nppm\n"))) == []
+
+
+def test_a_ball_path_that_cannot_be_encoded_is_left_out(tiny_video, monkeypatch):
+    def no_binary(command, **kwargs):
+        raise OSError("no ffmpeg")
+
+    def fails(command, **kwargs):
+        return subprocess.CompletedProcess(command, 1, stdout=b"")
+
+    monkeypatch.setattr(footage, "compose_ball_path", lambda frames, expected: np.zeros((4, 4, 3)))
+    monkeypatch.setattr(footage.subprocess, "run", no_binary)
+    assert footage.ball_path_image(tiny_video, 0.0, 1.0, 320) is None
+    monkeypatch.setattr(footage.subprocess, "run", fails)
+    assert footage.ball_path_image(tiny_video, 0.0, 1.0, 320) is None
+
+
+def _bad_request(message: str) -> anthropic.BadRequestError:
+    request = httpx.Request("POST", "https://api.anthropic.com/v1/messages")
+    return anthropic.BadRequestError(
+        message=message, response=httpx.Response(400, request=request), body=None
+    )
+
+
+def test_a_request_the_api_rejects_for_another_reason_is_not_retried():
+    client = _FakeClient(errors=[_bad_request("image too large")])
+
+    with pytest.raises(footage.FootageError, match="rejected by the API: image too large"):
+        footage.judge_point(
+            client, footage.FootageConfig(), _window(), _frames(), None,
+            footage.FallbackSwitch(True),
+        )
+    assert len(client.messages.calls) == 1
+
+
+def test_a_shot_with_no_time_is_left_out_of_the_fingerprint():
+    shots = [
+        _fingerprint_shot(1, 1, "Me", "Serve", 10.0),
+        _fingerprint_shot(1, 2, "You", "Forehand", None),
+    ]
+    assert [f.stroke for f in footage.fingerprint_point(shots, "Me")] == ["Serve"]
+
+
+def _locate(client, **config):
+    settings = footage.FootageConfig(retry_base_delay=0.0, **config)
+    return footage.locate_point_in_condensed(
+        client,
+        settings,
+        [footage.ShotFingerprint("tracked", "Serve", "Flat", 70)],
+        _frames(),
+        window_seconds=50.0,
+        fallbacks=footage.FallbackSwitch(True),
+    )
+
+
+def test_locating_a_rally_drops_rejected_fallbacks_and_reads_a_fenced_answer():
+    client = _FakeClient(
+        response_text="```json\n" + _retrieval_json() + "\n```",
+        errors=[_bad_request("fallbacks: unsupported")],
+    )
+    verdict = _locate(client)
+    assert verdict.found is True
+    assert "fallbacks" in client.messages.calls[0]
+    assert "fallbacks" not in client.messages.calls[1]
+
+
+def test_locating_a_rally_retries_a_transient_failure():
+    client = _FakeClient(response_text=_retrieval_json(), errors=[_api_error(429)])
+    assert _locate(client, max_attempts=2).found is True
+    assert len(client.messages.calls) == 2
+
+
+@pytest.mark.parametrize(
+    "client, message",
+    [
+        (lambda: _FakeClient(errors=[_bad_request("image too large")]), "image too large"),
+        (lambda: _FakeClient(errors=[OSError("disk gone")]), "disk gone"),
+        (lambda: _FakeClient(errors=[_api_error(500)] * 2), "boom"),
+        (lambda: _FakeClient(response_text="not json"), "Expecting value"),
+    ],
+)
+def test_a_retrieval_call_that_cannot_succeed_raises(client, message):
+    fake = client()
+    with pytest.raises(footage.FootageError, match=f"Retrieval call failed: .*{message}"):
+        _locate(fake, max_attempts=2)
+    # A rejected, broken or unreadable call is not tried again; a transient
+    # one is, up to max_attempts.
+    assert len(fake.messages.calls) == (2 if message == "boom" else 1)

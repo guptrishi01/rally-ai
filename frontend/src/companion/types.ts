@@ -63,6 +63,10 @@ export interface InboxSubmission extends SubmissionView {
   bytes_received: number
   files_verified: number
   ready: boolean
+  /** No export: a single video, which staging registers for tracking on the laptop. */
+  track_video?: boolean
+  /** Notes staging wrote about the upload (e.g. the same export, byte for byte, as another). */
+  upload_notes: string[]
 }
 
 export interface PairedDevice {
@@ -96,6 +100,14 @@ export interface StagedSubmission extends SubmissionView {
   flags?: unknown[]
   import_notes?: string[]
   upload_notes?: string[]
+  /** Open items of the laptop's "Games & sets" review step; absent or null when not reported. */
+  games_remaining?: number | null
+  /**
+   * Present when the match was sent with a video and no export: it is
+   * registered for tracking and waits for Start on the laptop ("ready"),
+   * then "running", "staged" once tracked.
+   */
+  tracking?: { json_filename: string; state: string; video: string | null } | null
 }
 
 /** The first 12 hex characters of a SHA-256 - what both pages show for a checked file. */
@@ -108,14 +120,19 @@ export function spacedCode(code: string): string {
   return code.length === 8 ? `${code.slice(0, 4)} ${code.slice(4)}` : code
 }
 
-/** 1.2 GB / 340 KB - for file sizes and progress, never for figures that are counted. */
+/**
+ * 1.2 GB / 340 KB - for file sizes and progress, never for figures that are counted.
+ *
+ * Decimal units (1 KB = 1000 bytes), as iOS Files and Android show sizes, so a
+ * 400,000-byte file reads "400 KB" here and "400,000 bytes" on the done screen.
+ */
 export function formatBytes(bytes: number): string {
-  if (bytes < 1024) return `${bytes} B`
+  if (bytes < 1000) return `${bytes} B`
   const units = ['KB', 'MB', 'GB']
-  let value = bytes / 1024
+  let value = bytes / 1000
   let unit = 0
-  while (value >= 1024 && unit < units.length - 1) {
-    value /= 1024
+  while (value >= 1000 && unit < units.length - 1) {
+    value /= 1000
     unit += 1
   }
   return `${value >= 100 ? value.toFixed(0) : value.toFixed(1)} ${units[unit]}`

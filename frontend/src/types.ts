@@ -263,6 +263,9 @@ export interface PointLabel {
   note?: string | null
 }
 
+/** A ball label's finer state; mirrors `tracking.benchmark.VISIBILITY_TIERS`. */
+export type VisibilityTier = 'visible' | 'partly_hidden' | 'hidden' | 'absent'
+
 export interface LabelSample {
   id: string
   kind: 'ball_frame' | 'rally' | 'gap'
@@ -277,6 +280,7 @@ export interface LabelSample {
     | null
     | {
         visibility?: 'visible' | 'not_visible'
+        visibility_tier?: VisibilityTier | null
         x?: number | null
         y?: number | null
         uncertain?: boolean
@@ -623,11 +627,17 @@ export interface TrackingJob {
   opponent: string
   video: string
   started_at: number | null
+  /** 0 for a job prepared from the phone and not yet started. */
   launches: number
-  state: 'running' | 'staged' | 'failed' | 'interrupted'
+  /** 'ready': sent from the phone, waiting for Start on the laptop. */
+  state: 'ready' | 'running' | 'staged' | 'failed' | 'interrupted'
   alive: boolean
   error: string | null
   progress: TrackingProgress | null
+  /** The database id once the staged match has been finalized, else null. */
+  loaded_match_id: number | null
+  /** Where a prepared job came from ("phone"), else null. */
+  prepared_by?: string | null
 }
 
 /** One bounce, already turned to face the hitter's way (hitter at the
@@ -713,6 +723,14 @@ export interface RenderProgress {
   frames_done: number
   frames_total: number
   message: string
+}
+
+/** A finalized match's footage for Film Review. A tracked match lists the
+ *  one recording it was tracked from; `reason` says why when there is none
+ *  (nothing uploaded, or the recording is no longer on disk). */
+export interface MatchMedia {
+  videos: string[]
+  reason: string | null
 }
 
 /** A match's reels, whether a new one can be made (and why not), and the
@@ -883,4 +901,151 @@ export interface SetupCheckResult {
   limits: string[]
   /** data: URL of the annotated preview (JPEG), or null. */
   preview: string | null
+  /** How the court was confirmed by reading the picture more than one way
+   *  (`tracking.setup_check.Confirmation.to_dict`), or null when no reading
+   *  was made. Absent from a response older than the check. */
+  confirmation?: SetupConfirmation | null
+}
+
+/** `tracking.setup_check.Confirmation.to_dict`: the court compared between
+ *  several readings of the same picture or clip. */
+export interface SetupConfirmation {
+  /** "samplings" (a clip's frames blended, then subsets) or
+   *  "perturbations" (a photo, or too few frames: scaled, cropped). */
+  method: 'samplings' | 'perturbations'
+  /** Every reading, in order. */
+  tried: string[]
+  /** The readings that put the court where the reported one is. */
+  agreeing: string[]
+  /** Readings that put it somewhere else, and how far (pixels) from it. */
+  elsewhere: { reading: string; px: number }[]
+  /** Readings that found no court, and why. */
+  abstained: { reading: string; reason: string }[]
+  /** Readings that must agree. */
+  needed: number
+  /** At least `needed` agree and none disagree. */
+  confirmed: boolean
+  /** One plain sentence for the person checking. */
+  note: string
+}
+
+/** Provenance styles in the point replay: the highlight overlays' one rule,
+ *  plus a reviewer's own correction. */
+export type ReplayProvenance = 'measured' | 'interpolated' | 'inferred' | 'user_entered'
+
+/** One tagged value of a replayed shot (`tracking.point_replay._value`). */
+export interface ReplayValue<T = unknown> {
+  value: T | null
+  /** null: the tracker did not tag it (older or synthetic blocks). */
+  provenance: ReplayProvenance | null
+  confidence: number | null
+  source: string | null
+  /** The tracker named it a guess from context, whatever its tag. */
+  guess: boolean
+}
+
+export interface ReplayPosition {
+  xy: [number, number]
+  provenance: ReplayProvenance
+  confidence: number | null
+}
+
+export interface ReplayLanding {
+  /** Mean landing of the refits; null when none could be estimated. */
+  xy: [number, number] | null
+  provenance: 'inferred'
+  source: string | null
+  ok: boolean
+  reason: string | null
+  sigma_m: [number, number] | null
+  ellipse_95: { semi_axes_m: [number, number]; angle_rad: number } | null
+  /** Caveat for the region: the fit's own spread, not a calibrated 95% region; null with no xy. */
+  region_note: string | null
+  contact_height_m: number | null
+  flight_seconds: number | null
+  speed_mps: number | null
+  refits: number | null
+  call: {
+    value: string | null
+    line: string | null
+    clearance_m: number | null
+    wide: boolean
+    reason: string | null
+  }
+  target: string | null
+}
+
+export interface ReplayShot {
+  key: string
+  part: 'point' | 'folded_fault'
+  shot_number: number
+  trace_shot_number: number | null
+  status: 'tracker' | 'edited' | 'added'
+  corrected: string[]
+  time: ReplayValue<number> | null
+  time_uncertainty: number | null
+  player: ReplayValue<string> | null
+  side: ReplayValue<string> | null
+  shot_type: ReplayValue<string> | null
+  stroke: ReplayValue<string> | null
+  result: ReplayValue<string> | null
+  /** Where the hitter's feet were tracked. */
+  hit: (ReplayPosition & { guess: boolean }) | null
+  contact_height: { value: number; provenance: 'inferred'; source: string | null } | null
+  /** A bounce the ball tracker saw. */
+  bounce: (ReplayPosition & { source: string | null }) | null
+  /** An unseen landing estimated from the ball's flight (physics-v1). */
+  landing: ReplayLanding | null
+  flight: {
+    kind: 'ground_line' | 'approximate_arc'
+    points: [number, number, number][]
+    provenance: ReplayProvenance
+    note: string
+  } | null
+  notes: string[]
+}
+
+/** GET /api/pending/<file>/points/<n>/replay (`tracking.point_replay`). */
+export interface PointReplay {
+  available: true
+  source_point_number: number
+  point_number: number
+  kind: string
+  server: string | null
+  server_side: string | null
+  serve_zone: string | null
+  second_serve: boolean
+  folded_fault: boolean
+  ending: PointTracking['ending'] | null
+  host_name: string | null
+  court: {
+    length_m: number
+    singles_width_m: number
+    doubles_width_m: number
+    service_line_from_net_m: number
+    net_y_m: number
+    net_height_centre_m: number
+    net_height_post_m: number
+    net_post_x_m: number
+    frame: string
+  }
+  legend: { style: ReplayProvenance | 'unknown'; text: string }[]
+  shots: ReplayShot[]
+  removed: { trace_shot_number: number | null; kind: string | null }[]
+  precision: {
+    near_depth_m_per_px: number | null
+    far_depth_m_per_px: number | null
+    far_baseline_found: boolean | null
+  } | null
+  summary: {
+    shots: number
+    folded_fault_shots: number
+    hit_positions: number
+    bounces_seen: number
+    bounces_measured: number
+    landings_estimated: number
+    approximate_arcs: number
+    landings_unknown: number
+    statement: string
+  }
 }

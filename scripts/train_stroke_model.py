@@ -2,7 +2,25 @@
 
 Usage:
     python scripts/train_stroke_model.py <work folder> --reference export.xlsx \\
-        --clock-offset 1.99 [--report results.json] [--no-save]
+        --clock-offset 1.99 --labels-dir <folder holding splits.json> \\
+        [--report results.json] [--no-save]
+
+**Split guard - fails closed.** Before anything is read, the recording the
+run was tracked from (its video's SHA-256, `video_checksum` in the work
+folder's `manifest.json`) must be registered in the benchmark split manifest
+(`splits.json` in `--labels-dir`) as **train**. A missing or unreadable
+manifest, a run with no checksum, an unregistered recording, or one in the
+val or test split is refused (exit 2), whether or not the model would be
+saved - measuring on a test recording is tuning on it too. There is no
+override, as in `scripts/export_ball_dataset.py`. Register a recording
+deliberately with `scripts/register_split.py`. The reference export is not
+identified by checksum: it must be the same match's export.
+
+The stroke model pinned as `tracking.models.STROKE_LOGREG`
+(`stroke-logreg-v1`) was trained, before this guard existed, on the
+2026-08-21 match - a TEST recording. This script now refuses that
+recording; the pinned file is left as it is, and that is recorded here so
+nobody reads its agreement on 2026-08-21 as held-out.
 
 `<work folder>` is one tracking run's checkpoint folder (`manifest.json`,
 `calibration.json`, `chunk_*.pkl` - what `scripts/track_match.py` keeps).
@@ -54,7 +72,7 @@ sys.path.insert(0, str(_REPO_ROOT / "src"))
 sys.path.insert(0, str(_REPO_ROOT))
 
 from logging_config import configure_logging  # noqa: E402
-from tracking import models, strokes  # noqa: E402
+from tracking import benchmark, models, strokes  # noqa: E402
 from tracking import stroke_model as sm  # noqa: E402
 from tracking.config import StrokeModelConfig, TrackerConfig  # noqa: E402
 
@@ -106,7 +124,47 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--report", type=Path, help="write the measurements here as JSON")
     parser.add_argument("--out", type=Path, help="model file (default: the weights folder)")
     parser.add_argument("--no-save", action="store_true", help="measure only; write no model")
+    parser.add_argument(
+        "--labels-dir",
+        type=Path,
+        help="the benchmark folder holding the split manifest (splits.json); "
+        "%%LOCALAPPDATA%%\\rally-ai\\benchmark by default. Training is refused unless the "
+        "run's recording is registered there as train",
+    )
     return parser
+
+
+def check_split(work: Path, labels_dir: Path | None) -> str:
+    """Refuses to train on a run unless its recording is registered as train.
+
+    The recording is identified by the video SHA-256 the tracker wrote into
+    the run's `manifest.json` (`video_checksum`), and looked up by that in
+    the benchmark split manifest - never by a file or folder name.
+
+    Args:
+        work: The run's checkpoint folder.
+        labels_dir: The folder holding `splits.json`; the default
+            benchmark folder when None.
+
+    Returns:
+        The recording's SHA-256.
+
+    Raises:
+        benchmark.LabelFileError: When the run's recording is unknown, not
+            registered, or registered outside train, or the split manifest
+            is missing or unreadable.
+    """
+    from tracking.pipeline import CheckpointStore
+
+    config = (
+        benchmark.BenchmarkConfig(labels_dir=labels_dir)
+        if labels_dir is not None
+        else benchmark.BenchmarkConfig()
+    )
+    manifest = CheckpointStore(work).read_manifest() or {}
+    checksum = manifest.get("video_checksum") if isinstance(manifest, dict) else None
+    benchmark.check_recording_split(config, checksum, "train", what="Stroke training")
+    return checksum
 
 
 def load_contexts(work: Path, config: TrackerConfig) -> list:
@@ -359,10 +417,15 @@ def main(argv: list[str] | None = None) -> int:
         argv: Arguments; `sys.argv[1:]` when None.
 
     Returns:
-        The process exit code.
+        The process exit code: 2 when the split guard refuses the run.
     """
     args = build_parser().parse_args(argv)
     configure_logging()
+    try:
+        recording = check_split(args.work, args.labels_dir)
+    except benchmark.LabelFileError as error:
+        print(f"error: {error}", file=sys.stderr)
+        return 2
     from swingvision_import.config import ImportConfig
     from swingvision_import.parse import SwingVisionParser
 
@@ -388,6 +451,8 @@ def main(argv: list[str] | None = None) -> int:
                 Counter(r for r, t in zip(data.reference, data.targets) if t < 0)
             ),
             "clock_offset": args.clock_offset,
+            "recording_sha256": recording,
+            "split": "train",
         },
     }
     report.update(measure(data, choice, config.strokes))
@@ -402,6 +467,8 @@ def main(argv: list[str] | None = None) -> int:
                 "examples": int(data.learnable.sum()),
                 "by_class": report["dataset"]["by_class"],
                 "clock_offset": args.clock_offset,
+                "recording_sha256": recording,
+                "split": "train",
                 "held_out_learned": report["held_out"]["learned"]["agreement"],
                 "held_out_rules": report["held_out"]["rules"]["agreement"],
             }

@@ -97,6 +97,29 @@ def test_ball_localisation_is_scored_by_end_and_tracker_state(labelled):
     assert "error px, far" in text and "Set aside as uncertain: ball 1" in text
 
 
+def test_a_hidden_ball_is_neither_a_no_ball_frame_nor_a_false_ball(labelled):
+    _, tracker, data = labelled
+    weak = _sample(data, "ball_frame", tracker="weak")
+    none = _sample(data, "ball_frame", tracker="none")
+    benchmark.set_ball_label(
+        data, tracker, weak["id"], visibility="not_visible", visibility_tier="hidden", by="me"
+    )
+    benchmark.set_ball_label(
+        data, tracker, none["id"], visibility="not_visible", visibility_tier="hidden", by="me"
+    )
+    ball = benchmark_eval.score(data, tracker).ball
+    assert (ball["hidden"], ball["hidden_tracker_ball"], ball["labelled"]) == (2, 1, 2)
+    assert ball["false_ball"].total == 0 and ball["false_ball"].hits == 0
+    assert ball["detected"].total == 0
+    benchmark.set_ball_label(
+        data, tracker, weak["id"], visibility="not_visible", visibility_tier="absent", by="me"
+    )
+    report = benchmark_eval.score(data, tracker)
+    assert str(report.ball["false_ball"]) == "1/1 (100%)"
+    assert report.ball["hidden"] == 1
+    assert "hidden (there, not seen), not scored 1" in "\n".join(report.lines())
+
+
 def test_ball_labels_off_the_track_are_counted_not_scored(labelled):
     _, tracker, data = labelled
     sample = _sample(data, "ball_frame")
@@ -272,3 +295,247 @@ def test_points_are_scored_with_boundaries_and_winners(labelled):
     assert report.set_aside["points"] == 1
     text = "\n".join(report.lines())
     assert "start error s" in text and "winner (called)" in text
+
+
+# Four complete windows, each around tracker events of the synthetic match.
+# Tracker: hits 10.0 near, 11.0 far, 12.0 near, 13.0 far, 25.0 near, 26.0
+# far; bounces 10.5 far, 11.6 near; a net at 26.2 with no end.
+END_WINDOWS = {
+    "w1": (
+        (9.5, 10.7),
+        [
+            {"kind": "hit", "pts": 10.02, "hitter": "host"},  # near, found, 20 ms
+            {"kind": "bounce", "pts": 10.5, "end": "far"},  # far, found, 0 ms
+        ],
+    ),
+    "w2": (
+        (10.8, 11.8),
+        [
+            {"kind": "hit", "pts": 11.04, "hitter": "guest"},  # far, found, 40 ms
+            {"kind": "hit", "pts": 11.3, "hitter": "guest"},  # far, missed
+        ],  # the tracker's near bounce at 11.6 is a false bounce
+    ),
+    "w3": (
+        (11.9, 13.2),
+        [
+            {"kind": "hit", "pts": 12.06, "hitter": "host"},  # near, found, 60 ms
+            {"kind": "hit", "pts": 13.0, "hitter": "guest", "uncertain": True},  # far, set aside
+        ],
+    ),
+    "w4": (
+        (24.5, 26.5),
+        [
+            {"kind": "hit", "pts": 25.0, "hitter": "host"},  # near, found, 0 ms
+            {"kind": "net", "pts": 26.2, "end": "far"},  # far (label's end), found
+        ],  # the tracker's far hit at 26.0 is a false hit
+    ),
+}
+
+
+def _label_windows(data, tracker, names=tuple(END_WINDOWS)):
+    """Adds and labels the named END_WINDOWS as complete windows."""
+    for name in names:
+        (start, end), events = END_WINDOWS[name]
+        data["samples"].append(
+            {"id": name, "kind": "rally", "start": start, "end": end, "stratum": {}}
+        )
+        benchmark.set_window_labels(
+            data, tracker, name, events=events, point=None, complete=True, by="me"
+        )
+
+
+def _counts(entry):
+    score = entry.score
+    return score.true_positives, score.false_positives, score.false_negatives
+
+
+def test_events_are_split_by_court_end_with_exact_counts_and_timing(labelled):
+    _, tracker, data = labelled
+    _label_windows(data, tracker)
+    report = benchmark_eval.score(data, tracker)
+    by_end = report.events_by_end
+    hit_near, hit_far = by_end["hit"]["near"], by_end["hit"]["far"]
+    assert _counts(hit_near) == (3, 0, 0)
+    assert hit_near.score.timing_ms.median == 20.0
+    assert hit_near.score.timing_ms.p90 == 52.0  # 90th percentile of 0, 20 and 60 ms
+    assert _counts(hit_far) == (1, 1, 1)
+    assert (hit_far.score.timing_ms.median, hit_far.score.timing_ms.p90) == (40.0, 40.0)
+    assert set(by_end["hit"]) == {"near", "far"}
+    assert _counts(by_end["bounce"]["far"]) == (1, 0, 0)
+    assert _counts(by_end["bounce"]["near"]) == (0, 1, 0)
+    assert by_end["bounce"]["near"].score.timing_ms.count == 0
+    assert _counts(by_end["net"]["far"]) == (1, 0, 0)
+    assert set(by_end["net"]) == {"far"}
+    # The per-end counts add up to the overall ones.
+    for kind in ("hit", "bounce", "net"):
+        overall = report.events[kind]
+        totals = [sum(_counts(e)[k] for e in by_end[kind].values()) for k in range(3)]
+        assert totals == [overall.true_positives, overall.false_positives, overall.false_negatives]
+    assert all(e.windows == 4 for kind in by_end.values() for e in kind.values())
+
+
+def test_uncertain_labels_are_set_aside_per_end_not_missed(labelled):
+    _, tracker, data = labelled
+    _label_windows(data, tracker, ("w3",))
+    report = benchmark_eval.score(data, tracker)
+    far = report.events_by_end["hit"]["far"]
+    # The uncertain far hit at 13.0 is neither found nor missed, and the
+    # tracker's hit it matched is not a false hit either.
+    assert _counts(far) == (0, 0, 0)
+    assert far.set_aside == 1
+    assert report.set_aside["events"] == 1
+    assert far.score.recall.total == 0
+    assert "set aside 1" in "\n".join(report.lines())
+
+
+def test_one_window_gives_no_interval_and_says_why(labelled):
+    _, tracker, data = labelled
+    _label_windows(data, tracker, ("w1",))
+    report = benchmark_eval.score(data, tracker)
+    near = report.events_by_end["hit"]["near"]
+    assert near.ci95 is None
+    assert "no 95% interval for precision has events in 1 of 1 complete window(s)" in near.note
+    assert "at least 3 windows" in near.note
+    assert near.to_dict()["note"] == near.note
+    assert "no 95% interval" in "\n".join(report.lines())
+    # The note names the level actually asked for.
+    ninety = benchmark_eval.BootstrapConfig(level=0.9)
+    assert "no 90% interval" in benchmark_eval.cluster_bootstrap([(1, 0, 0)], ninety)[1]
+
+
+def test_one_window_with_events_among_empty_ones_claims_no_interval():
+    # Resampling one informative window among empty ones would give a
+    # zero-width interval; none is claimed and the note says why.
+    intervals, note = benchmark_eval.cluster_bootstrap([(5, 1, 2), (0, 0, 0), (0, 0, 0), (0, 0, 0)])
+    assert intervals is None
+    assert "precision has events in 1 of 4 complete window(s)" in note
+    assert "recall has events in 1 of 4" in note and "f1 has events in 1 of 4" in note
+
+
+def test_intervals_are_reproducible_with_a_seed_and_contain_the_estimate(labelled):
+    _, tracker, data = labelled
+    _label_windows(data, tracker)
+    # Two more near-hit windows, one found (the tracker's 20.0) and one
+    # missed, so the near recall has a spread to resample.
+    extra = {
+        "w5": ((19.5, 20.5), [{"kind": "hit", "pts": 20.0, "hitter": "host"}]),
+        "w6": ((30.0, 31.0), [{"kind": "hit", "pts": 30.5, "hitter": "host"}]),
+    }
+    for name, ((start, end), events) in extra.items():
+        data["samples"].append(
+            {"id": name, "kind": "rally", "start": start, "end": end, "stratum": {}}
+        )
+        benchmark.set_window_labels(
+            data, tracker, name, events=events, point=None, complete=True, by="me"
+        )
+    settings = benchmark_eval.BootstrapConfig(resamples=500, seed=7)
+    first = benchmark_eval.score(data, tracker, bootstrap=settings)
+    again = benchmark_eval.score(data, tracker, bootstrap=settings)
+    for kind, ends in first.events_by_end.items():
+        for end, entry in ends.items():
+            assert entry.ci95 == again.events_by_end[kind][end].ci95
+            score = entry.score
+            estimates = {
+                "precision": score.precision.value,
+                "recall": score.recall.value,
+                "f1": score.f1,
+            }
+            for name, value in estimates.items():
+                interval = (entry.ci95 or {}).get(name)
+                if interval is None:  # undefined, or events in too few windows
+                    assert value is None or name in entry.note
+                    continue
+                assert interval["low"] <= value <= interval["high"]
+                assert interval["of"] == 500 and interval["complete_windows"] == 6
+                assert 3 <= interval["windows"] <= 6
+                assert 0 < interval["resamples"] <= 500
+    near = first.events_by_end["hit"]["near"]
+    assert _counts(near) == (4, 0, 1)
+    recall = near.ci95["recall"]
+    assert recall["windows"] == 5  # w1, w3, w4, w5 and w6 hold near labels
+    assert recall["low"] < 0.8 < recall["high"]  # a real spread, not a single value
+    # Far hits: labels only in w2, tracker hits in w2 and w4 - no interval claimed.
+    far = first.events_by_end["hit"]["far"]
+    assert far.ci95 is None
+    assert "precision has events in 2 of 6" in far.note
+    assert "recall has events in 1 of 6" in far.note
+
+
+def test_cluster_bootstrap_resamples_windows_and_reports_undefined_statistics():
+    settings = benchmark_eval.BootstrapConfig(resamples=200, seed=1)
+    intervals, note = benchmark_eval.cluster_bootstrap([(0, 0, 1)] * 3, settings)
+    assert intervals["precision"] is None  # no tracker event in any window
+    assert note == (
+        "no 95% interval for precision has events in 0 of 3 complete window(s) - it needs "
+        "events in at least 3 windows, because windows, not events, are resampled."
+    )
+    assert intervals["recall"] == {
+        "low": 0.0,
+        "high": 0.0,
+        "level": 0.95,
+        "resamples": 200,
+        "of": 200,
+        "windows": 3,
+        "complete_windows": 3,
+    }
+    # Enough windows hold events, but the one resample drawn (seed 4) missed
+    # all of them: nothing is defined, and the note says so.
+    lucky = benchmark_eval.BootstrapConfig(resamples=1, seed=4)
+    empty = [(0, 0, 0)] * 50
+    intervals, note = benchmark_eval.cluster_bootstrap([(1, 1, 1)] * 3 + empty, lucky)
+    assert all(v is None for v in intervals.values())
+    assert note == "no 95% interval for precision, recall, f1: no resample defined it."
+    intervals, note = benchmark_eval.cluster_bootstrap([(0, 0, 1)] * 3 + empty, lucky)
+    assert all(v is None for v in intervals.values())
+    assert "precision has events in 0 of 53" in note
+    assert note.endswith("; no 95% interval for recall, f1: no resample defined it.")
+    assert benchmark_eval.cluster_bootstrap([(1, 0, 0)] * 2, settings)[0] is None
+    one, _ = benchmark_eval.cluster_bootstrap([(2, 0, 0), (0, 2, 0), (1, 1, 0)], settings)
+    two, _ = benchmark_eval.cluster_bootstrap([(2, 0, 0), (0, 2, 0), (1, 1, 0)], settings)
+    assert one == two
+    assert one["precision"]["low"] <= 0.5 <= one["precision"]["high"]
+
+
+def test_per_end_scores_carry_every_denominator_in_json_and_text(labelled):
+    _, tracker, data = labelled
+    _label_windows(data, tracker)
+    data["events"].append(
+        {
+            "sample": "w2",
+            "kind": "bounce",
+            "pts": 11.4,
+            "real": True,
+            "uncertain": True,
+            "source": "labeller",
+            "by": "me",
+            "at": STAMP,
+        }
+    )
+    report = benchmark_eval.score(data, tracker)
+    plain = json.loads(json.dumps(report.to_dict()))
+    far = plain["events_by_end"]["hit"]["far"]
+    assert far["precision"] == {"hits": 1, "total": 2, "value": 0.5}
+    assert far["recall"] == {"hits": 1, "total": 2, "value": 0.5}
+    assert (far["true_positives"], far["false_positives"], far["false_negatives"]) == (1, 1, 1)
+    assert far["timing_ms"]["count"] == 1
+    assert far["windows"] == 4 and far["set_aside"] == 1
+    assert far["ci95"] is None and "precision has events in 2 of 4" in far["note"]
+    near = plain["events_by_end"]["hit"]["near"]
+    f1 = near["ci95"]["f1"]
+    assert (f1["of"], f1["resamples"], f1["windows"], f1["complete_windows"]) == (2000, 1993, 3, 4)
+    unknown = plain["events_by_end"]["bounce"]["unknown"]
+    assert unknown["set_aside"] == 1 and unknown["true_positives"] == 0
+    assert unknown["ci95"] is None and "0 of 4 complete window(s)" in unknown["note"]
+    text = "\n".join(report.lines())
+    assert "      far      precision 1/2 (50%)  recall 1/2 (50%)" in text
+    assert "complete windows 4  set aside 1  (no 95% interval for precision" in text
+    assert "precision 3/3 (100%) [95% CI 1.00-1.00; 1993/2000 resamples, 3 windows]" in text
+
+
+@pytest.mark.parametrize(
+    "settings",
+    [{"resamples": 0}, {"level": 1.0}, {"level": 0.0}, {"min_windows": 1}],
+)
+def test_bootstrap_settings_are_checked(settings):
+    with pytest.raises(ValueError):
+        benchmark_eval.BootstrapConfig(**settings)

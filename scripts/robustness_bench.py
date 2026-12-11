@@ -335,7 +335,12 @@ def wait_for_memory(minimum_mb: float, patience_s: float, poll_s: float = 30.0) 
 
 
 def track_command(
-    clip: Path, folder: Path, window: Window, perturbation, original: bool
+    clip: Path,
+    folder: Path,
+    window: Window,
+    perturbation,
+    original: bool,
+    ball_detector: str | None = None,
 ) -> list[str]:
     """The track_match.py command for one variant.
 
@@ -346,6 +351,8 @@ def track_command(
         perturbation: Supplies a chunk length override; None for the
             original.
         original: Whether this is the unperturbed source itself.
+        ball_detector: Passed as --ball-detector; the tracker's own default
+            when None. Every run of one bench should use the same one.
 
     Returns:
         The command.
@@ -357,6 +364,8 @@ def track_command(
         command += ["--start", f"{window.start:g}", "--end", f"{window.end:g}"]
     if perturbation is not None and perturbation.chunk_seconds:
         command += ["--chunk-seconds", f"{perturbation.chunk_seconds:g}"]
+    if ball_detector:
+        command += ["--ball-detector", ball_detector]
     return command
 
 
@@ -583,6 +592,7 @@ def score_window(args, window: Window, size, reference_rows) -> list[dict]:
     base_cal = staged[ORIGINAL]["tracking"]["calibration"]
     original_rows = tracker_rows(staged[ORIGINAL])
     results = []
+    verdicts: dict[str, robustness.Verdict] = {}
     for name in names:
         folder = variant_dir(args.out, window, name)
         perturbation = perturb.STANDARD_VARIANTS.get(name) or perturb.Perturbation(
@@ -632,16 +642,23 @@ def score_window(args, window: Window, size, reference_rows) -> list[dict]:
                     reference_rows, rows, window, offset=args.clock_offset
                 )
                 result["vs_export"] = {"shots": ref_shots, "points": ref_groups}
-            measures = robustness.measures_from(loose, groups, calibration)
+            measures = robustness.measures_from(loose, groups, calibration, strict)
         else:
             measures = robustness.Measures()
+        base_verdict = verdicts.get(base_name)
         verdict = robustness.judge(
             perturbation,
             measures,
             warnings,
             baseline_shots=len(in_window),
             baseline=robustness.read_warnings(staged[base_name]),
+            # A baseline that lost something itself and said so passes
+            # that warning on: every variant inherits its loss.
+            baseline_said=(
+                base_verdict.told if base_verdict is not None and base_verdict.degraded else ()
+            ),
         )
+        verdicts[name] = verdict
         result["measures"] = measures.to_dict()
         result["verdict"] = verdict.to_dict()
         results.append(result)
@@ -834,6 +851,12 @@ def build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument("--reference", type=Path, help="A SwingVision export of the match.")
     parser.add_argument("--clock-offset", type=float, default=1.99)
+    parser.add_argument(
+        "--ball-detector",
+        choices=["classic", "learned", "hybrid"],
+        help="run: the tracker's --ball-detector for every run (its own default when omitted); "
+        "classic is the cheap choice on a CPU.",
+    )
     return parser
 
 
@@ -887,7 +910,7 @@ def main(argv: list[str] | None = None) -> int:
                 if not clip.exists():
                     print(f"skip {window.name}/{name}: no clip (run make first)")
                     continue
-                command = track_command(clip, folder, window, p, original)
+                command = track_command(clip, folder, window, p, original, args.ball_detector)
                 if args.restage:
                     command.append("--restage")
                 elif args.force:

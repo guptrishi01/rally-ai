@@ -86,13 +86,42 @@ def is_loopback(remote_addr: str | None) -> bool:
     return remote_addr in _LOOPBACK
 
 
+_HOME_WIFI_PREFIX = "192.168."
+
+
+def rank_addresses(addresses: list[str]) -> list[str]:
+    """Puts a home Wi-Fi (192.168.x.x) address first, when there is one.
+
+    The default route is usually the Wi-Fi, but not always: on this
+    laptop a VPN's 10.x address took the default route, ahead of the real
+    Wi-Fi 192.168.x address and a WSL/Hyper-V virtual adapter's 172.16-31
+    address, so the QR code pointed the phone somewhere it could not
+    reach. Home routers almost always hand out 192.168.x addresses, so
+    those move to the front, keeping their own order; the rest follow in
+    the order given. With no 192.168.x address the order is unchanged -
+    a network that uses 10.x or 172.x for its Wi-Fi is left to the
+    default route, which is then the better guess.
+
+    Args:
+        addresses: Candidate addresses, best guess first.
+
+    Returns:
+        The same addresses, 192.168.x.x ones first, otherwise in order.
+    """
+    home = [address for address in addresses if address.startswith(_HOME_WIFI_PREFIX)]
+    rest = [address for address in addresses if not address.startswith(_HOME_WIFI_PREFIX)]
+    return home + rest
+
+
 def lan_addresses() -> list[str]:
     """This computer's IPv4 addresses that a phone on the same Wi-Fi could use.
 
-    The interface carrying the default route comes first - found by
-    "connecting" a UDP socket, which sends nothing - since that is almost
-    always the Wi-Fi. Windows also lists virtual adapters (WSL, Hyper-V,
-    VPNs), so the rest follow as alternatives rather than being dropped.
+    The interface carrying the default route is the first guess - found by
+    "connecting" a UDP socket, which sends nothing. Windows also lists
+    virtual adapters (WSL, Hyper-V, VPNs), so the rest follow as
+    alternatives rather than being dropped, and a home Wi-Fi (192.168.x.x)
+    address is then moved to the front (`rank_addresses`), since a VPN can
+    hold the default route instead of the Wi-Fi.
 
     Returns:
         Unique addresses, best guess first; loopback and link-local ones
@@ -115,7 +144,7 @@ def lan_addresses() -> list[str]:
         if address.startswith(("127.", "169.254.", "0.")) or address in usable:
             continue
         usable.append(address)
-    return usable
+    return rank_addresses(usable)
 
 
 def pairing_url(address: str, port: int | None, code: str) -> str:
@@ -162,8 +191,15 @@ def submission_view(submission: Submission) -> dict[str, object]:
         Its API view, plus the totals the progress bar needs, how many
         files are verified (byte-identical to the phone's, by SHA-256),
         and whether it is ready to stage: every file complete with its
-        SHA-256 declared, at least one export, and not yet staged.
-        Staging itself verifies any declared file not yet checked.
+        SHA-256 declared, at least one export - or, with no export, exactly
+        one video and the tracker's answers, which "staging" registers for
+        tracking on the laptop (`track_video` says which) - and not yet
+        staged.
+        Staging itself verifies any declared file not yet checked. Also
+        ``upload_notes``: the notes staging wrote about the upload (for
+        example that the export is byte for byte one already staged),
+        lifted out of ``staged_summary`` so the laptop, where the match is
+        finalized, shows them and not only the phone. Empty until staged.
     """
     view = submission.to_dict()
     total = sum(slot.total_bytes for slot in submission.slots.values())
@@ -171,13 +207,24 @@ def submission_view(submission: Submission) -> dict[str, object]:
     view["bytes_total"] = total
     view["bytes_received"] = received
     view["files_verified"] = sum(1 for slot in submission.slots.values() if slot.verified)
+    notes = (submission.staged_summary or {}).get("upload_notes")
+    view["upload_notes"] = [str(note) for note in notes] if isinstance(notes, list) else []
+    # No export: one video with the tracker's answers (the player's name and
+    # starting end) is registered for tracking on the laptop instead.
+    trackable = (
+        not submission.export_slots
+        and len(submission.video_slots) == 1
+        and bool(submission.metadata.get("host_name"))
+        and bool(submission.metadata.get("host_starts"))
+    )
     view["ready"] = (
         submission.state != STATE_STAGED
         and bool(submission.slots)
         and not submission.incomplete_slots
         and not submission.undeclared_slots
-        and bool(submission.export_slots)
+        and (bool(submission.export_slots) or trackable)
     )
+    view["track_video"] = not submission.export_slots and bool(submission.video_slots)
     return view
 
 
@@ -210,6 +257,8 @@ def register_companion_routes(
     submissions: SubmissionStore,
     complete: Callable[[str], object],
     webapp_config: WebAppConfig,
+    is_staging: Callable[[str], bool] = lambda submission_id: False,
+    refuse_while_staging: Callable[[], object] | None = None,
 ) -> None:
     """Adds the laptop-side companion routes to the /api blueprint.
 
@@ -221,6 +270,10 @@ def register_companion_routes(
             POST /api/submissions/<id>/complete, so the laptop's "Stage"
             button and the phone's own completion are one code path.
         webapp_config: For whether `--lan` is on.
+        is_staging: Whether /complete is staging a submission right now;
+            *Drop* refuses one that is (its files are being read).
+        refuse_while_staging: The answer *Drop* gives then - the same one
+            the phone's own routes give.
     """
 
     @api.post("/companion/pairing")
@@ -280,8 +333,11 @@ def register_companion_routes(
     @laptop_only
     def companion_drop(submission_id: str):
         """Abandons a submission, chunks and all (a staged match is kept)."""
+        if is_staging(submission_id) and refuse_while_staging is not None:
+            return refuse_while_staging()
         if not submissions.delete(submission_id):
             return jsonify({"error": "Unknown submission."}), 404
+        pairings.forget_submission(submission_id)
         return jsonify({"deleted": submission_id})
 
 

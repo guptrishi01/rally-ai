@@ -7,10 +7,12 @@ headers only requires a config change, not a rewrite here.
 
 from __future__ import annotations
 
-from pathlib import Path
+import zipfile
+from pathlib import Path, PurePath
 from typing import IO, Any
 
 from openpyxl import load_workbook
+from openpyxl.utils.exceptions import InvalidFileException
 
 from .config import ImportConfig
 from .raw import RawGameRow, RawMatchExport, RawPointRow, RawSetRow, RawSettings, RawShotRow
@@ -38,6 +40,57 @@ _OPTIONAL_FIELDS: dict[str, frozenset[str]] = {
         }
     ),
 }
+
+
+class UnreadableExportError(ValueError):
+    """A file that cannot be read as a SwingVision export at all.
+
+    Raised instead of whatever the spreadsheet library happened to raise
+    (a zip error, a missing worksheet's KeyError, a bare StopIteration from
+    an empty sheet), so every front door can show one plain sentence that
+    names the file - picking the wrong file is an easy mistake at the court.
+
+    Attributes:
+        source: The file's name as the parser saw it.
+        reason: What is wrong with it, in plain words, without the file name.
+    """
+
+    def __init__(self, source: str, reason: str) -> None:
+        """Builds the plain-English message.
+
+        Args:
+            source: The file's name.
+            reason: What is wrong with it, starting in lower case.
+        """
+        self.source = source
+        self.reason = reason
+        super().__init__(f"{source} isn't a SwingVision .xlsx export: {reason}.")
+
+
+class _UnreadableSheet(Exception):
+    """Internal: a sheet that is missing, headerless or lacks a column.
+
+    Turned into UnreadableExportError by SwingVisionParser.parse, which is
+    the one place that knows the file's name.
+    """
+
+
+def _source_name(xlsx_path: Path | IO[bytes]) -> str:
+    """The name to show for a parsed file or stream.
+
+    Args:
+        xlsx_path: A path, or an open binary stream (which may carry a
+            .name, e.g. a member opened from a zip archive).
+
+    Returns:
+        The file's base name, or "This file" when a stream has no name.
+    """
+    if isinstance(xlsx_path, PurePath):
+        return xlsx_path.name
+    name = getattr(xlsx_path, "name", None)
+    if isinstance(name, str) and name:
+        return PurePath(name.replace("\\", "/")).name
+    return "This file"
 
 
 def _resolve_columns(header_row: tuple, field_aliases: dict[str, list[str]]) -> dict[str, int]:
@@ -73,7 +126,11 @@ def _check_required_columns(
 
     Without this check, a mismatched header would silently produce garbage
     values (e.g. a missing "Winner" column stringifying None into the
-    literal text "None") instead of failing loudly.
+    literal text "None") instead of failing loudly. The refusal names the
+    sheet and each missing column by the header a SwingVision export uses
+    (the first alias), never by an internal field name, since it is shown
+    to whoever picked the file - a renamed header is the likeliest way a
+    real export stops parsing, and retrying the same file cannot fix it.
 
     Args:
         sheet_key: The sheet's logical key (e.g. "points"), used to look up
@@ -83,15 +140,18 @@ def _check_required_columns(
         field_aliases: The full set of field names expected for this sheet.
 
     Raises:
-        ValueError: If one or more required fields have no matching column.
+        _UnreadableSheet: If one or more required fields have no matching
+            column (turned into UnreadableExportError by the parser).
     """
     optional = _OPTIONAL_FIELDS.get(sheet_key, frozenset())
     missing = [name for name in field_aliases if name not in columns and name not in optional]
     if missing:
-        raise ValueError(
-            f"Could not find a column for {missing} in the '{sheet_name}' sheet "
-            f"(looked for: {[field_aliases[name] for name in missing]}). "
-            "Update ImportConfig.column_aliases to match this export's actual headers."
+        headers = [f"'{field_aliases[name][0]}'" for name in missing]
+        listed = headers[0] if len(headers) == 1 else ", ".join(headers[:-1]) + " or " + headers[-1]
+        noun = "column" if len(headers) == 1 else "columns"
+        raise _UnreadableSheet(
+            f"its '{sheet_name}' sheet has no {listed} {noun}, which a SwingVision "
+            "export has (the column may have been renamed)"
         )
 
 
@@ -194,10 +254,18 @@ class SwingVisionParser:
             The parsed settings, sets, games, points, and shots.
 
         Raises:
-            ValueError: If a required column can't be found in one of the
-                Settings, Sets, Games, Points, or Shots sheets.
+            UnreadableExportError: (a ValueError) If the file is not a
+                spreadsheet at all, lacks one of the expected sheets or a
+                sheet's header row, or a required column can't be found in
+                one of the Settings, Sets, Games, Points, or Shots sheets.
         """
-        workbook = load_workbook(xlsx_path, read_only=True, data_only=True)
+        source = _source_name(xlsx_path)
+        try:
+            workbook = load_workbook(xlsx_path, read_only=True, data_only=True)
+        except (zipfile.BadZipFile, InvalidFileException, KeyError) as exc:
+            raise UnreadableExportError(
+                source, "it could not be opened as a spreadsheet"
+            ) from exc
         try:
             return RawMatchExport(
                 settings=self._parse_settings(workbook),
@@ -206,6 +274,8 @@ class SwingVisionParser:
                 points=self._parse_points(workbook),
                 shots=self._parse_shots(workbook),
             )
+        except _UnreadableSheet as exc:
+            raise UnreadableExportError(source, str(exc)) from exc
         finally:
             workbook.close()
 
@@ -221,15 +291,26 @@ class SwingVisionParser:
             sheet's remaining data rows).
 
         Raises:
-            ValueError: If a required field has no matching column.
+            _UnreadableSheet: If the sheet is missing, has no header row,
+                or a required field has no matching column.
         """
         sheet_name = self._config.sheet_names[sheet_key]
+        if sheet_name not in workbook.sheetnames:
+            raise _UnreadableSheet(f"it has no '{sheet_name}' sheet")
         sheet = workbook[sheet_name]
         rows = sheet.iter_rows(values_only=True)
-        header = next(rows)
+        header = next(rows, None)
+        if header is None:
+            raise _UnreadableSheet(f"its '{sheet_name}' sheet is empty - not even a header row")
         field_aliases = self._config.column_aliases[sheet_key]
         columns = _resolve_columns(header, field_aliases)
-        _check_required_columns(sheet_key, sheet_name, columns, field_aliases)
+        try:
+            _check_required_columns(sheet_key, sheet_name, columns, field_aliases)
+        except _UnreadableSheet:
+            # The half-read sheet holds its own handle on the file; left
+            # open, Windows refuses to delete the refused upload's copy.
+            rows.close()
+            raise
         return columns, rows
 
     def _parse_sets(self, workbook: Any) -> list[RawSetRow]:

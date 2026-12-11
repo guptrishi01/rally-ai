@@ -47,7 +47,7 @@ from pathlib import Path
 import anthropic
 import numpy as np
 
-from ai.client import extract_text
+from ai.client import extract_text, strip_markdown_fence
 
 from .raw import RawShotRow
 from .records import VALID_END_TYPES, WINNING_END_TYPES, PointRecord
@@ -1521,9 +1521,10 @@ def predict_condensed_center(
     for point, span in zip(order, spans, strict=True):
         duration = max(span + padding, min_padding)
         if point == target_point:
-            return cursor + duration / 2
+            break
         cursor += duration
-    return None
+    # The target is one of `order` (checked above), so the loop stopped on it.
+    return cursor + duration / 2
 
 
 def _retrieval_prompt(
@@ -1657,7 +1658,7 @@ def locate_point_in_condensed(
         try:
             response = client.beta.messages.create(**kwargs)
             raw = extract_text(response)
-            data = json.loads(_strip_markdown_fence(raw))
+            data = json.loads(strip_markdown_fence(raw))
             return LocationVerdict(
                 found=bool(data["rally_present"]),
                 offset_s=float(data.get("offset_seconds") or 0.0),
@@ -1683,22 +1684,6 @@ def locate_point_in_condensed(
             last_exc = exc
             break
     raise FootageError(f"Retrieval call failed: {last_exc}") from last_exc
-
-
-# Alias so a local test fake can reuse the same helper rather than
-# re-implementing JSON extraction twice. The judge call defines its own
-# version at module level; both strip the same markdown-fence artefact.
-def _strip_markdown_fence(text: str) -> str:
-    """Strips a leading/trailing markdown code fence, if present."""
-    stripped = text.strip()
-    if not stripped.startswith("```"):
-        return stripped
-    lines = stripped.split("\n")
-    if len(lines) > 1 and lines[-1].strip() == "```":
-        lines = lines[1:-1]
-    else:
-        lines = lines[1:]
-    return "\n".join(lines).strip()
 
 
 # --------------------------------------------------------------------------

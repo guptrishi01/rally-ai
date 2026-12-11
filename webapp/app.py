@@ -206,9 +206,13 @@ def build_arg_parser() -> argparse.ArgumentParser:
     """The dashboard's command line.
 
     Returns:
-        The parser: `--lan`, and `--pending-dir` / `--labels-dir` for
-        pointing the dashboard (and its labelling tool) at staged matches
-        and label files kept outside the repository.
+        The parser: `--lan`; `--data-dir` for keeping the database,
+        staged matches, uploads, footage, phone submissions and pairing
+        in one folder (the AI coach's cached reports and journal replies
+        still go to `ai/reports/` and `ai/journal_feedback/` in the
+        repository, and label files move only with `--labels-dir`); and
+        `--pending-dir` / `--labels-dir` for pointing staged matches and
+        the labelling tool's label files somewhere else on their own.
     """
     parser = argparse.ArgumentParser(description="Run the Rally AI dashboard.")
     parser.add_argument(
@@ -217,6 +221,16 @@ def build_arg_parser() -> argparse.ArgumentParser:
         help=(
             "Bind every interface so a phone on the same Wi-Fi can reach it. "
             "Off by default; /api/submissions always requires a paired token."
+        ),
+    )
+    parser.add_argument(
+        "--data-dir",
+        type=Path,
+        help=(
+            "Keep the database, staged matches, uploads, footage, phone submissions "
+            "and pairing state together in this folder instead of the repo's data "
+            "folders. --pending-dir, if also given, still decides where staged "
+            "matches go."
         ),
     )
     parser.add_argument(
@@ -252,37 +266,120 @@ def resolve_host(argv: list[str] | None = None) -> str:
 def configs_from_args(argv: list[str] | None = None) -> dict:
     """The `create_app` settings the command line asks for.
 
+    The web app's own settings (`WebAppConfig`) come from
+    `webapp_config_from_args`, since they also carry `--lan`.
+
     Args:
         argv: Arguments to parse; defaults to the real command line.
 
     Returns:
         `{"import_config": ..., "benchmark_config": ...}`, each None when
-        its folder was not given (so `create_app` uses its default).
+        its folder was not given (so `create_app` uses its default). With
+        `--data-dir`, the import config keeps its database and staged
+        matches in that folder (`--pending-dir` still wins for the latter).
     """
     from tracking.benchmark import BenchmarkConfig
 
     args = build_arg_parser().parse_args(argv)
+    import_fields: dict[str, Path] = {}
+    if args.data_dir:
+        import_fields["db_path"] = args.data_dir / "rallyai.db"
+        import_fields["pending_dir"] = args.data_dir / "pending"
+    if args.pending_dir:
+        import_fields["pending_dir"] = args.pending_dir
     return {
-        "import_config": ImportConfig(pending_dir=args.pending_dir) if args.pending_dir else None,
+        "import_config": ImportConfig(**import_fields) if import_fields else None,
         "benchmark_config": (
             BenchmarkConfig(labels_dir=args.labels_dir) if args.labels_dir else None
         ),
     }
 
 
+def webapp_config_from_args(argv: list[str] | None = None) -> WebAppConfig:
+    """The web app's settings the command line asks for.
+
+    Args:
+        argv: Arguments to parse; defaults to the real command line.
+
+    Returns:
+        A `WebAppConfig` whose `lan` says whether `--lan` was given. With
+        `--data-dir`, uploads, footage and phone submissions (and so the
+        pairing file, which lives with the submissions) are kept in that
+        folder; without it the repo's default folders are used, as before.
+    """
+    args = build_arg_parser().parse_args(argv)
+    if not args.data_dir:
+        return WebAppConfig(lan=args.lan)
+    return WebAppConfig(
+        uploads_dir=args.data_dir / "uploads",
+        media_dir=args.data_dir / "media",
+        submissions_dir=args.data_dir / "submissions",
+        lan=args.lan,
+    )
+
+
+DEFAULT_PORT = 5000
+"""The port the dashboard binds (Flask's own default, stated so the
+address printed at start-up is the one actually served)."""
+
+
+def lan_banner(code: str, ttl_seconds: int, addresses: list[str], port: int) -> list[str]:
+    """The lines `--lan` prints at start-up: the pairing code and where to use it.
+
+    Werkzeug's own banner lists every address the server answers on, and on
+    this laptop it named a VPN's 10.x address while the phone could only
+    reach the Wi-Fi's 192.168.x one - so a person going by the terminal
+    would type an address the phone cannot reach, with a code that expires
+    in minutes. These lines name the addresses in the same order the
+    Overview panel does (`companion.lan_addresses`, Wi-Fi first), each with
+    the code already in its link.
+
+    Args:
+        code: The one-time pairing code.
+        ttl_seconds: How long the code stays valid.
+        addresses: This computer's LAN addresses, best guess first.
+        port: The port the server is bound to.
+
+    Returns:
+        The lines to print, in order.
+    """
+    lines = [f"Pairing code (valid {ttl_seconds}s): {code}"]
+    if not addresses:
+        lines.append(
+            "No network address was found for the phone to use. Check the laptop is "
+            "on Wi-Fi, then use Pair a phone on the Overview tab."
+        )
+        return lines
+    lines.append(
+        "On the phone, open this address (it carries the code). Use it rather than "
+        "any address in the server banner below, which may name a VPN the phone "
+        "cannot reach:"
+    )
+    lines.append(f"  {companion.pairing_url(addresses[0], port, code)}")
+    if len(addresses) > 1:
+        lines.append("If the phone can't connect, try the next one:")
+        lines.extend(f"  {companion.pairing_url(a, port, code)}" for a in addresses[1:])
+    return lines
+
+
 if __name__ == "__main__":
     host = resolve_host()
+    webapp_config = webapp_config_from_args()
     if host != "127.0.0.1":
         # Printed, not logged: it is a one-time secret for the person
         # sitting at the laptop, and it belongs on their screen rather
-        # than in a log file that outlives it.
+        # than in a log file that outlives it. Same pairing file as the
+        # app below, so a code minted here is one the app will accept.
         store = PairingStore(
-            WebAppConfig().pairing_path,
-            code_ttl_seconds=WebAppConfig().pairing_code_ttl_seconds,
+            webapp_config.pairing_path,
+            code_ttl_seconds=webapp_config.pairing_code_ttl_seconds,
         )
-        print(f"Pairing code (valid {store.code_ttl_seconds}s): {store.new_code()}")
+        for line in lan_banner(
+            store.new_code(), store.code_ttl_seconds, companion.lan_addresses(), DEFAULT_PORT
+        ):
+            print(line)
     # The interactive debugger runs code for whoever triggers it: never on
     # an interface other machines can reach.
-    create_app(webapp_config=WebAppConfig(lan=host != "127.0.0.1"), **configs_from_args()).run(
-        debug=host == "127.0.0.1", host=host
+    create_app(webapp_config=webapp_config, **configs_from_args()).run(
+        debug=host == "127.0.0.1", host=host, port=DEFAULT_PORT
     )

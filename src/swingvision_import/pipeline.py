@@ -49,7 +49,7 @@ def _parse_final_score(final_score: str | None) -> tuple:
     """The uploader's final score as `rules.EnteredSet`s; () when none was given.
 
     Args:
-        final_score: E.g. "7-6(2), 6-2", host's games first.
+        final_score: E.g. "7-6(2), 6-2", host's (your) games first.
 
     Returns:
         One entered set per set.
@@ -115,7 +115,7 @@ class SwingVisionImportPipeline:
             replace_reviewed: Overwrite the staged file even when it
                 carries review decisions (never when it is already loaded).
             final_score: The match's final score as the uploader wrote it
-                ("7-6(2), 6-2", host's games first; `rules.parse_score`),
+                ("7-6(2), 6-2", host's (your) games first; `rules.parse_score`),
                 or None. For a Shots reconstruction it is the score the
                 "Games & sets" review step checks the games against,
                 ahead of the Sets sheet.
@@ -176,6 +176,7 @@ class SwingVisionImportPipeline:
                 result=result,
                 source_file=str(xlsx_path),
                 sets=reconstruction.sets,
+                source_shot_count=reconstruction.shot_rows,
                 shot_pattern_summary=shot_pattern_summary,
                 games_review=games_review.new_block(
                     games_review.build_target(
@@ -284,6 +285,7 @@ class SwingVisionImportPipeline:
             result=result,
             source_files=[str(p) for p in xlsx_paths],
             sets=reconstruction.sets,
+            source_shot_count=reconstruction.shot_rows,
             shot_pattern_summary=shot_pattern_summary,
             games_review=games_review.new_block(games_review.build_target(None, entered)),
             **match_overrides,
@@ -402,7 +404,20 @@ class SwingVisionImportPipeline:
                     "serve - same server, same side, close together in time - and were taken "
                     "as numbers SwingVision skipped, not as lost points."
                 )
-            if reconstruction.excluded_points:
+            if reconstruction.no_rally_types:
+                # Not "non-match activity": the export simply does not say
+                # which shots were serves, returns or rally shots, and the
+                # Stroke column is not used in its place (a guess is not
+                # an import).
+                notes.append(
+                    f"The export's Shots sheet has {reconstruction.shot_rows} shot(s), but "
+                    "none carries a shot Type (serve, return or rally shot) - no row's Type "
+                    "column names one. Points are built from those types, so "
+                    "no points could be reconstructed and this match cannot be loaded. "
+                    "Re-export the match from SwingVision (check the Shots sheet's Type "
+                    "column is filled in), or track the video with Rally AI's own tracker."
+                )
+            elif reconstruction.excluded_points:
                 notes.append(
                     f"{len(reconstruction.excluded_points)} point(s) were excluded as "
                     f"non-match activity (e.g. a fed ball between points): "
@@ -835,17 +850,15 @@ class SwingVisionImportPipeline:
             - location + judge: normal auto-confirm / disagree path.
             """
             window = windows[point.source_point_number]
-            point_shots = shots_by_point.get(point.source_point_number)
-            if point_shots is None:
-                return None, None
+            # Every target has a window, and every window was planned from
+            # this point's own shots, so both lookups below always find it.
+            point_shots = shots_by_point[point.source_point_number]
             center = footage.predict_condensed_center(
                 shots_by_point,
                 point.source_point_number,
                 durations[window.part],
                 config.retrieval_min_duration_padding,
             )
-            if center is None:
-                return None, None
             half = config.retrieval_window
             window_start = max(0.0, center - half)
             window_end = min(durations[window.part], center + half)
@@ -1454,6 +1467,8 @@ class SwingVisionImportPipeline:
             The newly inserted match's match_id.
 
         Raises:
+            load.EmptyReconstructionError: If an export with shots
+                reconstructed into no points (nothing to load).
             UnresolvedReviewError: If any point still needs review.
             ValueError: If this match is already loaded.
         """

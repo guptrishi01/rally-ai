@@ -219,9 +219,49 @@ def test_ball_and_window_labels_are_saved_and_scored(setup):
     report = setup.client.get("/api/label/m.json/report").get_json()
     assert any("Ball" in line for line in report["lines"])
     assert report["report"]["events"]["hit"]["true_positives"] == 4
-    csv = setup.client.get("/api/label/m.json/tracknet.csv")
-    assert csv.mimetype == "text/csv"
-    assert csv.get_data(as_text=True).splitlines()[1].endswith(",1,901.00,402.00")
+    # Test-split labels never leave in a training format.
+    refused = setup.client.get("/api/label/m.json/tracknet.csv")
+    assert refused.status_code == 409 and "test-split" in refused.get_json()["error"]
+
+
+def test_a_visibility_tier_is_passed_through_and_read_back(setup):
+    state = _start(setup.client)
+    first, second, third = [s for s in state["samples"] if s["kind"] == "ball_frame"][:3]
+    saves = [
+        (first, {"visibility": "visible", "visibility_tier": "partly_hidden", "x": 10, "y": 20}),
+        (second, {"visibility": "not_visible", "visibility_tier": "hidden"}),
+        (third, {"visibility": "not_visible"}),  # an older client sends no tier
+    ]
+    for sample, body in saves:
+        response = setup.client.post(
+            "/api/label/m.json/ball", json={"sample": sample["id"], "pts": sample["pts"], **body}
+        )
+        assert response.status_code == 200, response.get_json()
+        assert response.get_json()["label"]["visibility_tier"] == body.get("visibility_tier")
+    labelled = {
+        s["id"]: s["label"] for s in setup.client.get("/api/label/m.json").get_json()["samples"]
+    }
+    assert labelled[first["id"]]["visibility_tier"] == "partly_hidden"
+    assert labelled[first["id"]]["x"] == 10
+    assert labelled[second["id"]]["visibility_tier"] == "hidden"
+    assert labelled[third["id"]]["visibility_tier"] is None
+
+
+def test_a_tier_that_contradicts_the_visibility_is_refused(setup):
+    state = _start(setup.client)
+    sample = next(s for s in state["samples"] if s["kind"] == "ball_frame")
+    for body in (
+        {"visibility": "not_visible", "visibility_tier": "partly_hidden"},
+        {"visibility": "visible", "visibility_tier": "absent", "x": 1, "y": 1},
+        {"visibility": "not_visible", "visibility_tier": "behind_net"},
+    ):
+        response = setup.client.post(
+            "/api/label/m.json/ball", json={"sample": sample["id"], **body}
+        )
+        assert response.status_code == 400, body
+        assert "visibility_tier" in response.get_json()["error"]
+    labels = setup.client.get("/api/label/m.json").get_json()["samples"]
+    assert next(s for s in labels if s["id"] == sample["id"])["label"] is None
 
 
 def test_bad_labels_are_refused(setup):
@@ -386,3 +426,132 @@ def test_a_blind_task_shows_no_tracker_answer_and_is_not_scored_here(setup):
     assert response.get_json()["label"]["prefill"] is None
     refused = setup.client.get("/api/label/m.json/report")
     assert refused.status_code == 409 and "blind" in refused.get_json()["error"]
+
+
+# -- label files are bound to the recording, not the staged name -----------
+
+PART1 = "a" * 64  # a train recording
+PART2 = "b" * 64  # a test recording staged under the same name
+
+
+def _as_recording(setup, checksum, split=None):
+    """Re-stages m.json as tracked from the recording with this SHA-256 (registered in split)."""
+    from tracking import benchmark
+
+    record = review.load_pending(setup.pending / "m.json")
+    record.tracking["video"]["checksum"] = checksum
+    review.save_pending(record, setup.pending)
+    if split is not None:
+        benchmark.register_video(setup.settings, checksum, split, "part 1")
+    return record
+
+
+def test_the_label_tool_records_a_new_match_only_as_test(setup):
+    _as_recording(setup, PART1)
+    refused = setup.client.post("/api/label/m.json/start", json={"split": "train"})
+    assert refused.status_code == 400 and "register_split.py" in refused.get_json()["error"]
+    assert not setup.settings.labels_dir.exists()  # nothing recorded or written
+    assert _start(setup.client)["split"] == "test"
+
+
+def _other_recordings_file(setup, name="m.labels.json", checksum=PART2, ball=False):
+    """A label file at `name` that labels another recording."""
+    from tracking import benchmark
+
+    record = tracked_record()
+    record.tracking["video"]["checksum"] = checksum
+    data = benchmark.new_label_file(
+        record, view(record), [], split="test", config=setup.settings
+    )
+    if ball:
+        data["samples"] = [{"id": "b0001", "kind": "ball_frame", "pts": 10.2, "frame": 510}]
+    path = setup.settings.labels_dir / name
+    benchmark.save_labels(path, data)
+    return path
+
+
+def test_another_recordings_file_of_the_same_name_is_never_opened_or_written(setup):
+    plain = _other_recordings_file(setup)
+    before = plain.read_bytes()
+    _as_recording(setup, PART1, "train")
+    state = setup.client.get("/api/label/m.json").get_json()
+    assert state["exists"] is False
+    assert state["label_file"].endswith(f"m.{PART1[:12]}.labels.json")
+    started = setup.client.post("/api/label/m.json/start", json={"split": "train"}).get_json()
+    assert started["match"]["video"]["sha256"] == PART1 and started["recording_note"] is None
+    response = setup.client.post(
+        "/api/pending/m.json/shots/1",
+        json={"operations": [{"op": "edit", "shot": "p1s4", "values": {"player": "Host"}}]},
+    )
+    assert response.status_code == 200 and response.get_json()["benchmark_labels"] == 1
+    keyed = setup.settings.labels_dir / f"m.{PART1[:12]}.labels.json"
+    assert json.loads(keyed.read_text(encoding="utf-8"))["events"]
+    assert plain.read_bytes() == before  # part 2's file is untouched
+    [entry] = setup.client.get("/api/label").get_json()
+    assert entry["started"] is True and entry["split"] == "train"
+
+
+def test_a_file_of_another_recording_under_this_matchs_name_is_refused(setup):
+    _as_recording(setup, PART1)
+    keyed = _other_recordings_file(setup, f"m.{PART1[:12]}.labels.json", ball=True)
+    before = keyed.read_bytes()
+    response = setup.client.get("/api/label/m.json")
+    assert response.status_code == 409 and "another recording" in response.get_json()["error"]
+    assert setup.client.post("/api/label/m.json/start", json={}).status_code == 400
+    ball = setup.client.post(
+        "/api/label/m.json/ball",
+        json={"sample": "b0001", "visibility": "not_visible", "pts": 10.2, "frame": 510},
+    )
+    assert ball.status_code == 400 and "another recording" in ball.get_json()["error"]
+    assert setup.client.get("/api/label/m.json/report").status_code == 409
+    assert setup.client.get("/api/label/m.json/tracknet.csv").status_code == 409
+    corrected = setup.client.post(
+        "/api/pending/m.json/shots/1",
+        json={"operations": [{"op": "edit", "shot": "p1s4", "values": {"player": "Host"}}]},
+    ).get_json()
+    assert corrected["benchmark_labels"] is None
+    assert any("another recording" in note for note in corrected["notes"])
+    assert keyed.read_bytes() == before
+    [entry] = setup.client.get("/api/label").get_json()
+    assert entry["started"] is False
+
+
+def test_an_older_file_naming_no_recording_opens_with_a_note(setup):
+    _as_recording(setup, PART1)
+    _other_recordings_file(setup, checksum=None, ball=True)
+    state = setup.client.get("/api/label/m.json").get_json()
+    assert state["label_file"].endswith("m.labels.json")
+    assert "does not say which recording" in state["recording_note"]
+    corrected = setup.client.post(
+        "/api/pending/m.json/shots/1",
+        json={"operations": [{"op": "edit", "shot": "p1s4", "values": {"player": "Host"}}]},
+    ).get_json()
+    assert corrected["benchmark_labels"] == 1
+    assert any("does not say which recording" in note for note in corrected["notes"])
+
+
+def test_tracknet_csv_needs_the_manifest_to_hold_the_recording_outside_test(setup):
+    from tracking import benchmark
+
+    record = _as_recording(setup, PART1, "train")
+    state = setup.client.post("/api/label/m.json/start", json={"split": "train"}).get_json()
+    ball = next(s for s in state["samples"] if s["kind"] == "ball_frame")
+    labelled = setup.client.post(
+        "/api/label/m.json/ball",
+        json={"sample": ball["id"], "visibility": "visible", "x": 901, "y": 402,
+              "pts": ball["pts"], "frame": ball["frame"]},
+    )
+    assert labelled.status_code == 200, labelled.get_json()
+    csv = setup.client.get("/api/label/m.json/tracknet.csv")
+    assert csv.status_code == 200 and csv.mimetype == "text/csv"
+    assert csv.get_data(as_text=True).splitlines()[1].endswith(",1,901.00,402.00")
+    # A label file whose own split field says train, for a recording the
+    # manifest does not hold in train, is refused.
+    path = benchmark.label_path(setup.settings, record)
+    data = benchmark.load_labels(path)
+    manifest = json.loads(benchmark.manifest_path(setup.settings).read_text(encoding="utf-8"))
+    manifest["matches"][PART1]["split"] = "test"
+    benchmark.manifest_path(setup.settings).write_text(json.dumps(manifest), encoding="utf-8")
+    refused = setup.client.get("/api/label/m.json/tracknet.csv")
+    assert refused.status_code == 409 and "held out for testing" in refused.get_json()["error"]
+    assert data["split"] == "train"

@@ -143,6 +143,39 @@ def test_a_final_score_that_cannot_be_read_is_refused_before_anything_is_written
     assert launcher.launches == [] and _media_files(webapp_config) == []
 
 
+@pytest.mark.parametrize(
+    "result, score, says",
+    [
+        ("W", "6-4, 6-4, 6-4, 6-4", "has 4 sets, but a match here has at most 3"),
+        ("W", "4-6, 3-6", "gives your opponent 2 set(s) to your 0"),
+    ],
+)
+def test_a_final_score_the_tracker_could_never_use_is_refused_before_anything_is_written(
+    client, launcher, webapp_config, result, score, says
+):
+    # Tracking runs for hours as its own process: a score that has too
+    # many sets, or contradicts W/L, must be refused before the footage is
+    # saved or the launcher is asked for anything.
+    response = _start(client, result=result, final_score=score)
+    assert response.status_code == 400
+    error = response.get_json()["error"]
+    assert error.startswith("Final score:")
+    assert says in error
+    assert launcher.launches == []
+    assert _media_files(webapp_config) == []
+
+
+def test_a_final_score_that_agrees_with_the_win_reaches_the_launcher(
+    client, launcher, webapp_config
+):
+    response = _start(client, result="W", final_score="7-6(2), 6-2")
+    assert response.status_code == 202
+    assert len(launcher.launches) == 1
+    argv = launcher.launches[0][0]
+    assert "--result=W" in argv and "--score=7-6(2), 6-2" in argv
+    assert _media_files(webapp_config) == ["2026-08-21_Alex/Match_Day.MP4"]
+
+
 def test_the_guest_defaults_to_the_opponent(client, launcher):
     assert _start(client, guest_name="").status_code == 202
     argv = launcher.launches[0][0]
@@ -266,6 +299,22 @@ def test_a_finished_run_is_staged_and_listed_for_review(client, launcher, import
 
     listed = client.get("/api/pending").get_json()
     assert [(m["json_filename"], m["source"]) for m in listed] == [(STAGED, "tracker")]
+    assert status["loaded_match_id"] is None
+
+
+def test_a_staged_job_says_when_its_match_is_already_loaded(client, launcher, import_config,
+                                                            webapp_config):
+    _start(client)
+    launcher.processes[0].returncode = 0
+    video = webapp_config.media_dir / "2026-08-21_Alex" / "Match_Day.MP4"
+    record = _tracked_record(str(video))
+    record.loaded_match_id = 7
+    save_pending(record, import_config.pending_dir)
+    status = client.get(f"/api/tracking/{STAGED}").get_json()
+    assert status["state"] == "staged" and status["loaded_match_id"] == 7
+    # Running jobs and unreadable staged files report none.
+    (import_config.pending_dir / STAGED).write_text("{not json", "utf-8")
+    assert client.get(f"/api/tracking/{STAGED}").get_json()["loaded_match_id"] is None
 
 
 def test_a_failed_run_reports_its_error_and_resumes_with_the_same_arguments(
@@ -395,6 +444,34 @@ def test_the_subprocess_launcher_runs_the_cli_detached(tmp_path, monkeypatch):
     assert SubprocessLauncher().is_alive(os.getpid())
 
 
+def test_the_tracker_runs_with_quiet_threads_unless_told_otherwise(tmp_path, monkeypatch):
+    seen = {}
+
+    def fake_popen(command, **options):
+        seen["env"] = options["env"]
+        return FakeProcess(1)
+
+    monkeypatch.setattr(tracking_jobs.subprocess, "Popen", fake_popen)
+    monkeypatch.delenv("OMP_WAIT_POLICY", raising=False)
+    monkeypatch.setenv("KMP_BLOCKTIME", "200")
+    SubprocessLauncher().launch(["v.mp4"], tmp_path / "x.log")
+    assert seen["env"]["OMP_WAIT_POLICY"] == "PASSIVE"
+    assert seen["env"]["KMP_BLOCKTIME"] == "200"  # the server's own value wins
+    assert seen["env"]["PYTHONUNBUFFERED"] == "1"
+
+
+def test_tracker_env_fills_defaults_without_touching_its_base():
+    base = {"PATH": "x", "PYTHONUNBUFFERED": "0"}
+    env = tracking_jobs.tracker_env(base)
+    assert env == {
+        "PATH": "x",
+        "PYTHONUNBUFFERED": "1",
+        "OMP_WAIT_POLICY": "PASSIVE",
+        "KMP_BLOCKTIME": "0",
+    }
+    assert base == {"PATH": "x", "PYTHONUNBUFFERED": "0"}
+
+
 def test_pid_alive_knows_this_process_and_rejects_nonsense():
     assert pid_alive(os.getpid())
     assert not pid_alive(0)
@@ -474,3 +551,187 @@ def test_a_point_with_no_winner_reaches_the_review_modal_with_its_suggestion(
             "point_won": True, "net_approach": False}
     confirmed = client.post(f"/api/pending/{STAGED}/confirm-point", json=body)
     assert confirmed.get_json() == {"flags_remaining": 0, "games_remaining": 0}
+
+
+# --- Review fixes (2026-12-10): one launch per Start, busy files ------------
+
+
+class _SlowLauncher(FakeLauncher):
+    """A launcher whose start takes a moment, as a real process's does."""
+
+    def launch(self, argv, log_path):
+        import time
+
+        time.sleep(0.3)
+        return super().launch(argv, log_path)
+
+
+def test_two_starts_at_once_launch_one_tracking_process(import_config):
+    """Seen in review: Start pressed in two windows (or twice before the first
+    answer) read "ready" twice and launched two 12-hour runs over the same
+    checkpoints. One launch now; the other is told it is already started."""
+    import threading
+
+    launcher = _SlowLauncher()
+    jobs = TrackingJobs(import_config.pending_dir, launcher)
+    jobs.prepare("a.json", ["a.mp4"], date="d", opponent="A", video="a.mp4")
+    gate = threading.Barrier(2)
+    outcomes: list[str] = []
+
+    def press_start():
+        gate.wait(timeout=10)
+        try:
+            jobs.launch_ready("a.json", [])
+            outcomes.append("launched")
+        except tracking_jobs.TrackingJobConflict:
+            outcomes.append("refused")
+
+    workers = [threading.Thread(target=press_start) for _ in range(2)]
+    for worker in workers:
+        worker.start()
+    for worker in workers:
+        worker.join(timeout=30)
+    assert len(launcher.launches) == 1
+    assert sorted(outcomes) == ["launched", "refused"]
+
+
+def test_a_job_record_held_open_for_a_moment_is_still_written(import_config, monkeypatch):
+    """Windows refuses to replace a file another thread is reading (a status
+    poll). The launch used to fail with PermissionError after the process had
+    started, leaving the job "ready" with a run going - and Start pressable
+    again."""
+    launcher = FakeLauncher()
+    jobs = TrackingJobs(import_config.pending_dir, launcher)
+    jobs.prepare("a.json", ["a.mp4"], date="d", opponent="A", video="a.mp4")
+    real_replace = os.replace
+    busy = {"left": 2}
+
+    def sometimes_busy(source, target):
+        if str(target).endswith(".job.json") and busy["left"]:
+            busy["left"] -= 1
+            raise PermissionError(5, "Access is denied")
+        return real_replace(source, target)
+
+    monkeypatch.setattr(tracking_jobs.os, "replace", sometimes_busy)
+    status = jobs.launch_ready("a.json", [])
+    assert status["state"] == "running" and status["launches"] == 1
+    assert busy["left"] == 0
+
+
+def test_a_job_record_being_replaced_is_not_read_as_missing(import_config, monkeypatch):
+    """A read that meets the file mid-replace is retried, not taken as "no
+    job" - which let prepare() overwrite a job, and Start answer 404."""
+    jobs = TrackingJobs(import_config.pending_dir, FakeLauncher())
+    jobs.prepare("a.json", ["a.mp4"], date="d", opponent="A", video="a.mp4")
+    real_read = Path.read_text
+    busy = {"left": 2}
+
+    def sometimes_busy(self, *args, **kwargs):
+        if self.name.endswith(".job.json") and busy["left"]:
+            busy["left"] -= 1
+            raise PermissionError(32, "The process cannot access the file")
+        return real_read(self, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "read_text", sometimes_busy)
+    with pytest.raises(tracking_jobs.TrackingJobConflict):
+        jobs.prepare("a.json", ["other.mp4"], date="d", opponent="A", video="other.mp4")
+
+
+def test_the_track_form_does_not_overwrite_a_video_waiting_from_the_phone(
+    client, launcher, import_config, webapp_config
+):
+    """A video sent from the phone waits as "ready", its copy verified
+    against the phone's SHA-256 and its pros/cons kept with the job. The
+    dashboard's track form for the same match used to save over that copy
+    and replace the job record, dropping the phone's journal; it now points
+    at Start instead."""
+    folder = webapp_config.media_dir / "2026-08-21_Alex"
+    folder.mkdir(parents=True)
+    video = folder / "Match_Day.MP4"
+    video.write_bytes(b"the phone's verified bytes")
+    TrackingJobs(import_config.pending_dir, launcher).prepare(
+        STAGED, [str(video)], date="2026-08-21", opponent="Alex", video=video.name,
+        prepared_by="phone", journal={"pros": "first serve"},
+    )
+
+    response = _start(client)
+
+    assert response.status_code == 409, response.get_json()
+    assert "Start" in response.get_json()["error"]
+    assert response.get_json()["json_filename"] == STAGED
+    assert launcher.launches == []
+    assert video.read_bytes() == b"the phone's verified bytes"
+    status = client.get(f"/api/tracking/{STAGED}").get_json()
+    assert status["state"] == "ready" and status["prepared_by"] == "phone"
+    assert TrackingJobs(import_config.pending_dir).journal(STAGED) == {"pros": "first serve"}
+
+
+def test_a_registration_that_loses_a_race_never_deletes_the_winners_video(
+    app, launcher, webapp_config, monkeypatch
+):
+    """Two /api/track registrations of one match within milliseconds: both
+    passed the checks, both saved to the same path, and the loser's
+    TrackingJobConflict branch unlinked that path - the winner's copy - leaving
+    a running job with no video. The match is now claimed before anything is
+    written, so the second registration is refused without saving or
+    deleting a byte."""
+    from webapp import api as api_module
+
+    real_save = api_module.save_uploaded_videos
+    other = app.test_client()
+    second: dict[str, object] = {}
+
+    def save_then_race(videos, **kwargs):
+        saved = real_save(videos, **kwargs)
+        if "started" not in second:
+            second["started"] = True
+            # The other request runs to the end between this request's save
+            # and its start - the window the race needs.
+            response = other.post(
+                "/api/track",
+                data=_form(video_file=(io.BytesIO(b"second request's bytes"), "Match Day.MP4")),
+                content_type="multipart/form-data",
+            )
+            second["status"] = response.status_code
+            second["body"] = response.get_json()
+        return saved
+
+    monkeypatch.setattr(api_module, "save_uploaded_videos", save_then_race)
+    first = app.test_client().post(
+        "/api/track",
+        data=_form(video_file=(io.BytesIO(b"first request's bytes"), "Match Day.MP4")),
+        content_type="multipart/form-data",
+    )
+
+    assert len(launcher.launches) == 1
+    launched_video = Path(launcher.launches[0][0][0])
+    assert launched_video.exists(), "the running job's video was deleted"
+    statuses = sorted([first.status_code, second["status"]])
+    assert statuses == [202, 409]
+    winner_bytes = (
+        b"first request's bytes" if first.status_code == 202 else b"second request's bytes"
+    )
+    assert launched_video.read_bytes() == winner_bytes
+    assert _media_files(webapp_config) == ["2026-08-21_Alex/Match_Day.MP4"]
+
+
+def test_another_video_that_day_never_replaces_a_stopped_job(client, launcher, webapp_config):
+    """A job is keyed on the staged name predicted for its match, and two
+    matches against one opponent on one day predict the same name until the
+    first is staged. With the first run stopped (failed, or "interrupted"
+    by a restart overnight), the track form for the second match's video
+    replaced the first job - its resume button and arguments gone - and
+    tracked the second video under the first match's name."""
+    first = _start(client, video_file=(io.BytesIO(b"morning"), "morning.mp4"))
+    assert first.status_code == 202
+    launcher.processes[0].returncode = 1  # the run stopped
+    assert client.get(f"/api/tracking/{STAGED}").get_json()["state"] in ("failed", "interrupted")
+
+    second = _start(client, video_file=(io.BytesIO(b"evening"), "evening.mp4"))
+
+    assert second.status_code == 409, second.get_json()
+    assert "morning.mp4" in second.get_json()["error"]
+    job = client.get(f"/api/tracking/{STAGED}").get_json()
+    assert job["video"] == "morning.mp4"
+    assert len(launcher.launches) == 1
+    assert _media_files(webapp_config) == ["2026-08-21_Alex/morning.mp4"]

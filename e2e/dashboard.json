@@ -1,5 +1,8 @@
 {
   "base_url": "http://127.0.0.1:5055",
+  "browser_args": [
+    "--host-resolver-rules=MAP rally-phone.test 127.0.0.1"
+  ],
   "viewports": [
     {
       "name": "desktop",
@@ -12,6 +15,36 @@
       "height": 844
     }
   ],
+  "engines": {
+    "webkit": {
+      "only": "^(phone-|companion-|webkit-)",
+      "viewports": [
+        {
+          "name": "desktop",
+          "width": 1440,
+          "height": 900
+        },
+        {
+          "name": "iphone-13",
+          "role": "phone",
+          "device": "iPhone 13",
+          "width": 390,
+          "height": 844
+        },
+        {
+          "name": "iphone-se",
+          "role": "phone-small",
+          "device": "iPhone SE (3rd gen)",
+          "width": 375,
+          "height": 667,
+          "only": "^webkit-layout"
+        }
+      ],
+      "host_map": {
+        "rally-phone.test": "127.0.0.1"
+      }
+    }
+  },
   "steps": [
     {
       "name": "overview",
@@ -41,7 +74,11 @@
           "[object Object]",
           "Invalid Date"
         ],
-        "no_horizontal_scroll": true
+        "no_horizontal_scroll": true,
+        "selector_absent": [
+          "[data-testid='point-replay']",
+          "[data-testid='toggle-point-replay']"
+        ]
       }
     },
     {
@@ -147,6 +184,86 @@
           "Camera setup score 66/100 (fair)",
           "the far end is the weak part",
           "This is informational"
+        ],
+        "text_absent": [
+          "undefined",
+          "NaN",
+          "[object Object]"
+        ],
+        "no_horizontal_scroll": true
+      }
+    },
+    {
+      "name": "review-replay",
+      "goto": "/",
+      "settle": 1200,
+      "actions": [
+        {
+          "click": "[data-testid='resume-2026-09-02_Sam.json']"
+        },
+        {
+          "wait": 900
+        },
+        {
+          "click": "[data-testid='toggle-point-replay']"
+        },
+        {
+          "wait_for": "[data-testid='replay-canvas'] canvas"
+        },
+        {
+          "wait": 800
+        },
+        {
+          "click": "[data-testid='replay-next']"
+        },
+        {
+          "click": "[data-testid='replay-next']"
+        },
+        {
+          "click": "[data-testid='replay-next']"
+        },
+        {
+          "wait": 300
+        },
+        {
+          "click": "[data-testid='replay-footage-toggle']"
+        },
+        {
+          "wait_for": "[data-testid='replay-footage'] img"
+        },
+        {
+          "wait": 800
+        }
+      ],
+      "assert": {
+        "selector_present": [
+          "[data-testid='point-replay']",
+          "[data-testid='replay-canvas'] canvas",
+          "[data-testid='replay-scrubber']",
+          "[data-testid='replay-shot-card']",
+          "[data-testid='replay-legend']",
+          "[data-testid='replay-region-note']",
+          "[data-testid='replay-footage'] img"
+        ],
+        "selector_absent": [
+          "[data-testid='replay-no-webgl']",
+          "[data-testid='replay-error']"
+        ],
+        "text_present": [
+          "HIDE THE 3D REPLAY",
+          "HOW EACH MARK IS KNOWN",
+          "landings seen by the ball tracker",
+          "estimated from the ball's flight",
+          "no path here is a measured flight",
+          "landing estimated at",
+          "(inferred)",
+          "Path: approximate arc",
+          "Shot 4 · 34.00 s",
+          "fit's own spread ±",
+          "Not a calibrated 95% region",
+          "have not been calibrated against real bounces",
+          "the export's bounce fell within this region 1 of 26 times",
+          "far-end estimates fell short for 17 of 21"
         ],
         "text_absent": [
           "undefined",
@@ -291,18 +408,34 @@
         },
         {
           "wait": 1500
+        },
+        {
+          "press": [
+            "body",
+            "["
+          ]
+        },
+        {
+          "wait": 800
         }
       ],
       "assert": {
         "selector_present": [
           "[data-testid='label-frame'] img",
           "[data-testid='ball-sidebar']",
+          "[data-testid='saved-tier']",
+          "[data-testid='tier-control'] [role='radio'][data-tier='visible'][aria-checked='true']",
+          "[data-testid='tier-control'] [data-tier='partly_hidden']",
+          "[data-testid='tier-control'] [data-tier='hidden']",
+          "[data-testid='tier-control'] [data-tier='absent']",
           "kbd"
         ],
         "text_present": [
           "BALL FRAME",
           "place the ball",
           "not visible",
+          "partly hidden",
+          "Saved: visible",
           "TEST SPLIT"
         ],
         "text_absent": [
@@ -423,7 +556,11 @@
           "NaN",
           "[object Object]"
         ],
-        "no_horizontal_scroll": true
+        "no_horizontal_scroll": true,
+        "selector_absent": [
+          "[data-testid='point-replay']",
+          "[data-testid='toggle-point-replay']"
+        ]
       }
     },
     {
@@ -509,6 +646,9 @@
     },
     {
       "name": "landscape",
+      "viewports": [
+        "desktop"
+      ],
       "goto": "/",
       "settle": 800,
       "actions": [
@@ -535,6 +675,50 @@
         "text_present": [
           "Point landscape",
           "points from 4 matches are drawn",
+          "the ones whose winner you confirmed",
+          "not coaching",
+          "TENDS TO GO WITH WINNING",
+          "TENDS TO GO WITH LOSING"
+        ],
+        "text_absent": [
+          "undefined",
+          "NaN",
+          "[object Object]"
+        ],
+        "no_horizontal_scroll": true
+      }
+    },
+    {
+      "name": "landscape",
+      "viewports": [
+        "phone"
+      ],
+      "goto": "/",
+      "settle": 800,
+      "actions": [
+        {
+          "click": "header nav button:nth-child(3)"
+        },
+        {
+          "wait": 1800
+        },
+        {
+          "click": "[data-testid='landscape-section'] h2"
+        },
+        {
+          "wait": 2500
+        }
+      ],
+      "assert": {
+        "selector_present": [
+          "[data-testid='landscape-section']",
+          "[data-testid='landscape'] canvas",
+          "[data-testid='landscape-readout']",
+          "[data-testid='landscape-disclaimer']"
+        ],
+        "text_present": [
+          "Point landscape",
+          "points from 6 matches are drawn",
           "the ones whose winner you confirmed",
           "not coaching",
           "TENDS TO GO WITH WINNING",
@@ -630,7 +814,11 @@
           "NaN",
           "[object Object]"
         ],
-        "no_horizontal_scroll": true
+        "no_horizontal_scroll": true,
+        "selector_absent": [
+          "[data-testid='point-replay']",
+          "[data-testid='toggle-point-replay']"
+        ]
       }
     },
     {
@@ -754,6 +942,104 @@
       }
     },
     {
+      "name": "phone-mistyped-code",
+      "viewports": [
+        "phone"
+      ],
+      "goto": "/mobile",
+      "settle": 600,
+      "expected_console": [
+        "the server responded with a status of 401 (UNAUTHORIZED)"
+      ],
+      "actions": [
+        {
+          "wait_for": "[data-testid='code-input']"
+        },
+        {
+          "fill": [
+            "[data-testid='code-input']",
+            "12345678"
+          ]
+        },
+        {
+          "click": "[data-testid='pair-button']"
+        },
+        {
+          "expect_text": "That code didn't work - check the 8 digits, or make a new one on the laptop (a code works once, for 5 minutes)."
+        }
+      ],
+      "assert": {
+        "selector_present": [
+          "[data-testid='pair-screen']",
+          "[data-testid='code-input']"
+        ],
+        "selector_absent": [
+          "[data-testid='form-screen']"
+        ],
+        "text_absent": [
+          "expired or was already used",
+          "undefined",
+          "NaN",
+          "[object Object]",
+          "Invalid Date"
+        ],
+        "no_horizontal_scroll": true
+      }
+    },
+    {
+      "name": "phone-used-code-rescan",
+      "viewports": [
+        "phone"
+      ],
+      "goto": "/mobile",
+      "settle": 600,
+      "expected_console": [
+        "the server responded with a status of 401 (UNAUTHORIZED)"
+      ],
+      "actions": [
+        {
+          "goto_eval": "async () => { const r = await fetch('/api/companion/pairing', { method: 'POST' }); const j = await r.json(); const p = await fetch('/api/pair', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ code: j.code, device_name: 'e2e used code' }) }); if (!p.ok) throw new Error('could not redeem the code first: ' + p.status); const d = await p.json(); await fetch('/api/pair', { method: 'DELETE', headers: { Authorization: 'Bearer ' + d.token } }); return '/mobile?rescan=1#code=' + j.code }"
+        },
+        {
+          "expect_text": "from Rally AI on your laptop"
+        },
+        {
+          "click": "[data-testid='pair-button']"
+        },
+        {
+          "expect_text": "That code didn't work - check the 8 digits, or make a new one on the laptop (a code works once, for 5 minutes)."
+        },
+        {
+          "wait_for": "[data-testid='code-input']"
+        },
+        {
+          "goto_eval": "async () => { window.__sameDocument = true; const r = await fetch('/api/companion/pairing', { method: 'POST' }); const j = await r.json(); const spaced = j.code.slice(0, 4) + ' ' + j.code.slice(4); location.hash = '#code=' + j.code; const until = Date.now() + 5000; while (!document.body.innerText.includes('Code ' + spaced + ' from Rally AI')) { if (Date.now() > until) throw new Error('the fresh code ' + spaced + ' was not shown'); await new Promise((ok) => setTimeout(ok, 50)); } if (!window.__sameDocument) throw new Error('the page reloaded'); if (document.querySelector(\"[data-testid='code-input']\")) throw new Error('the code box is still shown'); if (document.body.innerText.includes('check the 8 digits')) throw new Error('the old error is still shown'); return location.pathname + location.search + '#rescanned' }"
+        },
+        {
+          "click": "[data-testid='pair-button']"
+        },
+        {
+          "expect_text": "How did it go?"
+        }
+      ],
+      "assert": {
+        "selector_present": [
+          "[data-testid='form-screen']"
+        ],
+        "selector_absent": [
+          "[data-testid='pair-screen']"
+        ],
+        "text_absent": [
+          "check the 8 digits",
+          "undefined",
+          "NaN",
+          "[object Object]",
+          "Invalid Date"
+        ],
+        "no_horizontal_scroll": true
+      }
+    },
+    {
       "name": "phone-pair-upload",
       "viewports": [
         "phone"
@@ -792,6 +1078,15 @@
           "click": ".m-segmented label:has(input[name='energy_rating'][value='4'])"
         },
         {
+          "fill": [
+            "[data-testid='final-score']",
+            "6-4, 6-3"
+          ]
+        },
+        {
+          "click": "[data-testid='no-ad'] input"
+        },
+        {
           "files": [
             "[data-testid='export-input']",
             [
@@ -806,6 +1101,9 @@
               "e2e/output/seed/phone/match_clip.mp4"
             ]
           ]
+        },
+        {
+          "expect_text": "400 KB"
         },
         {
           "click": ".m-details summary"
@@ -823,7 +1121,7 @@
           "click": "[data-testid='upload-button']"
         },
         {
-          "wait": 1800
+          "eval": "async () => { const t0 = Date.now(); for (;;) { const screen = document.querySelector(\"[data-testid='sending-screen']\"); const m = screen && screen.innerText.match(/match_clip\\.mp4\\s+([\\d.]+)\\s*(B|KB)\\s*\\//); if (m && Number(m[1]) > 0 && m[2] === 'KB') return; if (Date.now() - t0 > 30000) throw new Error('no part of the clip reached the laptop within 30 s'); await new Promise((r) => setTimeout(r, 100)) } }"
         },
         {
           "reload": true
@@ -856,18 +1154,112 @@
       ],
       "assert": {
         "selector_present": [
-          "[data-testid='upload-done']"
+          "[data-testid='upload-done']",
+          "[data-testid='upload-notes']:not([open])",
+          "[data-testid='games-remaining']"
+        ],
+        "selector_absent": [
+          "[data-testid='upload-notes'][open]"
         ],
         "text_present": [
           "Riley",
           "was already on the laptop, so the upload carried on",
-          "verified: "
+          "verified: ",
+          "to look at on the laptop",
+          "Games and sets: ",
+          "to check in the Games & sets step"
         ],
         "text_absent": [
+          "don't add up to the score",
           "undefined",
           "NaN",
           "[object Object]",
           "Invalid Date"
+        ],
+        "no_horizontal_scroll": true
+      }
+    },
+    {
+      "name": "phone-bad-score",
+      "viewports": [
+        "phone"
+      ],
+      "goto": "/mobile",
+      "settle": 600,
+      "expected_console": [
+        "the server responded with a status of 400 (BAD REQUEST)"
+      ],
+      "actions": [
+        {
+          "goto_eval": "async () => { const r = await fetch('/api/companion/pairing', { method: 'POST' }); const j = await r.json(); return '/mobile?chunk=262144#code=' + j.code }"
+        },
+        {
+          "expect_text": "from Rally AI on your laptop"
+        },
+        {
+          "click": "[data-testid='pair-button']"
+        },
+        {
+          "expect_text": "How did it go?"
+        },
+        {
+          "fill": [
+            "input[name='date']",
+            "2026-09-13"
+          ]
+        },
+        {
+          "fill": [
+            "input[name='opponent']",
+            "Jordan"
+          ]
+        },
+        {
+          "click": ".m-segmented label:has(input[name='result'][value='W'])"
+        },
+        {
+          "fill": [
+            "[data-testid='final-score']",
+            "six-four"
+          ]
+        },
+        {
+          "files": [
+            "[data-testid='export-input']",
+            [
+              "e2e/output/seed/phone/match_export.xlsx"
+            ]
+          ]
+        },
+        {
+          "click": "[data-testid='consent'] input"
+        },
+        {
+          "click": "[data-testid='upload-button']"
+        },
+        {
+          "expect_text": "Final score: cannot read the score 'six-four'"
+        },
+        {
+          "goto_eval": "() => { const q = (s) => document.querySelector(s); const bad = []; const v = (s) => (q(s) ? q(s).value : '(missing)'); if (v(\"input[name='opponent']\") !== 'Jordan') bad.push('opponent=' + v(\"input[name='opponent']\")); if (v(\"input[name='date']\") !== '2026-09-13') bad.push('date=' + v(\"input[name='date']\")); if (v(\"[data-testid='final-score']\") !== 'six-four') bad.push('score=' + v(\"[data-testid='final-score']\")); const ex = q(\"[data-testid='export-input']\"); const n = ex && ex.files ? ex.files.length : -1; if (n !== 1) bad.push('export files=' + n); if (bad.length) throw new Error('form not kept after the refusal: ' + bad.join('; ')); return location.pathname + location.search + '#form-kept' }"
+        }
+      ],
+      "assert": {
+        "selector_present": [
+          "[data-testid='upload-button']",
+          "[data-testid='final-score']"
+        ],
+        "selector_absent": [
+          "[data-testid='upload-done']"
+        ],
+        "text_present": [
+          "How did it go?",
+          "write each set as 6-4"
+        ],
+        "text_absent": [
+          "undefined",
+          "NaN",
+          "[object Object]"
         ],
         "no_horizontal_scroll": true
       }
@@ -902,6 +1294,1992 @@
           "NaN",
           "[object Object]",
           "Invalid Date"
+        ],
+        "no_horizontal_scroll": true
+      }
+    },
+    {
+      "name": "phone-insecure-origin",
+      "viewports": [
+        "phone"
+      ],
+      "base_url": "http://rally-phone.test:5055",
+      "goto": "/mobile",
+      "settle": 600,
+      "actions": [
+        {
+          "goto_eval": "async () => { if (window.isSecureContext !== false) throw new Error('expected a non-secure origin, got a secure one'); const r = await fetch('/api/companion/pairing', { method: 'POST' }); const j = await r.json(); return '/mobile?chunk=262144#code=' + j.code }"
+        },
+        {
+          "expect_text": "from Rally AI on your laptop"
+        },
+        {
+          "click": "[data-testid='pair-button']"
+        },
+        {
+          "expect_text": "How did it go?"
+        },
+        {
+          "fill": [
+            "input[name='date']",
+            "2026-09-14"
+          ]
+        },
+        {
+          "fill": [
+            "input[name='opponent']",
+            "Avery"
+          ]
+        },
+        {
+          "click": ".m-segmented label:has(input[name='result'][value='L'])"
+        },
+        {
+          "files": [
+            "[data-testid='export-input']",
+            [
+              "e2e/output/seed/phone/match_export.xlsx"
+            ]
+          ]
+        },
+        {
+          "files": [
+            "[data-testid='video-input']",
+            [
+              "e2e/output/seed/phone/match_clip.mp4"
+            ]
+          ]
+        },
+        {
+          "click": "[data-testid='consent'] input"
+        },
+        {
+          "click": "[data-testid='upload-button']"
+        },
+        {
+          "expect_text": "Open Overview there",
+          "timeout": 45000
+        }
+      ],
+      "assert": {
+        "eval_true": [
+          "window.isSecureContext === false",
+          "location.hostname === 'rally-phone.test'"
+        ],
+        "selector_present": [
+          "[data-testid='upload-done']"
+        ],
+        "text_present": [
+          "Avery",
+          "verified: "
+        ],
+        "text_absent": [
+          "undefined",
+          "NaN",
+          "[object Object]",
+          "Invalid Date"
+        ],
+        "no_horizontal_scroll": true
+      }
+    },
+    {
+      "name": "phone-still-staging",
+      "viewports": [
+        "phone"
+      ],
+      "goto": "/mobile",
+      "settle": 600,
+      "expected_console": [
+        "the server responded with a status of 409 (CONFLICT)"
+      ],
+      "actions": [
+        {
+          "goto_eval": "async () => { const r = await fetch('/api/companion/pairing', { method: 'POST' }); const j = await r.json(); return '/mobile?chunk=262144#code=' + j.code }"
+        },
+        {
+          "expect_text": "from Rally AI on your laptop"
+        },
+        {
+          "click": "[data-testid='pair-button']"
+        },
+        {
+          "expect_text": "How did it go?"
+        },
+        {
+          "fill": [
+            "input[name='date']",
+            "2026-09-14"
+          ]
+        },
+        {
+          "fill": [
+            "input[name='opponent']",
+            "Casey"
+          ]
+        },
+        {
+          "fill": [
+            "[data-testid='final-score']",
+            ""
+          ]
+        },
+        {
+          "click": ".m-segmented label:has(input[name='result'][value='L'])"
+        },
+        {
+          "click": ".m-segmented label:has(input[name='energy_rating'][value='3'])"
+        },
+        {
+          "files": [
+            "[data-testid='export-input']",
+            [
+              "e2e/output/seed/phone/slow_export.xlsx"
+            ]
+          ]
+        },
+        {
+          "files": [
+            "[data-testid='video-input']",
+            [
+              "e2e/output/seed/phone/match_clip.mp4"
+            ]
+          ]
+        },
+        {
+          "click": "[data-testid='consent'] input"
+        },
+        {
+          "click": "[data-testid='upload-button']"
+        },
+        {
+          "expect_text": "Verifying and staging on the laptop",
+          "timeout": 20000
+        },
+        {
+          "reload": true
+        },
+        {
+          "expect_text": "pick the same ones again"
+        },
+        {
+          "files": [
+            "[data-testid='resume-input']",
+            [
+              "e2e/output/seed/phone/slow_export.xlsx",
+              "e2e/output/seed/phone/match_clip.mp4"
+            ]
+          ]
+        },
+        {
+          "expect_text": "Still staging on the laptop",
+          "timeout": 20000
+        },
+        {
+          "expect_text": "Open Overview there",
+          "timeout": 60000
+        }
+      ],
+      "assert": {
+        "selector_present": [
+          "[data-testid='upload-done']"
+        ],
+        "text_present": [
+          "Casey",
+          "need your review on the laptop"
+        ],
+        "text_absent": [
+          "Nothing was flagged",
+          "unknown - check the laptop",
+          "undefined",
+          "NaN",
+          "[object Object]",
+          "Invalid Date"
+        ],
+        "no_horizontal_scroll": true
+      }
+    },
+    {
+      "name": "phone-pair-again",
+      "viewports": [
+        "phone"
+      ],
+      "goto": "/mobile",
+      "settle": 600,
+      "actions": [
+        {
+          "goto_eval": "async () => { try { localStorage.clear() } catch {} const r = await fetch('/api/companion/pairing', { method: 'POST' }); const j = await r.json(); return '/mobile?first=1#code=' + j.code }"
+        },
+        {
+          "expect_text": "from Rally AI on your laptop"
+        },
+        {
+          "fill": [
+            "[data-testid='device-name']",
+            "e2e re-pair"
+          ]
+        },
+        {
+          "click": "[data-testid='pair-button']"
+        },
+        {
+          "expect_text": "How did it go?"
+        },
+        {
+          "goto_eval": "async () => { const r = await fetch('/api/companion/pairing', { method: 'POST' }); const j = await r.json(); return '/mobile?again=1#code=' + j.code }"
+        },
+        {
+          "wait_for": "[data-testid='pair-button']:has-text('Pair again')"
+        },
+        {
+          "click": "[data-testid='pair-button']"
+        },
+        {
+          "expect_text": "How did it go?"
+        },
+        {
+          "goto_eval": "async () => { const r = await fetch('/api/companion'); const j = await r.json(); const mine = j.devices.filter((d) => d.name === 'e2e re-pair'); if (mine.length !== 1) throw new Error('expected one e2e re-pair device after pairing again, the laptop lists ' + mine.length); return '/' }"
+        },
+        {
+          "wait_for": "[data-testid='paired-devices'] li:has-text('e2e re-pair')"
+        },
+        {
+          "goto_eval": "async () => { const items = [...document.querySelectorAll(\"[data-testid='paired-devices'] li\")].filter((li) => li.innerText.includes('e2e re-pair')); if (items.length !== 1) throw new Error('the panel lists ' + items.length + ' e2e re-pair entries'); if (!/\\d{1,2}:\\d{2}/.test(items[0].innerText)) throw new Error('no pairing time with hours and minutes: ' + items[0].innerText); return '/' }"
+        },
+        {
+          "wait_for": "[data-testid='paired-devices']"
+        }
+      ],
+      "assert": {
+        "selector_present": [
+          "[data-testid='paired-devices']"
+        ],
+        "text_present": [
+          "e2e re-pair"
+        ],
+        "text_absent": [
+          "undefined",
+          "NaN",
+          "[object Object]",
+          "Invalid Date"
+        ],
+        "no_horizontal_scroll": true
+      }
+    },
+    {
+      "name": "phone-junk-export",
+      "viewports": [
+        "phone"
+      ],
+      "goto": "/mobile",
+      "settle": 600,
+      "expected_console": [
+        "the server responded with a status of 400 (BAD REQUEST)"
+      ],
+      "actions": [
+        {
+          "goto_eval": "async () => { const r = await fetch('/api/companion/pairing', { method: 'POST' }); const j = await r.json(); return '/mobile?chunk=262144#code=' + j.code }"
+        },
+        {
+          "expect_text": "from Rally AI on your laptop"
+        },
+        {
+          "click": "[data-testid='pair-button']"
+        },
+        {
+          "expect_text": "How did it go?"
+        },
+        {
+          "fill": [
+            "input[name='date']",
+            "2026-09-15"
+          ]
+        },
+        {
+          "fill": [
+            "input[name='opponent']",
+            "Quinn"
+          ]
+        },
+        {
+          "click": ".m-segmented label:has(input[name='result'][value='L'])"
+        },
+        {
+          "files": [
+            "[data-testid='export-input']",
+            [
+              "e2e/output/seed/phone/junk.xlsx"
+            ]
+          ]
+        },
+        {
+          "click": "[data-testid='consent'] input"
+        },
+        {
+          "click": "[data-testid='upload-button']"
+        },
+        {
+          "wait_for": "[data-testid='send-error']"
+        },
+        {
+          "expect_text": "junk.xlsx isn't a SwingVision .xlsx export: it could not be opened as a spreadsheet."
+        }
+      ],
+      "assert": {
+        "selector_present": [
+          "[data-testid='send-error']",
+          "[data-testid='export-refused']",
+          "[data-testid='start-over']"
+        ],
+        "text_present": [
+          "That file isn’t a match export",
+          "junk.xlsx isn't a SwingVision .xlsx export: it could not be opened as a spreadsheet.",
+          "Start over"
+        ],
+        "text_absent": [
+          "zip",
+          "Zip",
+          "Try again",
+          "undefined",
+          "NaN",
+          "[object Object]"
+        ],
+        "no_horizontal_scroll": true
+      }
+    },
+    {
+      "name": "phone-revoked-mid-upload",
+      "viewports": [
+        "phone"
+      ],
+      "goto": "/mobile",
+      "settle": 600,
+      "expected_console": [
+        "the server responded with a status of 401 (UNAUTHORIZED)"
+      ],
+      "actions": [
+        {
+          "goto_eval": "async () => { try { localStorage.clear() } catch {} const r = await fetch('/api/companion/pairing', { method: 'POST' }); const j = await r.json(); return '/mobile?chunk=65536&pace=300#code=' + j.code }"
+        },
+        {
+          "expect_text": "from Rally AI on your laptop"
+        },
+        {
+          "fill": [
+            "[data-testid='device-name']",
+            "e2e revoke"
+          ]
+        },
+        {
+          "click": "[data-testid='pair-button']"
+        },
+        {
+          "expect_text": "How did it go?"
+        },
+        {
+          "eval": "() => { window.__sawPageCloses = false; window.__sawReselect = false; const look = () => { if (document.body.innerText.includes('page closes')) window.__sawPageCloses = true; if (document.querySelector(\"[data-testid='resume-reselect']\")) window.__sawReselect = true; }; look(); new MutationObserver(look).observe(document.body, { childList: true, subtree: true, characterData: true }) }"
+        },
+        {
+          "fill": [
+            "input[name='date']",
+            "2026-09-16"
+          ]
+        },
+        {
+          "fill": [
+            "input[name='opponent']",
+            "Morgan"
+          ]
+        },
+        {
+          "click": ".m-segmented label:has(input[name='result'][value='W'])"
+        },
+        {
+          "files": [
+            "[data-testid='export-input']",
+            [
+              "e2e/output/seed/phone/match_export.xlsx"
+            ]
+          ]
+        },
+        {
+          "files": [
+            "[data-testid='video-input']",
+            [
+              "e2e/output/seed/phone/match_clip.mp4"
+            ]
+          ]
+        },
+        {
+          "click": "[data-testid='consent'] input"
+        },
+        {
+          "click": "[data-testid='upload-button']"
+        },
+        {
+          "wait_for": "[data-testid='sending-screen']"
+        },
+        {
+          "wait": 600
+        },
+        {
+          "click": "[data-testid='sending-screen'] button:has-text('Pause')"
+        },
+        {
+          "wait_for": "[data-testid='resume-carry-on']"
+        },
+        {
+          "eval": "() => { const s = document.querySelector(\"[data-testid='resume-screen']\"); if (!s) throw new Error('no resume screen after Pause'); if (!document.querySelector(\"[data-testid='resume-carry-on']\")) throw new Error('Carry on is not offered after Pause'); if (s.innerText.includes('page closes') || s.innerText.includes('page closed')) throw new Error('the resume screen says the page closed while Carry on is offered: ' + s.innerText); }"
+        },
+        {
+          "click": "[data-testid='resume-carry-on']"
+        },
+        {
+          "wait_for": "[data-testid='sending-screen']"
+        },
+        {
+          "wait": 300
+        },
+        {
+          "eval": "async () => { const r = await fetch('/api/companion'); const j = await r.json(); const mine = j.devices.filter((d) => d.name === 'e2e revoke'); if (mine.length !== 1) throw new Error('expected one e2e revoke device, the laptop lists ' + mine.length); const d = await fetch('/api/companion/devices/' + mine[0].id, { method: 'DELETE' }); if (!d.ok) throw new Error('revoke failed: ' + d.status) }"
+        },
+        {
+          "expect_text": "Pair it again - the upload will carry on.",
+          "timeout": 15000
+        },
+        {
+          "wait_for": "[data-testid='code-input']"
+        },
+        {
+          "fill_eval": [
+            "[data-testid='code-input']",
+            "async () => { const r = await fetch('/api/companion/pairing', { method: 'POST' }); if (!r.ok) throw new Error('could not mint a code: ' + r.status); const j = await r.json(); return j.code }"
+          ]
+        },
+        {
+          "click": "[data-testid='pair-button']"
+        },
+        {
+          "wait_for": "[data-testid='upload-done']"
+        }
+      ],
+      "assert": {
+        "selector_present": [
+          "[data-testid='upload-done']"
+        ],
+        "selector_absent": [
+          "[data-testid='resume-screen']"
+        ],
+        "text_present": [
+          "Morgan",
+          "verified: "
+        ],
+        "text_absent": [
+          "undefined",
+          "NaN",
+          "[object Object]",
+          "Invalid Date"
+        ],
+        "eval_true": [
+          "window.__sawPageCloses === false",
+          "window.__sawReselect === false"
+        ],
+        "no_horizontal_scroll": true
+      }
+    },
+    {
+      "name": "companion-same-export",
+      "viewports": [
+        "desktop"
+      ],
+      "goto": "/mobile",
+      "settle": 600,
+      "actions": [
+        {
+          "goto_eval": "async () => { try { localStorage.clear() } catch {} const r = await fetch('/api/companion/pairing', { method: 'POST' }); const j = await r.json(); return '/mobile?chunk=262144#code=' + j.code }"
+        },
+        {
+          "expect_text": "from Rally AI on your laptop"
+        },
+        {
+          "fill": [
+            "[data-testid='device-name']",
+            "e2e same export"
+          ]
+        },
+        {
+          "click": "[data-testid='pair-button']"
+        },
+        {
+          "expect_text": "How did it go?"
+        },
+        {
+          "fill": [
+            "input[name='date']",
+            "2026-09-21"
+          ]
+        },
+        {
+          "fill": [
+            "input[name='opponent']",
+            "Avery"
+          ]
+        },
+        {
+          "click": ".m-segmented label:has(input[name='result'][value='W'])"
+        },
+        {
+          "files": [
+            "[data-testid='export-input']",
+            [
+              "e2e/output/seed/phone/match_export.xlsx"
+            ]
+          ]
+        },
+        {
+          "eval": "() => { const i = document.querySelector(\"[data-testid='consent'] input\"); if (!i) throw new Error('no consent box'); if (!i.checked) i.click() }"
+        },
+        {
+          "click": "[data-testid='upload-button']"
+        },
+        {
+          "wait_for": "[data-testid='upload-done']",
+          "timeout": 45000
+        },
+        {
+          "expect_text": "Avery"
+        },
+        {
+          "click": "[data-testid='upload-done'] button:has-text('Add another match')"
+        },
+        {
+          "expect_text": "How did it go?"
+        },
+        {
+          "fill": [
+            "input[name='date']",
+            "2026-09-21"
+          ]
+        },
+        {
+          "fill": [
+            "input[name='opponent']",
+            "Blake"
+          ]
+        },
+        {
+          "click": ".m-segmented label:has(input[name='result'][value='W'])"
+        },
+        {
+          "files": [
+            "[data-testid='export-input']",
+            [
+              "e2e/output/seed/phone/match_export.xlsx"
+            ]
+          ]
+        },
+        {
+          "eval": "() => { const i = document.querySelector(\"[data-testid='consent'] input\"); if (!i) throw new Error('no consent box'); if (!i.checked) i.click() }"
+        },
+        {
+          "click": "[data-testid='upload-button']"
+        },
+        {
+          "wait_for": "[data-testid='upload-done']",
+          "timeout": 45000
+        },
+        {
+          "expect_text": "Blake"
+        },
+        {
+          "goto_eval": "() => '/'"
+        },
+        {
+          "wait_for": "[data-testid^='inbox-notes-']",
+          "timeout": 20000
+        }
+      ],
+      "assert": {
+        "selector_present": [
+          "[data-testid='companion-inbox']"
+        ],
+        "text_present": [
+          "Avery",
+          "Blake",
+          "byte for byte"
+        ],
+        "text_absent": [
+          "undefined",
+          "NaN",
+          "[object Object]",
+          "Invalid Date"
+        ],
+        "eval_true": [
+          "Boolean(Array.from(document.querySelectorAll(\"[data-testid='companion-inbox'] > ul > li\")).find((li) => (li.querySelector('.h3') || {}).textContent === ('Avery'))) && Boolean(Array.from(document.querySelectorAll(\"[data-testid='companion-inbox'] > ul > li\")).find((li) => (li.querySelector('.h3') || {}).textContent === ('Blake')))",
+          "Boolean(((Array.from(document.querySelectorAll(\"[data-testid='companion-inbox'] > ul > li\")).find((li) => (li.querySelector('.h3') || {}).textContent === ('Blake'))) || { querySelector: () => null }).querySelector(\"[data-testid^='inbox-notes-']\")) && ((Array.from(document.querySelectorAll(\"[data-testid='companion-inbox'] > ul > li\")).find((li) => (li.querySelector('.h3') || {}).textContent === ('Blake'))) || { querySelector: () => null }).querySelector(\"[data-testid^='inbox-notes-']\").innerText.includes('byte for byte') && ((Array.from(document.querySelectorAll(\"[data-testid='companion-inbox'] > ul > li\")).find((li) => (li.querySelector('.h3') || {}).textContent === ('Blake'))) || { querySelector: () => null }).querySelector(\"[data-testid^='inbox-notes-']\").innerText.includes('2026-09-21_Avery')",
+          "!((Array.from(document.querySelectorAll(\"[data-testid='companion-inbox'] > ul > li\")).find((li) => (li.querySelector('.h3') || {}).textContent === ('Avery'))) || { querySelector: () => null }).querySelector(\"[data-testid^='inbox-notes-']\") || !((Array.from(document.querySelectorAll(\"[data-testid='companion-inbox'] > ul > li\")).find((li) => (li.querySelector('.h3') || {}).textContent === ('Avery'))) || { querySelector: () => null }).querySelector(\"[data-testid^='inbox-notes-']\").innerText.includes('byte for byte')",
+          "((items) => items.length > 0 && items.every((li) => { const name = (li.querySelector('.h3') || {}).textContent || ''; const line = (li.querySelector('p') || {}).innerText || ''; return name.length > 0 && /^(?: | | · )\\d/.test(line.slice(name.length)) && !/\\p{L}\\d/u.test(line) }))(Array.from(document.querySelectorAll(\"[data-testid='companion-inbox'] > ul > li\")))",
+          "((items) => items.length > 0 && items.every((li) => !/\\p{L}paired/u.test(li.innerText)))(Array.from(document.querySelectorAll(\"[data-testid='paired-devices'] > ul > li\")))"
+        ],
+        "no_horizontal_scroll": true
+      }
+    },
+    {
+      "name": "companion-same-export-clear",
+      "viewports": [
+        "desktop"
+      ],
+      "goto": "/",
+      "settle": 600,
+      "actions": [
+        {
+          "goto_eval": "async () => { const r = await fetch('/api/companion'); const j = await r.json(); for (const s of j.submissions) { if (['Avery', 'Blake'].includes(String(s.metadata.opponent))) { const d = await fetch('/api/companion/submissions/' + s.submission_id, { method: 'DELETE' }); if (!d.ok) throw new Error('could not clear ' + s.submission_id + ': ' + d.status) } } for (const dev of j.devices) { if (dev.name === 'e2e same export') await fetch('/api/companion/devices/' + dev.id, { method: 'DELETE' }) } return '/' }"
+        },
+        {
+          "wait_for": "[data-testid='companion-inbox']"
+        }
+      ],
+      "assert": {
+        "selector_absent": [
+          "[data-testid^='inbox-notes-']"
+        ],
+        "text_present": [
+          "Nothing waiting yet"
+        ],
+        "no_horizontal_scroll": true
+      }
+    },
+    {
+      "name": "phone-repeat-submit",
+      "viewports": [
+        "phone"
+      ],
+      "goto": "/mobile",
+      "settle": 600,
+      "actions": [
+        {
+          "goto_eval": "async () => { try { localStorage.clear() } catch {} const r = await fetch('/api/companion/pairing', { method: 'POST' }); const j = await r.json(); return '/mobile?chunk=262144#code=' + j.code }"
+        },
+        {
+          "expect_text": "from Rally AI on your laptop"
+        },
+        {
+          "fill": [
+            "[data-testid='device-name']",
+            "e2e repeat submit"
+          ]
+        },
+        {
+          "click": "[data-testid='pair-button']"
+        },
+        {
+          "expect_text": "How did it go?"
+        },
+        {
+          "fill": [
+            "input[name='date']",
+            "2026-09-25"
+          ]
+        },
+        {
+          "fill": [
+            "input[name='opponent']",
+            "Harper"
+          ]
+        },
+        {
+          "click": ".m-segmented label:has(input[name='result'][value='W'])"
+        },
+        {
+          "files": [
+            "[data-testid='export-input']",
+            [
+              "e2e/output/seed/phone/match_export.xlsx"
+            ]
+          ]
+        },
+        {
+          "click": "[data-testid='consent'] input"
+        },
+        {
+          "eval": "async () => { const r = await fetch('/api/companion'); const j = await r.json(); window.__e2eBefore = j.submissions.length; window.__e2eCreates = 0; const real = window.fetch.bind(window); window.fetch = (input, init) => { const url = typeof input === 'string' ? input : input.url; const method = String((init && init.method) || (typeof input === 'string' ? 'GET' : input.method) || 'GET').toUpperCase(); if (method === 'POST' && /\\/api\\/submissions\\/?(\\?|$)/.test(new URL(url, location.href).pathname + new URL(url, location.href).search)) window.__e2eCreates += 1; return real(input, init) } }"
+        },
+        {
+          "eval": "() => { const b = document.querySelector(\"[data-testid='upload-button']\"); if (!b) throw new Error('no upload button'); b.click(); b.click(); b.click() }"
+        },
+        {
+          "expect_text": "Open Overview there",
+          "timeout": 45000
+        },
+        {
+          "eval": "async () => { const r = await fetch('/api/companion'); const j = await r.json(); const added = j.submissions.length - window.__e2eBefore; const harper = j.submissions.filter((s) => String(s.metadata.opponent) === 'Harper'); if (window.__e2eCreates !== 1 || added !== 1 || harper.length !== 1) throw new Error('three clicks in one task: ' + window.__e2eCreates + ' POST /api/submissions, ' + added + ' new submissions, ' + harper.length + ' for Harper (want 1, 1, 1)'); for (const s of harper) await fetch('/api/companion/submissions/' + s.submission_id, { method: 'DELETE' }); for (const dev of j.devices) { if (dev.name === 'e2e repeat submit') await fetch('/api/companion/devices/' + dev.id, { method: 'DELETE' }) } }"
+        }
+      ],
+      "assert": {
+        "selector_present": [
+          "[data-testid='upload-done']"
+        ],
+        "selector_absent": [
+          "[data-testid='send-error']"
+        ],
+        "text_present": [
+          "Harper"
+        ],
+        "text_absent": [
+          "undefined",
+          "NaN",
+          "[object Object]",
+          "Invalid Date"
+        ],
+        "no_horizontal_scroll": true
+      }
+    },
+    {
+      "name": "phone-offline-banner",
+      "viewports": [
+        "phone"
+      ],
+      "goto": "/",
+      "settle": 600,
+      "actions": [
+        {
+          "goto_eval": "async () => { try { localStorage.clear() } catch {} const r = await fetch('/api/companion/pairing', { method: 'POST' }); const j = await r.json(); return '/mobile?chunk=262144#code=' + j.code }"
+        },
+        {
+          "expect_text": "from Rally AI on your laptop"
+        },
+        {
+          "fill": [
+            "[data-testid='device-name']",
+            "e2e offline banner"
+          ]
+        },
+        {
+          "click": "[data-testid='pair-button']"
+        },
+        {
+          "expect_text": "How did it go?"
+        },
+        {
+          "offline": true
+        },
+        {
+          "expect_text": "reach the laptop"
+        },
+        {
+          "offline": false
+        },
+        {
+          "eval": "async () => { const t0 = Date.now(); while (document.body.innerText.includes('reach the laptop')) { if (Date.now() - t0 > 5000) throw new Error('the form still says it cannot reach the laptop 5 s after the connection came back'); await new Promise((r) => setTimeout(r, 100)) } }"
+        },
+        {
+          "fill": [
+            "input[name='date']",
+            "2026-09-27"
+          ]
+        },
+        {
+          "fill": [
+            "input[name='opponent']",
+            "Rowan"
+          ]
+        },
+        {
+          "click": ".m-segmented label:has(input[name='result'][value='W'])"
+        },
+        {
+          "files": [
+            "[data-testid='export-input']",
+            [
+              "e2e/output/seed/phone/match_export.xlsx"
+            ]
+          ]
+        },
+        {
+          "click": "[data-testid='consent'] input"
+        },
+        {
+          "click": "[data-testid='upload-button']"
+        },
+        {
+          "expect_text": "Open Overview there",
+          "timeout": 45000
+        },
+        {
+          "offline": true
+        },
+        {
+          "expect_text": "reach the laptop"
+        },
+        {
+          "eval": "() => { if (!document.querySelector(\"[data-testid='upload-done']\")) throw new Error('the done screen is gone'); const b = document.querySelector(\"[data-testid='unreachable-banner']\"); if (!b) throw new Error('no banner while offline on the done screen'); if (b.innerText.includes('fill in the match')) throw new Error('the done screen banner offers to fill in the match: ' + b.innerText) }"
+        },
+        {
+          "offline": false
+        },
+        {
+          "eval": "async () => { const t0 = Date.now(); while (document.body.innerText.includes('reach the laptop')) { if (Date.now() - t0 > 5000) throw new Error('the done screen still says it cannot reach the laptop 5 s after the connection came back'); await new Promise((r) => setTimeout(r, 100)) } }"
+        },
+        {
+          "eval": "async () => { const r = await fetch('/api/companion'); const j = await r.json(); for (const s of j.submissions) { if (String(s.metadata.opponent) === 'Rowan') await fetch('/api/companion/submissions/' + s.submission_id, { method: 'DELETE' }) } for (const dev of j.devices) { if (dev.name === 'e2e offline banner') await fetch('/api/companion/devices/' + dev.id, { method: 'DELETE' }) } }"
+        }
+      ],
+      "assert": {
+        "selector_present": [
+          "[data-testid='upload-done']"
+        ],
+        "selector_absent": [
+          "[data-testid='unreachable-banner']",
+          "[data-testid='send-error']"
+        ],
+        "text_present": [
+          "Rowan"
+        ],
+        "text_absent": [
+          "reach the laptop",
+          "fill in the match",
+          "undefined",
+          "NaN",
+          "[object Object]",
+          "Invalid Date"
+        ],
+        "no_horizontal_scroll": true
+      }
+    },
+    {
+      "name": "phone-done-date-one-line",
+      "viewports": [
+        "phone"
+      ],
+      "goto": "/",
+      "settle": 600,
+      "actions": [
+        {
+          "goto_eval": "async () => { try { localStorage.clear() } catch {} const r = await fetch('/api/companion/pairing', { method: 'POST' }); const j = await r.json(); return '/mobile?chunk=262144#code=' + j.code }"
+        },
+        {
+          "expect_text": "from Rally AI on your laptop"
+        },
+        {
+          "fill": [
+            "[data-testid='device-name']",
+            "e2e done date"
+          ]
+        },
+        {
+          "click": "[data-testid='pair-button']"
+        },
+        {
+          "expect_text": "How did it go?"
+        },
+        {
+          "fill": [
+            "input[name='date']",
+            "2026-10-05"
+          ]
+        },
+        {
+          "fill": [
+            "input[name='opponent']",
+            "Scout Two"
+          ]
+        },
+        {
+          "click": ".m-segmented label:has(input[name='result'][value='W'])"
+        },
+        {
+          "files": [
+            "[data-testid='export-input']",
+            [
+              "e2e/output/seed/phone/match_export.xlsx"
+            ]
+          ]
+        },
+        {
+          "click": "[data-testid='consent'] input"
+        },
+        {
+          "click": "[data-testid='upload-button']"
+        },
+        {
+          "expect_text": "Open Overview there",
+          "timeout": 45000
+        },
+        {
+          "eval": "async () => { const r = await fetch('/api/companion'); const j = await r.json(); for (const s of j.submissions) { if (String(s.metadata.opponent) === 'Scout Two') await fetch('/api/companion/submissions/' + s.submission_id, { method: 'DELETE' }) } for (const dev of j.devices) { if (dev.name === 'e2e done date') await fetch('/api/companion/devices/' + dev.id, { method: 'DELETE' }) } }"
+        }
+      ],
+      "assert": {
+        "eval_true": [
+          "document.querySelector(\"[data-testid='done-date']\").textContent.trim() === '2026-10-05'",
+          "document.querySelector(\"[data-testid='done-date']\").getClientRects().length === 1"
+        ],
+        "selector_present": [
+          "[data-testid='upload-done']"
+        ],
+        "text_present": [
+          "Scout Two"
+        ],
+        "text_absent": [
+          "undefined",
+          "NaN",
+          "[object Object]",
+          "Invalid Date"
+        ],
+        "no_horizontal_scroll": true
+      }
+    },
+    {
+      "name": "webkit-file-pickers",
+      "engines": [
+        "webkit"
+      ],
+      "viewports": [
+        "phone"
+      ],
+      "goto": "/mobile",
+      "settle": 600,
+      "actions": [
+        {
+          "goto_eval": "async () => { try { localStorage.clear() } catch {} const r = await fetch('/api/companion/pairing', { method: 'POST' }); const j = await r.json(); return '/mobile?chunk=262144#code=' + j.code }"
+        },
+        {
+          "expect_text": "from Rally AI on your laptop"
+        },
+        {
+          "fill": [
+            "[data-testid='device-name']",
+            "e2e pickers"
+          ]
+        },
+        {
+          "click": "[data-testid='pair-button']"
+        },
+        {
+          "expect_text": "How did it go?"
+        }
+      ],
+      "assert": {
+        "eval_true": [
+          "document.querySelector(\"[data-testid='export-input']\").accept === '.xlsx,application/vnd.openxmlformats-officedocument.spreadsheetml.sheet'",
+          "document.querySelector(\"[data-testid='video-input']\").accept === 'video/*'",
+          "document.querySelector(\"[data-testid='video-input']\").multiple === true",
+          "[...document.querySelectorAll('input[type=file]')].every((i) => !i.hasAttribute('capture'))"
+        ],
+        "no_horizontal_scroll": true
+      },
+      "expected_console": [
+        "the server responded with a status of 401 (UNAUTHORIZED)"
+      ]
+    },
+    {
+      "name": "webkit-worker-hash",
+      "engines": [
+        "webkit"
+      ],
+      "viewports": [
+        "phone"
+      ],
+      "base_url": "http://rally-phone.test:5055",
+      "goto": "/mobile",
+      "settle": 600,
+      "actions": [
+        {
+          "eval": "async () => {\n  if (window.isSecureContext !== false) throw new Error('expected a non-secure origin');\n  if (typeof crypto.subtle !== 'undefined') throw new Error('crypto.subtle exists here; this check wants it missing, as on an iPhone over plain http');\n  const main = document.querySelector('script[type=module][src]');\n  const code = await (await fetch(main.src)).text();\n  const found = code.match(/assets\\/hashing-[A-Za-z0-9_-]+\\.js/);\n  if (!found) throw new Error('no hashing worker in the phone bundle');\n  const ask = (w, msg) => new Promise((resolve, reject) => {\n    const t = setTimeout(() => reject(new Error('worker did not answer ' + msg.op)), 10000);\n    w.onmessage = (e) => { clearTimeout(t); e.data.ok ? resolve(e.data) : reject(new Error(e.data.error)) };\n    w.onerror = (e) => { clearTimeout(t); reject(new Error('worker error: ' + e.message)) };\n    w.postMessage(msg);\n  });\n  const url = '/mobile/' + found[0];\n  const bytes = new Uint8Array(3 * 1024 * 1024 + 17);\n  for (let i = 0; i < bytes.length; i += 1) bytes[i] = (i * 31 + (i >> 8)) & 255;\n  const file = new Blob([bytes]);\n  const half = 1024 * 1024 * 2 - 5;\n  const a = new Worker(url, { type: 'module' });\n  await ask(a, { id: 1, op: 'start', state: null });\n  const r1 = await ask(a, { id: 2, op: 'read', file, first: 0, last: half - 1, pieces: [[0, half - 1]] });\n  a.terminate();\n  // A fresh worker carries on from the saved state, as after the phone discarded the page.\n  const b = new Worker(url, { type: 'module' });\n  await ask(b, { id: 1, op: 'start', state: r1.result.state });\n  const r2 = await ask(b, { id: 2, op: 'read', file, first: half, last: bytes.length - 1, pieces: [[half, bytes.length - 1]] });\n  const whole = (await ask(b, { id: 3, op: 'digest' })).hex;\n  b.terminate();\n  window.__workerWhole = whole;\n  window.__workerPiece = r2.result.pieceSha256[0];\n  window.__workerPieceSize = r2.result.pieces[0].size;\n  window.__bytesLength = bytes.length;\n  const c = new Worker(url, { type: 'module' });\n  await ask(c, { id: 1, op: 'start', state: null });\n  await ask(c, { id: 2, op: 'read', file: new Blob([new TextEncoder().encode('abc')]), first: 0, last: 2, pieces: [] });\n  window.__abc = (await ask(c, { id: 3, op: 'digest' })).hex;\n  c.terminate();\n}"
+        }
+      ],
+      "assert": {
+        "eval_true": [
+          "window.__abc === 'ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad'",
+          "window.__workerWhole === '9664051a0fd2eb4094c198506f25e7e893e3e885e83b105799bc900027cacaa2'",
+          "window.__workerPieceSize === window.__bytesLength - (1024 * 1024 * 2 - 5)"
+        ]
+      }
+    },
+    {
+      "name": "webkit-insecure-no-worker",
+      "engines": [
+        "webkit"
+      ],
+      "viewports": [
+        "phone"
+      ],
+      "base_url": "http://rally-phone.test:5055",
+      "goto": "/mobile",
+      "settle": 600,
+      "actions": [
+        {
+          "goto_eval": "async () => { try { localStorage.clear() } catch {} const r = await fetch('/api/companion/pairing', { method: 'POST' }); const j = await r.json(); return '/mobile?chunk=65536#code=' + j.code }"
+        },
+        {
+          "expect_text": "from Rally AI on your laptop"
+        },
+        {
+          "fill": [
+            "[data-testid='device-name']",
+            "e2e no worker"
+          ]
+        },
+        {
+          "click": "[data-testid='pair-button']"
+        },
+        {
+          "expect_text": "How did it go?"
+        },
+        {
+          "eval": "() => { if (window.isSecureContext !== false) throw new Error('expected a non-secure origin'); window.Worker = undefined }"
+        },
+        {
+          "fill": [
+            "input[name='date']",
+            "2026-09-18"
+          ]
+        },
+        {
+          "fill": [
+            "input[name='opponent']",
+            "Jordan"
+          ]
+        },
+        {
+          "click": ".m-segmented label:has(input[name='result'][value='W'])"
+        },
+        {
+          "files": [
+            "[data-testid='export-input']",
+            [
+              "e2e/output/seed/phone/match_export.xlsx"
+            ]
+          ]
+        },
+        {
+          "files": [
+            "[data-testid='video-input']",
+            [
+              "e2e/output/seed/phone/IMG_4821_Saturday_singles_full_match_back_fence_recording.MOV"
+            ]
+          ]
+        },
+        {
+          "click": "[data-testid='consent'] input"
+        },
+        {
+          "click": "[data-testid='upload-button']"
+        },
+        {
+          "expect_text": "Open Overview there",
+          "timeout": 60000
+        }
+      ],
+      "assert": {
+        "eval_true": [
+          "window.isSecureContext === false",
+          "typeof crypto.subtle === 'undefined'",
+          "typeof window.Worker === 'undefined'"
+        ],
+        "selector_present": [
+          "[data-testid='upload-done']"
+        ],
+        "text_present": [
+          "Jordan",
+          "verified: ",
+          "IMG_4821_Saturday_singles_full_match_back_fence_recording.MOV",
+          "300,000 bytes"
+        ],
+        "text_absent": [
+          "undefined",
+          "NaN",
+          "[object Object]",
+          "Invalid Date"
+        ],
+        "no_horizontal_scroll": true
+      }
+    },
+    {
+      "name": "webkit-backgrounded-mid-upload",
+      "engines": [
+        "webkit"
+      ],
+      "viewports": [
+        "phone"
+      ],
+      "base_url": "http://rally-phone.test:5055",
+      "goto": "/mobile",
+      "settle": 600,
+      "actions": [
+        {
+          "goto_eval": "async () => { try { localStorage.clear() } catch {} const r = await fetch('/api/companion/pairing', { method: 'POST' }); const j = await r.json(); return '/mobile?chunk=32768&pace=250#code=' + j.code }"
+        },
+        {
+          "expect_text": "from Rally AI on your laptop"
+        },
+        {
+          "fill": [
+            "[data-testid='device-name']",
+            "e2e backgrounded"
+          ]
+        },
+        {
+          "click": "[data-testid='pair-button']"
+        },
+        {
+          "expect_text": "How did it go?"
+        },
+        {
+          "fill": [
+            "input[name='date']",
+            "2026-09-19"
+          ]
+        },
+        {
+          "fill": [
+            "input[name='opponent']",
+            "Sky"
+          ]
+        },
+        {
+          "click": ".m-segmented label:has(input[name='result'][value='W'])"
+        },
+        {
+          "files": [
+            "[data-testid='export-input']",
+            [
+              "e2e/output/seed/phone/match_export.xlsx"
+            ]
+          ]
+        },
+        {
+          "files": [
+            "[data-testid='video-input']",
+            [
+              "e2e/output/seed/phone/IMG_4821_Saturday_singles_full_match_back_fence_recording.MOV"
+            ]
+          ]
+        },
+        {
+          "click": "[data-testid='consent'] input"
+        },
+        {
+          "click": "[data-testid='upload-button']"
+        },
+        {
+          "wait_for": "[data-testid='sending-screen']"
+        },
+        {
+          "wait": 1200
+        },
+        {
+          "eval": "() => { Object.defineProperty(document, 'visibilityState', { configurable: true, get: () => 'hidden' }); Object.defineProperty(document, 'hidden', { configurable: true, get: () => true }); document.dispatchEvent(new Event('visibilitychange')); window.dispatchEvent(new PageTransitionEvent('pagehide', { persisted: true })) }"
+        },
+        {
+          "offline": true
+        },
+        {
+          "wait": 6000
+        },
+        {
+          "eval": "() => { if (document.querySelector(\"[data-testid='upload-done']\")) throw new Error('finished while offline - the check did not interrupt anything'); }"
+        },
+        {
+          "offline": false
+        },
+        {
+          "eval": "() => { delete document.visibilityState; delete document.hidden; window.dispatchEvent(new PageTransitionEvent('pageshow', { persisted: true })); document.dispatchEvent(new Event('visibilitychange')) }"
+        },
+        {
+          "expect_text": "Open Overview there",
+          "timeout": 60000
+        }
+      ],
+      "assert": {
+        "selector_present": [
+          "[data-testid='upload-done']"
+        ],
+        "selector_absent": [
+          "[data-testid='send-error']"
+        ],
+        "text_present": [
+          "Sky",
+          "verified: "
+        ],
+        "text_absent": [
+          "undefined",
+          "NaN",
+          "[object Object]",
+          "Invalid Date"
+        ],
+        "no_horizontal_scroll": true
+      }
+    },
+    {
+      "name": "webkit-layout",
+      "engines": [
+        "webkit"
+      ],
+      "viewports": [
+        "phone",
+        "phone-small"
+      ],
+      "goto": "/mobile",
+      "settle": 600,
+      "actions": [
+        {
+          "goto_eval": "async () => { try { localStorage.clear() } catch {} const r = await fetch('/api/companion/pairing', { method: 'POST' }); const j = await r.json(); return '/mobile?chunk=32768&pace=200#code=' + j.code }"
+        },
+        {
+          "expect_text": "from Rally AI on your laptop"
+        },
+        {
+          "fill": [
+            "[data-testid='device-name']",
+            "e2e layout"
+          ]
+        },
+        {
+          "click": "[data-testid='pair-button']"
+        },
+        {
+          "expect_text": "How did it go?"
+        },
+        {
+          "eval": "() => { const o = document.documentElement.scrollWidth - document.documentElement.clientWidth; if (o > 0) throw new Error('horizontal scroll of ' + o + 'px on the ' + (document.querySelector('[data-testid=sending-screen]') ? 'sending' : 'current') + ' screen') }"
+        },
+        {
+          "fill": [
+            "input[name='date']",
+            "2026-09-21"
+          ]
+        },
+        {
+          "fill": [
+            "input[name='opponent']",
+            "Alexandria-Catherine Montgomery-Smythe"
+          ]
+        },
+        {
+          "click": ".m-segmented label:has(input[name='result'][value='W'])"
+        },
+        {
+          "files": [
+            "[data-testid='export-input']",
+            [
+              "e2e/output/seed/phone/match_export.xlsx"
+            ]
+          ]
+        },
+        {
+          "files": [
+            "[data-testid='video-input']",
+            [
+              "e2e/output/seed/phone/IMG_4821_Saturday_singles_full_match_back_fence_recording.MOV"
+            ]
+          ]
+        },
+        {
+          "click": "[data-testid='consent'] input"
+        },
+        {
+          "eval": "() => { const o = document.documentElement.scrollWidth - document.documentElement.clientWidth; if (o > 0) throw new Error('horizontal scroll of ' + o + 'px on the ' + (document.querySelector('[data-testid=sending-screen]') ? 'sending' : 'current') + ' screen') }"
+        },
+        {
+          "click": "[data-testid='upload-button']"
+        },
+        {
+          "wait_for": "[data-testid='sending-screen']"
+        },
+        {
+          "wait": 800
+        },
+        {
+          "eval": "() => { const o = document.documentElement.scrollWidth - document.documentElement.clientWidth; if (o > 0) throw new Error('horizontal scroll of ' + o + 'px on the ' + (document.querySelector('[data-testid=sending-screen]') ? 'sending' : 'current') + ' screen') }"
+        },
+        {
+          "expect_text": "Open Overview there",
+          "timeout": 60000
+        },
+        {
+          "eval": "() => { const o = document.documentElement.scrollWidth - document.documentElement.clientWidth; if (o > 0) throw new Error('horizontal scroll of ' + o + 'px on the ' + (document.querySelector('[data-testid=sending-screen]') ? 'sending' : 'current') + ' screen') }"
+        },
+        {
+          "eval": "async () => { const r = await fetch('/api/companion'); const j = await r.json(); for (const s of j.submissions) { if (String(s.metadata.opponent) === 'Alexandria-Catherine Montgomery-Smythe') await fetch('/api/companion/submissions/' + s.submission_id, { method: 'DELETE' }) } for (const d of j.devices) { if (d.name === 'e2e layout') await fetch('/api/companion/devices/' + d.id, { method: 'DELETE' }) } }"
+        }
+      ],
+      "assert": {
+        "selector_present": [
+          "[data-testid='upload-done']"
+        ],
+        "text_present": [
+          "verified: "
+        ],
+        "text_absent": [
+          "undefined",
+          "NaN",
+          "[object Object]",
+          "Invalid Date"
+        ],
+        "no_horizontal_scroll": true
+      }
+    },
+    {
+      "name": "phone-pair-locked",
+      "viewports": [
+        "phone"
+      ],
+      "goto": "/mobile",
+      "settle": 600,
+      "expected_console": [
+        "status of 429",
+        "the server responded with a status of 401 (UNAUTHORIZED)"
+      ],
+      "actions": [
+        {
+          "goto_eval": "async () => { try { localStorage.clear() } catch {} const r = await fetch('/api/companion/pairing', { method: 'POST' }); const j = await r.json(); return '/mobile#code=' + j.code }"
+        },
+        {
+          "expect_text": "from Rally AI on your laptop"
+        },
+        {
+          "fill": [
+            "[data-testid='device-name']",
+            "e2e locked"
+          ]
+        },
+        {
+          "eval": "() => { window.__pairCalls = 0; const real = window.fetch; window.fetch = (input, init) => { if (String(input).includes('/api/pair')) window.__pairCalls += 1; return real(input, init) } }"
+        },
+        {
+          "mock": {
+            "url": "**/api/pair",
+            "status": 429,
+            "headers": {
+              "Retry-After": "4"
+            },
+            "json": {
+              "error": "Too many wrong codes from this phone. Wait 1 minute, then try again with the code on the laptop.",
+              "pairing": "locked",
+              "retry_after_seconds": 4
+            }
+          }
+        },
+        {
+          "click": "[data-testid='pair-button']"
+        },
+        {
+          "expect_text": "Too many wrong codes from this phone"
+        },
+        {
+          "eval": "() => { const b = document.querySelector(\"[data-testid='pair-button']\"); if (!b.disabled) throw new Error('Pair is enabled during the lock-out'); if (!/Wait (\\d+ min )?\\d+ s/.test(b.textContent)) throw new Error('Pair does not say how long to wait: ' + b.textContent); if (!document.body.innerText.includes('from Rally AI on your laptop')) throw new Error('the scanned code was dropped after a 429') }"
+        },
+        {
+          "wait": 5500
+        },
+        {
+          "eval": "() => { if (window.__pairCalls !== 1) throw new Error('expected one pairing request (no automatic retry), saw ' + window.__pairCalls); const b = document.querySelector(\"[data-testid='pair-button']\"); if (b.disabled) throw new Error('Pair is still disabled after retry_after_seconds') }"
+        },
+        {
+          "click": "[data-testid='pair-button']"
+        },
+        {
+          "expect_text": "How did it go?"
+        },
+        {
+          "eval": "async () => { const r = await fetch('/api/companion'); const j = await r.json(); for (const d of j.devices) { if (d.name === 'e2e locked') await fetch('/api/companion/devices/' + d.id, { method: 'DELETE' }) } }"
+        }
+      ],
+      "assert": {
+        "eval_true": [
+          "window.__pairCalls === 2"
+        ],
+        "text_absent": [
+          "undefined",
+          "NaN",
+          "[object Object]"
+        ],
+        "no_horizontal_scroll": true
+      }
+    },
+    {
+      "name": "phone-pair-ttl-from-laptop",
+      "viewports": [
+        "phone"
+      ],
+      "goto": "/mobile",
+      "settle": 600,
+      "expected_console": [
+        "status of 401"
+      ],
+      "actions": [
+        {
+          "goto_eval": "async () => { try { localStorage.clear() } catch {} return '/mobile' }"
+        },
+        {
+          "fill": [
+            "[data-testid='code-input']",
+            "1234 5678"
+          ]
+        },
+        {
+          "mock": {
+            "url": "**/api/pair",
+            "status": 401,
+            "json": {
+              "code_ttl_seconds": 600
+            }
+          }
+        },
+        {
+          "click": "[data-testid='pair-button']"
+        },
+        {
+          "expect_text": "(a code works once, for 10 minutes)."
+        }
+      ],
+      "assert": {
+        "text_absent": [
+          "five minutes",
+          "undefined",
+          "NaN"
+        ],
+        "selector_present": [
+          "[data-testid='code-input']"
+        ],
+        "no_horizontal_scroll": true
+      }
+    },
+    {
+      "name": "phone-unreadable-file-retries",
+      "viewports": [
+        "phone"
+      ],
+      "goto": "/mobile",
+      "settle": 600,
+      "expected_console": [
+        "the server responded with a status of 401 (UNAUTHORIZED)"
+      ],
+      "actions": [
+        {
+          "goto_eval": "async () => { try { localStorage.clear() } catch {} const r = await fetch('/api/companion/pairing', { method: 'POST' }); const j = await r.json(); return '/mobile?chunk=65536#code=' + j.code }"
+        },
+        {
+          "expect_text": "from Rally AI on your laptop"
+        },
+        {
+          "fill": [
+            "[data-testid='device-name']",
+            "e2e unreadable"
+          ]
+        },
+        {
+          "click": "[data-testid='pair-button']"
+        },
+        {
+          "expect_text": "How did it go?"
+        },
+        {
+          "eval": "() => { window.Worker = undefined; window.__readFailures = 0; const real = Blob.prototype.arrayBuffer; Blob.prototype.arrayBuffer = function () { if (this.size > 16384 && window.__readFailures < 2) { window.__readFailures += 1; return Promise.reject(new DOMException('The I/O read operation failed.', 'NotReadableError')) } return real.call(this) } }"
+        },
+        {
+          "fill": [
+            "input[name='date']",
+            "2026-09-22"
+          ]
+        },
+        {
+          "fill": [
+            "input[name='opponent']",
+            "Parker"
+          ]
+        },
+        {
+          "click": ".m-segmented label:has(input[name='result'][value='W'])"
+        },
+        {
+          "files": [
+            "[data-testid='export-input']",
+            [
+              "e2e/output/seed/phone/match_export.xlsx"
+            ]
+          ]
+        },
+        {
+          "files": [
+            "[data-testid='video-input']",
+            [
+              "e2e/output/seed/phone/match_clip.mp4"
+            ]
+          ]
+        },
+        {
+          "click": "[data-testid='consent'] input"
+        },
+        {
+          "click": "[data-testid='upload-button']"
+        },
+        {
+          "expect_text": "Open Overview there",
+          "timeout": 60000
+        },
+        {
+          "eval": "async () => { const r = await fetch('/api/companion'); const j = await r.json(); for (const s of j.submissions) { if (String(s.metadata.opponent) === 'Parker') await fetch('/api/companion/submissions/' + s.submission_id, { method: 'DELETE' }) } for (const d of j.devices) { if (d.name === 'e2e unreadable') await fetch('/api/companion/devices/' + d.id, { method: 'DELETE' }) } }"
+        }
+      ],
+      "assert": {
+        "eval_true": [
+          "window.__readFailures === 2"
+        ],
+        "selector_present": [
+          "[data-testid='upload-done']"
+        ],
+        "text_present": [
+          "Parker",
+          "verified: "
+        ],
+        "text_absent": [
+          "NotReadableError",
+          "undefined",
+          "NaN",
+          "[object Object]"
+        ],
+        "no_horizontal_scroll": true
+      }
+    },
+    {
+      "name": "phone-unreadable-file-gives-up",
+      "viewports": [
+        "phone"
+      ],
+      "goto": "/mobile",
+      "settle": 600,
+      "expected_console": [
+        "the server responded with a status of 401 (UNAUTHORIZED)"
+      ],
+      "actions": [
+        {
+          "goto_eval": "async () => { try { localStorage.clear() } catch {} const r = await fetch('/api/companion/pairing', { method: 'POST' }); const j = await r.json(); return '/mobile?chunk=65536#code=' + j.code }"
+        },
+        {
+          "expect_text": "from Rally AI on your laptop"
+        },
+        {
+          "fill": [
+            "[data-testid='device-name']",
+            "e2e unreadable 2"
+          ]
+        },
+        {
+          "click": "[data-testid='pair-button']"
+        },
+        {
+          "expect_text": "How did it go?"
+        },
+        {
+          "eval": "() => { window.Worker = undefined; window.__readFailures = 0; const real = Blob.prototype.arrayBuffer; Blob.prototype.arrayBuffer = function () { if (this.size > 16384 && window.__readFailures < 1000) { window.__readFailures += 1; return Promise.reject(new DOMException('The I/O read operation failed.', 'NotReadableError')) } return real.call(this) } }"
+        },
+        {
+          "fill": [
+            "input[name='date']",
+            "2026-09-23"
+          ]
+        },
+        {
+          "fill": [
+            "input[name='opponent']",
+            "Emery"
+          ]
+        },
+        {
+          "click": ".m-segmented label:has(input[name='result'][value='W'])"
+        },
+        {
+          "files": [
+            "[data-testid='export-input']",
+            [
+              "e2e/output/seed/phone/match_export.xlsx"
+            ]
+          ]
+        },
+        {
+          "files": [
+            "[data-testid='video-input']",
+            [
+              "e2e/output/seed/phone/match_clip.mp4"
+            ]
+          ]
+        },
+        {
+          "click": "[data-testid='consent'] input"
+        },
+        {
+          "click": "[data-testid='upload-button']"
+        },
+        {
+          "wait_for": "[data-testid='send-error']"
+        },
+        {
+          "expect_text": "can't read match_clip.mp4 any more"
+        },
+        {
+          "eval": "async () => { const r = await fetch('/api/companion'); const j = await r.json(); for (const s of j.submissions) { if (String(s.metadata.opponent) === 'Emery') await fetch('/api/companion/submissions/' + s.submission_id, { method: 'DELETE' }) } for (const d of j.devices) { if (d.name === 'e2e unreadable 2') await fetch('/api/companion/devices/' + d.id, { method: 'DELETE' }) } }"
+        }
+      ],
+      "assert": {
+        "selector_present": [
+          "[data-testid='send-error']"
+        ],
+        "text_present": [
+          "Reload this page and pick the same files again"
+        ],
+        "text_absent": [
+          "NotReadableError",
+          "undefined",
+          "NaN"
+        ],
+        "no_horizontal_scroll": true
+      }
+    },
+    {
+      "name": "phone-video-only",
+      "viewports": [
+        "phone"
+      ],
+      "goto": "/mobile",
+      "settle": 600,
+      "expected_console": [
+        "the server responded with a status of 401 (UNAUTHORIZED)"
+      ],
+      "actions": [
+        {
+          "eval": "async () => { const t = await (await fetch('/api/tracking')).json(); for (const job of t) { if (job.opponent === 'Quinn') await fetch('/api/tracking/' + encodeURIComponent(job.json_filename), { method: 'DELETE' }) } const r = await fetch('/api/companion'); const j = await r.json(); for (const s of j.submissions) { if (String(s.metadata.opponent) === 'Quinn') await fetch('/api/companion/submissions/' + s.submission_id, { method: 'DELETE' }) } for (const d of j.devices) { if (d.name === 'e2e video only') await fetch('/api/companion/devices/' + d.id, { method: 'DELETE' }) } }"
+        },
+        {
+          "goto_eval": "async () => { try { localStorage.clear() } catch {} const r = await fetch('/api/companion/pairing', { method: 'POST' }); const j = await r.json(); return '/mobile?chunk=262144#code=' + j.code }"
+        },
+        {
+          "expect_text": "from Rally AI on your laptop"
+        },
+        {
+          "fill": [
+            "[data-testid='device-name']",
+            "e2e video only"
+          ]
+        },
+        {
+          "click": "[data-testid='pair-button']"
+        },
+        {
+          "expect_text": "How did it go?"
+        },
+        {
+          "fill": [
+            "input[name='date']",
+            "2026-09-26"
+          ]
+        },
+        {
+          "fill": [
+            "input[name='opponent']",
+            "Quinn"
+          ]
+        },
+        {
+          "click": ".m-segmented label:has(input[name='result'][value='L'])"
+        },
+        {
+          "files": [
+            "[data-testid='video-input']",
+            [
+              "e2e/output/seed/phone/match_clip.mp4"
+            ]
+          ]
+        },
+        {
+          "wait_for": "[data-testid='track-questions']"
+        },
+        {
+          "click": "[data-testid='consent'] input"
+        },
+        {
+          "click": "[data-testid='upload-button']"
+        },
+        {
+          "expect_text": "Add your name - the tracker labels your shots with it."
+        },
+        {
+          "fill": [
+            "[data-testid='host-name']",
+            "Test Player"
+          ]
+        },
+        {
+          "click": ".m-segmented label:has(input[name='host_starts'][value='far'])"
+        },
+        {
+          "click": "[data-testid='upload-button']"
+        },
+        {
+          "expect_text": "Press Start under",
+          "timeout": 60000
+        },
+        {
+          "eval": "async () => { const t = await (await fetch('/api/tracking')).json(); const job = t.find((j) => j.opponent === 'Quinn'); if (!job) throw new Error('no tracking job for the phone video'); if (job.state !== 'ready') throw new Error('job is ' + job.state + ', not ready'); if (job.launches !== 0) throw new Error('the phone started tracking'); window.__trackJob = job.json_filename }"
+        },
+        {
+          "eval": "async () => { const t = await (await fetch('/api/tracking')).json(); for (const job of t) { if (job.opponent === 'Quinn') await fetch('/api/tracking/' + encodeURIComponent(job.json_filename), { method: 'DELETE' }) } const r = await fetch('/api/companion'); const j = await r.json(); for (const s of j.submissions) { if (String(s.metadata.opponent) === 'Quinn') await fetch('/api/companion/submissions/' + s.submission_id, { method: 'DELETE' }) } for (const d of j.devices) { if (d.name === 'e2e video only') await fetch('/api/companion/devices/' + d.id, { method: 'DELETE' }) } }"
+        }
+      ],
+      "assert": {
+        "selector_present": [
+          "[data-testid='upload-done']",
+          "[data-testid='ready-to-track']"
+        ],
+        "eval_true": [
+          "typeof window.__trackJob === 'string' && window.__trackJob.endsWith('.json')"
+        ],
+        "text_present": [
+          "Quinn",
+          "ON THE LAPTOP, READY TO TRACK",
+          "verified: "
+        ],
+        "text_absent": [
+          "Points flagged for review",
+          "undefined",
+          "NaN",
+          "[object Object]"
+        ],
+        "no_horizontal_scroll": true
+      }
+    },
+    {
+      "name": "dashboard-ready-to-track",
+      "engines": [
+        "chromium"
+      ],
+      "viewports": [
+        "desktop"
+      ],
+      "goto": "/",
+      "settle": 600,
+      "actions": [
+        {
+          "eval": "async () => { const t0 = await (await fetch('/api/tracking')).json(); for (const job of t0) { if (job.opponent === 'Rowan') await fetch('/api/tracking/' + encodeURIComponent(job.json_filename), { method: 'DELETE' }) } const code = (await (await fetch('/api/companion/pairing', { method: 'POST' })).json()).code; const token = (await (await fetch('/api/pair', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ code, device_name: 'e2e laptop-made' }) })).json()).token; const auth = { Authorization: 'Bearer ' + token }; const meta = { date: '2026-09-27', opponent: 'Rowan', result: 'W', host_name: 'Test Player', host_starts: 'near', host_hand: 'right', guest_hand: 'right' }; const s = await (await fetch('/api/submissions', { method: 'POST', headers: { ...auth, 'Content-Type': 'application/json' }, body: JSON.stringify({ idempotency_key: 'e2e-rowan-' + Date.now(), metadata: meta }) })).json(); const bytes = new TextEncoder().encode('not really a video, but bytes all the same'); const put = await fetch('/api/submissions/' + s.submission_id + '/files/rowan.mp4', { method: 'PUT', headers: { ...auth, 'Content-Range': 'bytes 0-' + (bytes.length - 1) + '/' + bytes.length }, body: bytes }); if (!put.ok) throw new Error('chunk ' + put.status); const hex = [...new Uint8Array(await crypto.subtle.digest('SHA-256', bytes))].map((b) => b.toString(16).padStart(2, '0')).join(''); await fetch('/api/submissions/' + s.submission_id + '/files/rowan.mp4/sha256', { method: 'POST', headers: { ...auth, 'Content-Type': 'application/json' }, body: JSON.stringify({ sha256: hex }) }); const done = await fetch('/api/submissions/' + s.submission_id + '/complete', { method: 'POST', headers: auth }); if (!done.ok) throw new Error('complete ' + done.status + ' ' + await done.text()); }"
+        },
+        {
+          "reload": true
+        },
+        {
+          "wait_for": "[data-testid='ready-to-track']"
+        },
+        {
+          "expect_text": "READY TO TRACK"
+        },
+        {
+          "expect_text": "sent from the phone"
+        },
+        {
+          "click": "[data-testid='ready-to-track'] input[value='classic']"
+        },
+        {
+          "click": "[data-testid='start-ready-tracking']"
+        },
+        {
+          "wait": 800
+        },
+        {
+          "eval": "async () => { const t = await (await fetch('/api/tracking')).json(); const job = t.find((j) => j.opponent === 'Rowan'); if (!job) throw new Error('job gone'); if (job.launches !== 1) throw new Error('launches ' + job.launches); if (job.state === 'ready') throw new Error('still ready after Start'); window.__rowanState = job.state }"
+        },
+        {
+          "eval": "async () => { const t = await (await fetch('/api/tracking')).json(); for (const job of t) { if (job.opponent === 'Rowan') await fetch('/api/tracking/' + encodeURIComponent(job.json_filename), { method: 'DELETE' }) } const j = await (await fetch('/api/companion')).json(); for (const s of j.submissions) { if (String(s.metadata.opponent) === 'Rowan') await fetch('/api/companion/submissions/' + s.submission_id, { method: 'DELETE' }) } for (const d of j.devices) { if (d.name === 'e2e laptop-made') await fetch('/api/companion/devices/' + d.id, { method: 'DELETE' }) } }"
+        }
+      ],
+      "assert": {
+        "eval_true": [
+          "typeof window.__rowanState === 'string'"
+        ],
+        "text_absent": [
+          "undefined",
+          "NaN",
+          "[object Object]"
+        ],
+        "no_horizontal_scroll": true
+      }
+    },
+    {
+      "name": "dashboard-track-detector",
+      "engines": [
+        "chromium"
+      ],
+      "viewports": [
+        "desktop",
+        "phone"
+      ],
+      "goto": "/",
+      "settle": 600,
+      "actions": [
+        {
+          "click": "[data-testid='mode-track']"
+        },
+        {
+          "wait_for": "[data-testid='track-detector']"
+        }
+      ],
+      "assert": {
+        "selector_present": [
+          "input[name='ball_detector'][value='default']:checked",
+          "input[name='ball_detector'][value='classic']"
+        ],
+        "text_present": [
+          "Classic — faster",
+          "about 4–8 hours for a 90-minute match",
+          "about 7–12 hours for a 90-minute match",
+          "up to about twice as long"
+        ],
+        "text_absent": [
+          "undefined",
+          "NaN",
+          "[object Object]"
+        ],
+        "no_horizontal_scroll": true
+      }
+    },
+    {
+      "name": "dashboard-tracking-loaded",
+      "engines": [
+        "chromium"
+      ],
+      "viewports": [
+        "desktop",
+        "phone"
+      ],
+      "goto": "/",
+      "settle": 600,
+      "actions": [
+        {
+          "wait_for": "[data-testid='tracking-loaded']"
+        },
+        {
+          "eval": "async () => { const jobs = await (await fetch('/api/tracking')).json(); const job = jobs.find((j) => j.opponent === 'Jordan'); if (!job) throw new Error('no Jordan job'); if (job.state !== 'staged' || typeof job.loaded_match_id !== 'number') throw new Error('job ' + job.state + ' ' + job.loaded_match_id); const cards = [...document.querySelectorAll(\"[data-testid='tracking-job']\")]; const card = cards.find((c) => c.innerText.includes('Jordan')); if (!card) throw new Error('no Jordan card'); const text = card.innerText; if (!/loaded/i.test(text)) throw new Error('card does not say Loaded: ' + text); if (!text.includes('match #' + job.loaded_match_id)) throw new Error('card does not name match #' + job.loaded_match_id + ': ' + text); if (/review the points/i.test(text) || /ready to review/i.test(text)) throw new Error('a loaded match still offers review: ' + text); if (!card.querySelector(\"[data-testid='tracking-loaded']\")) throw new Error('loaded note outside the card'); const casey = cards.find((c) => c.innerText.includes('Casey')); if (!casey || /loaded/i.test(casey.querySelector('.eyebrow').innerText)) throw new Error('the interrupted job is shown as loaded'); window.__loadedMatch = job.loaded_match_id }"
+        }
+      ],
+      "assert": {
+        "eval_true": [
+          "typeof window.__loadedMatch === 'number'"
+        ],
+        "selector_present": [
+          "[data-testid='tracking-loaded']"
+        ],
+        "text_present": [
+          "LOADED",
+          "Reviewed and loaded as match",
+          "Nothing is left to review here"
+        ],
+        "text_absent": [
+          "undefined",
+          "NaN",
+          "[object Object]"
+        ],
+        "no_horizontal_scroll": true
+      }
+    },
+    {
+      "name": "phone-start-over-while-staging",
+      "viewports": [
+        "phone"
+      ],
+      "goto": "/mobile",
+      "settle": 600,
+      "expected_console": [
+        "the server responded with a status of 409 (CONFLICT)",
+    "the server responded with a status of 401 (UNAUTHORIZED)"
+      ],
+      "actions": [
+        {
+          "goto_eval": "async () => { const r = await fetch('/api/companion/pairing', { method: 'POST' }); const j = await r.json(); return '/mobile?chunk=262144#code=' + j.code }"
+        },
+        {
+          "expect_text": "from Rally AI on your laptop"
+        },
+        {
+          "click": "[data-testid='pair-button']"
+        },
+        {
+          "expect_text": "How did it go?"
+        },
+        {
+          "fill": [
+            "input[name='date']",
+            "2026-09-15"
+          ]
+        },
+        {
+          "fill": [
+            "input[name='opponent']",
+            "Casey"
+          ]
+        },
+        {
+          "fill": [
+            "[data-testid='final-score']",
+            ""
+          ]
+        },
+        {
+          "click": ".m-segmented label:has(input[name='result'][value='L'])"
+        },
+        {
+          "click": ".m-segmented label:has(input[name='energy_rating'][value='3'])"
+        },
+        {
+          "files": [
+            "[data-testid='export-input']",
+            [
+              "e2e/output/seed/phone/slow_export.xlsx"
+            ]
+          ]
+        },
+        {
+          "click": "[data-testid='consent'] input"
+        },
+        {
+          "click": "[data-testid='upload-button']"
+        },
+        {
+          "expect_text": "Verifying and staging on the laptop",
+          "timeout": 20000
+        },
+        {
+          "reload": true
+        },
+        {
+          "expect_text": "pick the same ones again"
+        },
+        {
+          "eval": "() => { window.confirm = () => true }"
+        },
+        {
+          "click": "[data-testid='resume-discard']"
+        },
+        {
+          "expect_text": "already staging this match",
+          "timeout": 10000
+        },
+        {
+          "eval": "() => { if (!document.querySelector(\"[data-testid='resume-screen']\")) throw new Error('left the resume screen'); const saved = localStorage.getItem('rally-ai.phone.v1'); if (saved === null || !saved.includes('Casey')) throw new Error('the pending upload was cleared: ' + saved) }"
+        },
+        {
+          "reload": true
+        },
+        {
+          "expect_text": "pick the same ones again"
+        }
+      ],
+      "assert": {
+        "selector_present": [
+          "[data-testid='resume-screen']"
+        ],
+        "text_absent": [
+          "How did it go?",
+          "undefined",
+          "NaN",
+          "[object Object]"
         ],
         "no_horizontal_scroll": true
       }

@@ -1,12 +1,14 @@
 from __future__ import annotations
 
+import io
+import zipfile
 from pathlib import Path
 
 import pytest
-from openpyxl import Workbook
+from openpyxl import Workbook, load_workbook
 
 from swingvision_import.config import ImportConfig
-from swingvision_import.parse import SwingVisionParser
+from swingvision_import.parse import SwingVisionParser, UnreadableExportError
 from tests.swingvision_import.conftest import add_settings_and_shots_sheets
 
 
@@ -156,8 +158,56 @@ def test_parse_raises_a_clear_error_when_a_required_column_is_missing(tmp_path: 
     path = tmp_path / "missing_column.xlsx"
     workbook.save(path)
 
-    with pytest.raises(ValueError, match="Points"):
+    with pytest.raises(UnreadableExportError) as exc:
         SwingVisionParser(ImportConfig()).parse(path)
+
+    _assert_plain_refusal(exc, "missing_column.xlsx")
+    assert exc.value.reason == (
+        "its 'Points' sheet has no 'Point Winner' column, which a SwingVision export has "
+        "(the column may have been renamed)"
+    )
+
+
+def _shots_header_renamed(synthetic_xlsx: Path, tmp_path: Path, renames: dict) -> Path:
+    """Copies the synthetic export with some Shots headers renamed."""
+    workbook = load_workbook(synthetic_xlsx)
+    for cell in workbook["Shots"][1]:
+        if cell.value in renames:
+            cell.value = renames[cell.value]
+    path = tmp_path / "renamed.xlsx"
+    workbook.save(path)
+    return path
+
+
+def test_a_renamed_stroke_header_is_refused_in_plain_words(synthetic_xlsx: Path, tmp_path: Path):
+    # A SwingVision header rename is the likeliest real-world failure. Retrying
+    # the same file cannot fix it, so it must be an UnreadableExportError (the
+    # front doors then say so instead of offering "Try again"), and it must
+    # not send the person to edit the app's configuration.
+    path = _shots_header_renamed(synthetic_xlsx, tmp_path, {"Stroke": "Stroke Type"})
+
+    with pytest.raises(UnreadableExportError) as exc:
+        SwingVisionParser(ImportConfig()).parse(path)
+
+    _assert_plain_refusal(exc, "renamed.xlsx")
+    message = str(exc.value)
+    assert "'Shots' sheet" in message and "'Stroke' column" in message
+    for word in ("ImportConfig", "column_aliases", "['", "stroke'"):
+        assert word not in message
+
+
+def test_several_missing_columns_are_all_named(synthetic_xlsx: Path, tmp_path: Path):
+    path = _shots_header_renamed(
+        synthetic_xlsx, tmp_path, {"Stroke": "S1", "Result": "S2", "Player": "S3"}
+    )
+
+    with pytest.raises(UnreadableExportError) as exc:
+        SwingVisionParser(ImportConfig()).parse(path)
+
+    assert exc.value.reason == (
+        "its 'Shots' sheet has no 'Player', 'Stroke' or 'Result' columns, which a "
+        "SwingVision export has (the column may have been renamed)"
+    )
 
 
 def _minimal_workbook_with_shots(shots_header: list, shots_rows: list):
@@ -229,3 +279,132 @@ def test_blank_direction_cell_is_none_not_empty_string(tmp_path: Path):
     workbook.save(path)
 
     assert SwingVisionParser(ImportConfig()).parse(path).shots[0].direction is None
+
+
+# --- An export the laptop can't read is refused in plain words -------------
+
+_NOT_PYTHON_WORDS = ("zip", "KeyError", "StopIteration", "Worksheet", "'[Content_Types]")
+
+
+def _assert_plain_refusal(exc: pytest.ExceptionInfo, file_name: str) -> None:
+    """Checks a refusal is a ValueError naming the file, in plain words."""
+    assert isinstance(exc.value, ValueError)
+    message = str(exc.value)
+    assert message.startswith(f"{file_name} isn't a SwingVision .xlsx export: ")
+    for word in _NOT_PYTHON_WORDS:
+        assert word not in message
+
+
+def test_a_file_that_is_not_a_spreadsheet_is_refused_in_plain_words(tmp_path: Path):
+    path = tmp_path / "junk.xlsx"
+    path.write_bytes(b"not a workbook")
+
+    with pytest.raises(UnreadableExportError) as exc:
+        SwingVisionParser(ImportConfig()).parse(path)
+
+    _assert_plain_refusal(exc, "junk.xlsx")
+    assert exc.value.source == "junk.xlsx"
+    assert exc.value.reason == "it could not be opened as a spreadsheet"
+
+
+def test_a_zip_that_is_not_a_workbook_is_refused_in_plain_words(tmp_path: Path):
+    # A real zip with nothing a spreadsheet needs: openpyxl's own error is a
+    # KeyError naming an archive member.
+    path = tmp_path / "photos.xlsx"
+    with zipfile.ZipFile(path, "w") as archive:
+        archive.writestr("readme.txt", "hello")
+
+    with pytest.raises(UnreadableExportError) as exc:
+        SwingVisionParser(ImportConfig()).parse(path)
+
+    _assert_plain_refusal(exc, "photos.xlsx")
+
+
+def test_a_file_with_the_wrong_extension_is_refused_in_plain_words(tmp_path: Path):
+    path = tmp_path / "notes.txt"
+    path.write_text("hello", encoding="utf-8")
+
+    with pytest.raises(UnreadableExportError) as exc:
+        SwingVisionParser(ImportConfig()).parse(path)
+
+    _assert_plain_refusal(exc, "notes.txt")
+
+
+def test_a_stream_is_named_by_its_own_name_or_as_this_file(tmp_path: Path):
+    named = io.BytesIO(b"not a workbook")
+    named.name = "archive/2026-01-01_x_junk.xlsx"  # type: ignore[attr-defined]
+    with pytest.raises(UnreadableExportError) as exc:
+        SwingVisionParser(ImportConfig()).parse(named)
+    _assert_plain_refusal(exc, "2026-01-01_x_junk.xlsx")
+
+    with pytest.raises(UnreadableExportError) as exc:
+        SwingVisionParser(ImportConfig()).parse(io.BytesIO(b"not a workbook"))
+    _assert_plain_refusal(exc, "This file")
+
+
+@pytest.mark.parametrize("sheet", ["Settings", "Shots", "Sets"])
+def test_a_workbook_missing_a_sheet_is_refused_naming_the_sheet(
+    synthetic_xlsx: Path, tmp_path: Path, sheet: str
+):
+    workbook = load_workbook(synthetic_xlsx)
+    del workbook[sheet]
+    path = tmp_path / "wrong_workbook.xlsx"
+    workbook.save(path)
+
+    with pytest.raises(UnreadableExportError) as exc:
+        SwingVisionParser(ImportConfig()).parse(path)
+
+    _assert_plain_refusal(exc, "wrong_workbook.xlsx")
+    assert exc.value.reason == f"it has no '{sheet}' sheet"
+
+
+def test_a_sheet_with_no_header_row_is_refused_naming_the_sheet(
+    synthetic_xlsx: Path, tmp_path: Path
+):
+    workbook = load_workbook(synthetic_xlsx)
+    del workbook["Shots"]
+    workbook.create_sheet("Shots")  # present, but not even a header row
+    path = tmp_path / "no_headers.xlsx"
+    workbook.save(path)
+
+    with pytest.raises(UnreadableExportError) as exc:
+        SwingVisionParser(ImportConfig()).parse(path)
+
+    _assert_plain_refusal(exc, "no_headers.xlsx")
+    assert exc.value.reason == "its 'Shots' sheet is empty - not even a header row"
+
+
+def test_any_other_workbook_without_the_expected_sheets_is_refused(tmp_path: Path):
+    # The likeliest real mistake: some other spreadsheet picked from Files.
+    workbook = Workbook()
+    workbook.active.title = "Budget"
+    workbook.active.append(["Item", "Cost"])
+    path = tmp_path / "budget.xlsx"
+    workbook.save(path)
+
+    with pytest.raises(ValueError) as exc:
+        SwingVisionParser(ImportConfig()).parse(path)
+
+    _assert_plain_refusal(exc, "budget.xlsx")
+
+
+def test_a_settings_sheet_with_only_a_header_parses_to_no_settings(
+    synthetic_xlsx: Path, tmp_path: Path
+):
+    workbook = load_workbook(synthetic_xlsx)
+    del workbook["Settings"]
+    workbook.create_sheet("Settings").append(["Host Team", "Guest Team"])
+    path = tmp_path / "header_only_settings.xlsx"
+    workbook.save(path)
+
+    raw = SwingVisionParser(ImportConfig()).parse(path)
+
+    assert raw.settings is None
+
+
+def test_a_non_numeric_number_cell_reads_as_none():
+    from swingvision_import.parse import _as_float
+
+    assert _as_float("fast") is None
+    assert _as_float("") is None
+    assert _as_float("12.5") == 12.5

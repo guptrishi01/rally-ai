@@ -97,3 +97,69 @@ def test_title_card_is_paper_with_dark_text():
     assert card.shape == (360, 640, 3)
     assert tuple(card[5, 5]) == (244, 241, 234)
     assert (card.sum(axis=2) < 200).any()
+
+
+def test_a_panel_wholly_outside_the_frame_changes_nothing():
+    image = _grey()
+    overlay._panel(image, 700, 10, 800, 50, 0.6)  # right of a 640-wide frame
+    assert np.array_equal(image, _grey())
+
+
+def test_the_ball_path_is_not_joined_across_a_gap_in_time(timeline):
+    from dataclasses import replace
+
+    from outputs.timeline import TrailPoint
+
+    # Two sightings half a second apart: no line between them, no ball now.
+    apart = (TrailPoint(10.0, (100.0, 100.0), True), TrailPoint(10.5, (300.0, 200.0), True))
+    state = replace(timeline.state(10.5), trail=apart, ball=None)
+    image = _grey()
+    overlay.draw_ball(image, state, timeline.config)
+    assert np.array_equal(image, _grey())
+    near = (apart[0], TrailPoint(10.05, (300.0, 200.0), True))
+    overlay.draw_ball(image, replace(state, trail=near), timeline.config)
+    assert not np.array_equal(image, _grey())
+
+
+def test_a_bounce_with_no_place_in_the_picture_is_not_drawn(timeline):
+    from dataclasses import replace
+
+    shot = replace(timeline.shots[0], bounce_image=None)
+    state = replace(timeline.state(10.5), bounces=((shot, 0.1),))
+    image = _grey()
+    overlay.draw_bounces(image, state, timeline.config)
+    assert np.array_equal(image, _grey())
+
+
+def test_a_placement_with_no_known_bounce_is_left_off_the_mini_court(timeline):
+    from dataclasses import replace
+
+    known = next(s for s in timeline.shots if s.bounce_court.known)
+    unknown = replace(known, bounce_court=Value(None, None))
+    base = replace(timeline.state(10.5), placements=())
+    empty = overlay.compose(_grey(), base, timeline)
+    without = overlay.compose(_grey(), replace(base, placements=(unknown,)), timeline)
+    assert np.array_equal(empty, without)
+    with_known = overlay.compose(_grey(), replace(base, placements=(known,)), timeline)
+    assert not np.array_equal(empty, with_known)
+
+
+def test_an_outcome_with_no_known_winner_is_drawn_grey(monkeypatch, timeline):
+    from dataclasses import replace
+
+    state = timeline.state(13.5)
+    assert state.outcome and state.point is not None
+    view = state.point.view
+    view = replace(view, point=replace(view.point, point_won=None, point_end_type=None))
+    assert view.winner is None
+    unknown = replace(state, point=replace(state.point, view=view))
+    colours = {}
+    original = overlay._text
+
+    def spy(image, text, origin, scale, colour, *args, **kwargs):
+        colours[text] = colour
+        return original(image, text, origin, scale, colour, *args, **kwargs)
+
+    monkeypatch.setattr(overlay, "_text", spy)
+    overlay.draw_score(_grey(), unknown, timeline)
+    assert colours[unknown.outcome] == (200, 200, 200)

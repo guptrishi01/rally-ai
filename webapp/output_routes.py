@@ -28,15 +28,15 @@ from datetime import datetime
 from pathlib import Path
 
 from flask import Blueprint, Response, jsonify, request
-from werkzeug.utils import secure_filename
 
 from outputs import highlights, match_view, raw_export
 from swingvision_import.config import ImportConfig
 from swingvision_import.db import get_connection
-from swingvision_import.review import find_pending_path, load_pending
+from swingvision_import.review import find_loaded_pending, find_pending_path, load_pending
 
 from .config import WebAppConfig
 from .jobs import JobRegistry
+from .match_video import media_folder, tracked_video
 from .uploads import match_slug
 
 logger = logging.getLogger(__name__)
@@ -111,11 +111,17 @@ def register_output_routes(
             connection.close()
         if row is None:
             return None, None, None, "Match not found."
-        folder = webapp_config.media_dir / match_slug(row[0], row[1]) / "highlights"
-        path = find_pending_path(row[0], row[1], import_config.pending_dir)
-        if path is None:
-            return None, None, folder, "Its staged match (with the tracking) is not on disk."
-        record = load_pending(path)
+        # The staged file that became this row first: a second match against
+        # the same opponent that day is "<date>_<opponent>_2.json", and the
+        # name lookup below would hand it the first match's record.
+        record = find_loaded_pending(match_id, import_config.pending_dir)
+        if record is None:
+            path = find_pending_path(row[0], row[1], import_config.pending_dir)
+            if path is None:
+                folder = webapp_config.media_dir / match_slug(row[0], row[1]) / "highlights"
+                return None, None, folder, "Its staged match (with the tracking) is not on disk."
+            record = load_pending(path)
+        folder = webapp_config.media_dir / media_folder(record) / "highlights"
         if not record.tracking:
             return (
                 record,
@@ -123,20 +129,8 @@ def register_output_routes(
                 folder,
                 ("Highlights use Rally AI's own tracking; this match was imported from an export."),
             )
-        tracked = record.tracking.get("video") or {}
-        candidates = []
-        match_dir = folder.parent
-        if match_dir.is_dir() and tracked.get("name"):
-            # Uploads are saved under werkzeug's sanitized name (and may carry a
-            # partNN__ prefix), so match either spelling at the end.
-            names = (tracked["name"], secure_filename(tracked["name"]))
-            candidates += [p for p in match_dir.iterdir() if p.name.endswith(names)]
-        if tracked.get("path"):
-            candidates.append(Path(tracked["path"]))
-        video = next((p for p in candidates if p.is_file()), None)
-        if video is None:
-            return record, None, folder, "The recording it was tracked from is not on disk."
-        return record, video, folder, None
+        video, reason = tracked_video(record, webapp_config.media_dir)
+        return record, video, folder, reason
 
     def _renders(folder: Path | None) -> list[dict]:
         """Rendered reels with the URL Film Review plays them from."""

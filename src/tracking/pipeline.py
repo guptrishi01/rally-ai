@@ -57,6 +57,7 @@ import gc
 import hashlib
 import json
 import logging
+import math
 import os
 import pickle
 import shutil
@@ -78,6 +79,7 @@ from . import ball as ball_stage
 from . import calibrate, court, models
 from . import conditions as conditions_stage
 from . import deadtime as deadtime_stage
+from . import drift as drift_stage
 from . import ends as ends_stage
 from . import events as events_stage
 from . import landing as landing_stage
@@ -258,6 +260,10 @@ class TrackerStages:
         alignment_judge: (video, current, candidate, start, end) ->
             (current's, candidate's) `calibrate.line_alignment_px` on the
             stretch's frames; decides whether a re-calibration is adopted.
+        staging_reader: (video, start, end) -> RGB frames in order, for the
+            looks taken at staging (crispness bursts, `tracking.drift`
+            probes); the real decoder by default. Kept apart from
+            `frame_reader` so those looks never count as tracking reads.
     """
 
     person_detector: PersonDetector | None = None
@@ -278,6 +284,7 @@ class TrackerStages:
         Callable[[Path, Calibration, Calibration, float, float], tuple[float | None, float | None]]
         | None
     ) = None
+    staging_reader: Callable[[Path, float, float], Iterable[np.ndarray]] | None = None
 
 
 @dataclass
@@ -382,6 +389,7 @@ def retraining_advice(
     reference: ConditionsReference | None = None,
     image_size: tuple[int, int] | None = None,
     fps: float | None = None,
+    crispness: float | None = None,
 ) -> RetrainingAdvice:
     """Decides whether to recommend retraining the ball model on this footage.
 
@@ -403,6 +411,8 @@ def retraining_advice(
         image_size: The run's frame (width, height), compared with the
             reference's resolution.
         fps: The run's nominal frame rate, compared with the reference's.
+        crispness: The run's median frame-to-frame crispness
+            (`conditions.crispness`), compared with the reference's.
 
     Returns:
         The advice, with the numbers it rests on.
@@ -429,7 +439,7 @@ def retraining_advice(
         reasons.append(f"weak on {weak_points} of {len(stretches)} points")
     if events.shots and events.abstention_rate > config.max_abstention:
         reasons.append(f"no result for {events.abstention_rate:.0%} of shots")
-    check = conditions_stage.compare(scene, reference, config, image_size, fps)
+    check = conditions_stage.compare(scene, reference, config, image_size, fps, crispness)
     measures = dict(check.measures)
     measures.update(
         {
@@ -735,6 +745,9 @@ class ChunkCalibration:
         checked: Whether a re-calibration was attempted.
         recalibrated: Whether a re-calibration was adopted.
         alignment_px: (in use, re-calibration) line alignment, when judged.
+        jump_px: How far a refused re-calibration put the court from the
+            calibration in use, when it was refused for moving it further
+            than `PipelineConfig.max_recalibrate_jump`; None otherwise.
     """
 
     calibration: Calibration
@@ -742,6 +755,7 @@ class ChunkCalibration:
     checked: bool
     recalibrated: bool = False
     alignment_px: tuple[float | None, float | None] | None = None
+    jump_px: float | None = None
 
 
 def _slug(text: str) -> str:
@@ -934,18 +948,145 @@ class TrackerPipeline:
     # Setting up a run
     # ------------------------------------------------------------------
 
+    def calibration_moments(self, at: float, run_end: float) -> list[float]:
+        """The moments the run's court calibration is tried at, in order.
+
+        `at` first, always (as before retries existed); then each of
+        `PipelineConfig.calibrate_retry_seconds` after it whose sampled
+        stretch ends by `run_end`.
+
+        Args:
+            at: The first moment, `run_start + calibrate_at`.
+            run_end: The run's last moment.
+
+        Returns:
+            The moments, PTS seconds.
+        """
+        span = self.config.calibration.median_span_seconds
+        moments = [at]
+        for offset in self.config.pipeline.calibrate_retry_seconds:
+            moment = at + float(offset)
+            if offset > 0 and moment + span <= run_end and moment not in moments:
+                moments.append(moment)
+        return moments
+
+    def _jump_limit(self, calibration: Calibration) -> float:
+        """Pixels a court may move and still be the same placement (crept, not jumped)."""
+        return jump_limit_px(calibration, self.config.pipeline.max_recalibrate_jump)
+
+    def _auto_calibration(
+        self, video: Path, at: float, run_end: float
+    ) -> tuple[CalibrationResult, float, list[tuple[float, str]], list[str]]:
+        """Calibrates automatically, and confirms the court at another moment.
+
+        The moments `calibration_moments` lists are tried in order. One
+        calibration alone is not trusted: straight edges elsewhere in the
+        picture can be fitted once by chance, while the court being played
+        on is found again and again in the same place. So the calibration
+        is used once `PipelineConfig.calibration_confirmations` moments
+        (counting itself) found the same placement - within
+        `max_recalibrate_jump` of each other - and the earliest of them is
+        the one used. When the moments run out first, the placement found
+        most often (the earliest on a tie) is used and an UNDETERMINED note
+        says it could not be confirmed - unless only one moment fitted the
+        run, when there was nothing to confirm against.
+
+        A decoding failure at the first moment is raised as it always was;
+        at a later moment it is one more reason, and the next is tried.
+
+        Args:
+            video: The recording.
+            at: The first moment.
+            run_end: The run's last moment.
+
+        Returns:
+            (the result used - the last abstention when every moment
+            abstained; the moment it came from; every moment before it that
+            was not used, as (moment, reason) - all of them when every
+            moment abstained; notes for the staged match).
+        """
+        moments = self.calibration_moments(at, run_end)
+        needed = max(1, self.config.pipeline.calibration_confirmations)
+        tried: list[tuple[float, str]] = []
+        found: list[tuple[float, CalibrationResult]] = []
+        result = CalibrationResult(None, "No moment could be tried.")
+        moment = at
+        chosen = None
+        for moment in moments:
+            try:
+                result = self._calibrate_at(video, moment)
+            except video_stage.VideoUnreadableError as error:
+                if moment == at:
+                    raise
+                result = CalibrationResult(
+                    None, f"The frames there could not be decoded ({error})."
+                )
+            if not result.ok:
+                logger.warning("Court calibration abstained at %.1fs: %s", moment, result.reason)
+                tried.append((moment, str(result.reason)))
+                continue
+            found.append((moment, result))
+            group = self._same_placement(found, result.calibration)
+            if len(group) >= needed:
+                chosen = group[0]
+                break
+        notes: list[str] = []
+        if chosen is None and found:
+            groups = [self._same_placement(found, item[1].calibration) for item in found]
+            chosen = max(groups, key=len)[0]
+            if len(moments) > 1:
+                notes.append(_unconfirmed_note(chosen[0], found, needed))
+        if chosen is None:
+            return result, moment, tried, notes
+        moment, result = chosen
+        unused = [
+            (
+                when,
+                f"its court placement was "
+                f"{calibrate.drift_px(result.calibration, other.calibration):.0f}px from the "
+                "one used, so it was not used",
+            )
+            for when, other in found
+            if when < moment
+        ]
+        before = sorted([item for item in tried if item[0] < moment] + unused)
+        if before:
+            logger.info(
+                "Court calibrated at %.1fs after %d moment(s) not used from %.1fs on.",
+                moment,
+                len(before),
+                at,
+            )
+        return result, moment, before, notes
+
+    def _same_placement(
+        self, found: Sequence[tuple[float, CalibrationResult]], calibration: Calibration
+    ) -> list[tuple[float, CalibrationResult]]:
+        """The calibrations found that put the court where `calibration` does."""
+        return same_placement(found, calibration, self.config.pipeline.max_recalibrate_jump)
+
     def _calibration(
         self,
         video: Path,
         source: VideoSource,
         at: float,
         keypoints: ManualKeypoints | None,
-    ) -> Calibration:
+        run_end: float | None = None,
+    ) -> tuple[Calibration, float, list[tuple[float, str]], list[str]]:
         """Calibrates the court, automatically or from marked keypoints.
 
+        Automatic calibration is tried at `at` and, while it abstains, at
+        the later moments `calibration_moments` lists (none past
+        `run_end`; no retries when it is None).
+
+        Returns:
+            (the calibration; the moment it was made at - `at` for marked
+            keypoints; every moment before it not used, as (moment,
+            reason); notes for the staged match, see `_auto_calibration`).
+
         Raises:
-            CalibrationFailedError: When the fit abstains, saying why and
-                what to do.
+            CalibrationFailedError: When the fit abstains at every moment
+                tried, giving each moment's reason and what to do.
         """
         size = (source.info.width, source.info.height)
         if keypoints is not None:
@@ -967,19 +1108,26 @@ class TrackerPipeline:
                     f"The keypoints supplied did not give a usable calibration: {result.reason} "
                     "Check each point's name and position against a full-size frame."
                 )
-            return result.calibration
-        result = self._calibrate_at(video, at)
+            return result.calibration, at, [], []
+        end = at if run_end is None else run_end
+        result, moment, tried, notes = self._auto_calibration(video, at, end)
         if not result.ok:
             examples = ", ".join(court.keypoint_names("doubles")[:3])
+            if len(tried) <= 1:
+                why = f"at {at:.1f}s: {result.reason}"
+            else:
+                why = f"at all {len(tried)} moments tried - " + "; ".join(
+                    f"at {when:.1f}s: {reason}" for when, reason in tried
+                )
             raise CalibrationFailedError(
-                f"Court calibration abstained at {at:.1f}s: {result.reason} Re-aim the camera "
+                f"Court calibration abstained {why} Re-aim the camera "
                 "so both baselines and both sidelines are in view, or mark the court's "
                 "keypoints by hand on a full-size frame and pass them as `keypoints` (on the "
                 "command line: --keypoints file.json, a JSON object of keypoint name to [x, y] "
                 f"pixels, with names such as {examples}; tracking.court.keypoint_names lists "
                 "them all)."
             )
-        return result.calibration
+        return result.calibration, moment, tried, notes
 
     def _models(
         self, calibration: Calibration
@@ -1040,6 +1188,43 @@ class TrackerPipeline:
             )
         return calibration, _Named(first.detector_name), None, [], first.ball.source
 
+    def _tracked_pose(self, run: _Run, stored: str | None) -> str | None:
+        """The pose estimator a re-stage's checkpoints were tracked with, when it can be shown.
+
+        A re-stage loads no pose model, and the checkpoints do not name
+        the one they were tracked with, so its fingerprint would be made
+        with no pose estimator and differ from a run tracked with one -
+        a false "tracked under earlier settings". Each name the run could
+        have had is tried instead: the injected estimator's, the
+        configured model's registry name, and that name with the backend
+        suffix of the person detector the checkpoints name (both are
+        loaded by the same backend, `models._load_yolo`). A name counts
+        only when the fingerprint made with it *is* the stored one, which
+        also shows that every other setting is unchanged.
+
+        Args:
+            run: The re-stage, with no pose estimator.
+            stored: The fingerprint the checkpoints were tracked under.
+
+        Returns:
+            The name that reproduces `stored`, or None when none does.
+        """
+        registry = self.config.models.pose_model
+        person = run.person.name
+        names = [registry]
+        if "@" in person:
+            names.append(f"{registry}@{person.split('@', 1)[1]}")
+        if self.stages.pose_estimator is not None:
+            names.insert(0, self.stages.pose_estimator.name)
+        return next(
+            (
+                name
+                for name in names
+                if self._fingerprint(replace(run, pose=_Named(name))) == stored
+            ),
+            None,
+        )
+
     def _fingerprint(self, run: _Run) -> str:
         """Identifies the settings a chunk's output depends on."""
         config = self.config
@@ -1065,7 +1250,11 @@ class TrackerPipeline:
             "ball_detector": run.ball_name,
             "pose": None if run.pose is None else run.pose.name,
             "check_drift": config.pipeline.check_drift,
-            "recalibrate": [config.pipeline.recalibrate, config.pipeline.recalibrate_px],
+            "recalibrate": [
+                config.pipeline.recalibrate,
+                config.pipeline.recalibrate_px,
+                config.pipeline.max_recalibrate_jump,
+            ],
             "dead_time": None if run.dead_time is None else run.dead_time.to_dict(),
         }
         text = json.dumps(parts, sort_keys=True, default=str)
@@ -1212,15 +1401,32 @@ class TrackerPipeline:
         calibration_source = keypoints.identity() if keypoints else f"auto@{at:.3f}"
         stored = store.read_manifest()
         calibration = None
-        if stored is not None and stored.get("calibration_source") == calibration_source:
+        # A run whose first moment abstained was calibrated at a later one;
+        # resuming it reuses that calibration (and so keeps its manifest).
+        reusable = {calibration_source}
+        if keypoints is None:
+            reusable |= {f"auto@{m:.3f}" for m in self.calibration_moments(at, run_end)}
+        if stored is not None and stored.get("calibration_source") in reusable:
             calibration = store.load_calibration()
+            if calibration is not None:
+                calibration_source = stored["calibration_source"]
         kept_ball = None
+        tried: list[tuple[float, str]] = []
+        confirmation: list[str] = []
         if restage:
             calibration, person, pose, notes, kept_ball = self._kept(store, windows)
         else:
             if calibration is None:
-                calibration = self._calibration(video, source, at, keypoints)
+                calibration, used, tried, confirmation = self._calibration(
+                    video, source, at, keypoints, run_end
+                )
+                if keypoints is None:
+                    calibration_source = f"auto@{used:.3f}"
             person, pose, notes = self._models(calibration)
+            note = calibration_moment_note(at, calibration_source, tried)
+            if note is not None:
+                notes.append(note)
+            notes.extend(confirmation)
         plan = None
         if self.config.dead_time.enabled:
             report(
@@ -1280,6 +1486,11 @@ class TrackerPipeline:
         run.fingerprint = manifest["fingerprint"]
         if restage:
             then = (stored or {}).get("fingerprint")
+            tracked_pose = None if then == run.fingerprint else self._tracked_pose(run, then)
+            if tracked_pose is not None:
+                run.pose = _Named(tracked_pose)
+                manifest = self._manifest(run)
+                run.fingerprint = manifest["fingerprint"]
             if then != manifest["fingerprint"]:
                 run.notes.append(
                     "Staged again from checkpoints tracked under earlier settings (fingerprint "
@@ -1362,15 +1573,12 @@ class TrackerPipeline:
                         _eta(elapsed, tracked_video, total_video - done_video),
                         _rate(elapsed, tracked_video),
                         f"Tracking chunk {count}/{len(run.windows)} "
-                        f"({window.start:.0f}-{window.end:.0f}s).",
+                        f"({chunk_span(window.start, window.end)}).",
                     )
                 )
                 previous = self._track_chunk(run, window, previous)
-                clock = run.timings.get(window.index, {}).get("clock")
-                if clock is not None:
-                    with clock.stage("checkpoint_save"):
-                        run.store.save_chunk(previous)
-                else:
+                # `_track_chunk` always leaves the chunk's clock in run.timings.
+                with run.timings[window.index]["clock"].stage("checkpoint_save"):
                     run.store.save_chunk(previous)
                 self._write_chunk_timing(run, window)
                 elapsed += previous.seconds
@@ -1605,6 +1813,7 @@ class TrackerPipeline:
             calibration=calibration,
             recalibrated=check.recalibrated,
             alignment_px=check.alignment_px,
+            jump_px=check.jump_px,
             decoded_frames=len(owned),
             expected_frames=expected,
             decode_holes=holes,
@@ -1703,7 +1912,14 @@ class TrackerPipeline:
         further than `recalibrate_px` from the calibration in use, both
         are laid over frames from the middle of the chunk and the one
         whose lines sit closer to the painted lines is used - so a wrong
-        re-calibration is never adopted just for being new.
+        re-calibration is never adopted just for being new. A court moved
+        further than `max_recalibrate_jump` (of the image diagonal) is not
+        the camera creeping but another placement - most often another
+        court's lines - and is refused without being judged: line
+        alignment counts only the part of a court inside the frame, so a
+        small wrong court in a corner can line up as well as the right
+        one (2026-08-18 part 2: adopted at 2550 s on 2.07 -> 2.02 px after
+        a 567 px jump).
         """
         pipeline = self.config.pipeline
         if not pipeline.check_drift or window.index == 0:
@@ -1720,6 +1936,18 @@ class TrackerPipeline:
         moved = calibrate.drift_px(current, candidate)
         if not pipeline.recalibrate or moved <= pipeline.recalibrate_px:
             return ChunkCalibration(current, drift, True)
+        if pipeline.max_recalibrate_jump is not None:
+            limit = pipeline.max_recalibrate_jump * math.hypot(*current.image_size)
+            if moved > limit:
+                logger.warning(
+                    "Chunk at %.0fs: a re-calibration put the court %.0fpx from the one in use "
+                    "(limit %.0fpx) - a different placement, not creep; kept the calibration "
+                    "in use.",
+                    window.start,
+                    moved,
+                    limit,
+                )
+                return ChunkCalibration(current, drift, True, jump_px=moved)
         try:
             before, after = self._judge_alignment(
                 run.video, current, candidate, window.start, window.end
@@ -1819,6 +2047,7 @@ class TrackerPipeline:
             **match_overrides,
         )
         playing = [a for a in tracked.segmentation.attempts if a.kind != EXCLUDED]
+        crisp = self._crispness(run)
         advice = retraining_advice(
             events.ball,
             [(a.start - 0.5, a.end + 1.5) for a in playing],
@@ -1828,9 +2057,14 @@ class TrackerPipeline:
             conditions_stage.load_reference(config.retraining.reference_path),
             (run.source.info.width, run.source.info.height),
             run.source.info.nominal_fps,
+            crisp.median,
         )
         record.tracking = self._block(run, chunks, setup, tracked, stitched, advice)
         record.tracking["ends"] = ends.to_dict()
+        record.tracking["crispness"] = crisp.to_dict()
+        span = config.pipeline.drift_probe_span_seconds
+        looks = self._drift_probes(run, chunks)
+        record.tracking["drift_probes"] = drift_stage.drift_block(looks, span)
         record.tracking["discards"] = discards_block(
             stitched.events, [(a.start, a.end) for a in playing], config.pipeline
         )
@@ -1844,6 +2078,7 @@ class TrackerPipeline:
             tracked_identity,
         )
         notes = self._notes(run, chunks, tracked, stitched, advice)
+        notes.extend(drift_stage.drift_notes(looks, span))
         notes.extend(no_point_notes(len(playing), len(stitched.events.hits)))
         if audio is None:
             # Silent otherwise: the robustness bench's muted clip staged with
@@ -1871,6 +2106,82 @@ class TrackerPipeline:
             sum(len(s.points) for s in record.sets),
         )
         return path
+
+    def _crispness(self, run: _Run) -> conditions_stage.CrispnessReading:
+        """Measures frame-to-frame crispness on bursts spread over the run.
+
+        Done at staging from the video, so a re-stage measures it too.
+        """
+        retraining = self.config.retraining
+        seconds = retraining.crispness_burst_seconds
+        count = max(0, retraining.crispness_bursts)
+        span = max(0.0, run.end - run.start - seconds)
+        starts = [run.start + span * (k + 0.5) / count for k in range(count)]
+        return conditions_stage.sample_crispness(
+            run.video, starts, seconds, self.config.video, reader=self.stages.staging_reader
+        )
+
+    def _drift_probes(
+        self, run: _Run, chunks: Sequence[ChunkResult]
+    ) -> list[drift_stage.DriftProbe]:
+        """Looks inside every chunk for a court that moved (`tracking.drift`).
+
+        Warn-only: the calibrations in use are compared, never replaced.
+        """
+        pipeline = self.config.pipeline
+        span = pipeline.drift_probe_span_seconds
+
+        def read(at: float) -> np.ndarray:
+            """The first frame at or after a moment."""
+            if self.stages.staging_reader is None:
+                return video_stage.frame_at(run.video, at, config=self.config.video).image
+            for image in self.stages.staging_reader(run.video, at, at + 0.5):
+                return image
+            raise video_stage.VideoUnreadableError(f"no frame at {at:.1f}s")
+
+        def opening(window: ChunkWindow, in_use: Calibration) -> Callable[[], float | None]:
+            """The calibration in use on the chunk's opening frames, measured once."""
+            kept: list[float | None] = []
+
+            def measure() -> float | None:
+                """Reads the opening frames the first time it is asked."""
+                if not kept:
+                    times = drift_stage.frame_times(window.start, span, pipeline.drift_probe_frames)
+                    try:
+                        frame = drift_stage.look(read, times)
+                    except video_stage.VideoError:
+                        kept.append(None)
+                    else:
+                        kept.append(calibrate.line_alignment_px(in_use, frame, self.config))
+                return kept[0]
+
+            return measure
+
+        found = []
+        for chunk in chunks:
+            window = chunk.window
+            in_use = chunk.calibration or run.calibration
+            start = opening(window, in_use)
+            since = window.start
+            moments = drift_stage.probe_moments(
+                window.start, window.end, run.end, pipeline.drift_probe_seconds, span
+            )
+            for at in moments:
+                times = drift_stage.frame_times(at, span, pipeline.drift_probe_frames)
+                try:
+                    frame = drift_stage.look(read, times)
+                except video_stage.VideoError as error:
+                    probe = drift_stage.DriftProbe(
+                        window.index, since, at, drift_stage.UNJUDGED, reason=str(error)
+                    )
+                else:
+                    probe = drift_stage.judge_probe(
+                        frame, in_use, chunk=window.index, since=since, at=at,
+                        config=self.config, start=start,
+                    )  # fmt: skip
+                found.append(probe)
+                since = at
+        return found
 
     def _assemble(
         self, run: _Run, stitched: StitchedMatch, setup: MatchSetup, audio: AudioOnsets | None
@@ -1966,6 +2277,7 @@ class TrackerPipeline:
                 "drift_px": chunk.drift_px,
                 "recalibrated": chunk.recalibrated,
                 "alignment_px": None if chunk.alignment_px is None else list(chunk.alignment_px),
+                "jump_px": chunk.jump_px,
                 "decoded_frames": chunk.decoded_frames,
                 "expected_frames": chunk.expected_frames,
                 "decode_holes": [list(hole) for hole in chunk.decode_holes],
@@ -2027,10 +2339,112 @@ class TrackerPipeline:
                     "chunks": described,
                     "stitch": stitched.report.to_dict(),
                     "notes": list(run.notes),
+                    "calibration_source": run.calibration_source,
                 },
             }
         )
         return block
+
+
+def jump_limit_px(calibration: Calibration, fraction: float | None) -> float:
+    """Pixels a court may move in the picture and still be the same placement.
+
+    Shared by the run's calibration confirmation and the pre-match camera
+    check (`setup_check`), so both judge "the same court" by one rule.
+
+    Args:
+        calibration: The calibration the distance is measured from.
+        fraction: `PipelineConfig.max_recalibrate_jump`, a fraction of the
+            image diagonal; None means any distance.
+
+    Returns:
+        The limit in pixels (infinite when `fraction` is None).
+    """
+    return math.inf if fraction is None else fraction * math.hypot(*calibration.image_size)
+
+
+def same_placement(
+    found: Sequence[tuple[object, CalibrationResult]],
+    calibration: Calibration,
+    fraction: float | None,
+) -> list[tuple[object, CalibrationResult]]:
+    """The calibrations found that put the court where `calibration` does.
+
+    "The same" means every in-frame court keypoint within `jump_limit_px`
+    (`calibrate.drift_px`) - the rule the run's calibration confirmation
+    (`PipelineConfig.calibration_confirmations`) groups moments by.
+
+    Args:
+        found: (label, successful result) pairs, in the order tried.
+        calibration: The placement to compare with.
+        fraction: `PipelineConfig.max_recalibrate_jump`.
+
+    Returns:
+        The pairs placing the court there, in their original order.
+    """
+    limit = jump_limit_px(calibration, fraction)
+    return [
+        item for item in found if calibrate.drift_px(calibration, item[1].calibration) <= limit
+    ]
+
+
+def _unconfirmed_note(
+    used: float,
+    found: Sequence[tuple[float, CalibrationResult]],
+    needed: int,
+) -> str:
+    """The UNDETERMINED note for a court calibration no other moment confirmed."""
+    calibration = next(result.calibration for when, result in found if when == used)
+    others = [
+        f"{when:.1f}s ({calibrate.drift_px(calibration, result.calibration):.0f}px away)"
+        for when, result in found
+        if when != used
+    ]
+    elsewhere = (
+        "the other moments that calibrated put the court elsewhere: " + ", ".join(others)
+        if others
+        else "every other moment tried abstained"
+    )
+    return (
+        f"UNDETERMINED: the court calibration from {used:.1f}s could not be confirmed - "
+        f"{needed} moment(s) finding the same placement were wanted, and {elsewhere}. It may "
+        "be another court's lines or other straight edges rather than the court being played "
+        "on. Look at the calibration over a frame before trusting positions, bounces or line "
+        "calls; if it is wrong, track again from marked court keypoints."
+    )
+
+
+def calibration_moment_note(
+    at: float, calibration_source: str, tried: Sequence[tuple[float, str]]
+) -> str | None:
+    """Says so when the court was calibrated later than the first moment tried.
+
+    Args:
+        at: The first moment tried, PTS seconds.
+        calibration_source: The run's calibration source ("auto@<seconds>"
+            for automatic calibration, "manual:..." for marked keypoints).
+        tried: Each abstention before the moment used, as (moment, reason);
+            empty when a resumed run reused its stored calibration.
+
+    Returns:
+        The note, or None when the first moment was used or the court was
+        calibrated from marked keypoints.
+    """
+    if not calibration_source.startswith("auto@"):
+        return None
+    used = float(calibration_source.split("@", 1)[1])
+    if abs(used - at) < 1e-3:
+        return None
+    if tried:
+        why = "It abstained " + "; ".join(f"at {when:.1f}s: {reason}" for when, reason in tried)
+    else:
+        why = (
+            f"It had abstained at {at:.1f}s when this run began; the reasons were logged then"
+        )
+    return (
+        f"The court was calibrated from {used:.1f}s, not {at:.1f}s. {why}. Every chunk was "
+        "tracked with the calibration from the later moment."
+    )
 
 
 def no_point_notes(points: int, hits: int) -> list[str]:
@@ -2275,14 +2689,25 @@ def discards_block(
 
 
 def _drift_notes(chunks: Sequence[ChunkResult], config: PipelineConfig) -> list[str]:
-    """What the camera moving mid-match did, and what was done about it."""
-    moved = [c for c in chunks if c.drift_px is not None and c.drift_px > config.drift_warn_px]
+    """What the camera moving mid-match did, and what was done about it.
+
+    A re-calibration refused for jumping too far is reported on its own
+    (`_jump_note`), not as the camera creeping: which of the two
+    placements is right there is not known.
+    """
+    jumped = [c for c in chunks if c.jump_px is not None]
+    notes = [_jump_note(jumped, config)] if jumped else []
+    moved = [
+        c
+        for c in chunks
+        if c.jump_px is None and c.drift_px is not None and c.drift_px > config.drift_warn_px
+    ]
     adopted = [c for c in chunks if c.recalibrated]
     judged = [c for c in chunks if c.alignment_px is not None and not c.recalibrated]
     refused = [c for c in judged if None not in c.alignment_px]
     unjudged = [c for c in judged if None in c.alignment_px]
     if not moved and not adopted:
-        return []
+        return notes
     shifts = [c.drift_px for c in moved + adopted]
     since = min(c.window.start for c in moved + adopted)
     text = (
@@ -2322,7 +2747,22 @@ def _drift_notes(chunks: Sequence[ChunkResult], config: PipelineConfig) -> list[
             f" The calibration was not replaced ({why}), so positions, bounces and line calls "
             "after that may be off by up to that much."
         )
-    return [text]
+    return notes + [text]
+
+
+def _jump_note(jumped: Sequence[ChunkResult], config: PipelineConfig) -> str:
+    """The UNDETERMINED note for re-calibrations refused as a different court."""
+    shown = "; ".join(f"{c.window.start:.0f}s ({c.jump_px:.0f}px)" for c in jumped[:8])
+    more = f" and {len(jumped) - 8} more" if len(jumped) > 8 else ""
+    return (
+        f"UNDETERMINED: at {len(jumped)} chunk start(s) a fresh calibration put the court far "
+        f"from the one in use ({shown}{more}; the limit is {config.max_recalibrate_jump:.0%} of "
+        "the picture's diagonal). That is not the camera creeping: either another court's "
+        "lines were fitted there, or the camera was moved. The calibration in use was kept, "
+        "so if the camera was moved, positions, bounces and line calls after that are on the "
+        "old court placement. Look at the footage there; if the camera moved, track that "
+        "stretch again from marked court keypoints."
+    )
 
 
 def _frame_gaps(
@@ -2385,6 +2825,15 @@ def _footage_notes(
             "one can be missed; real frame timestamps were used, so times and speeds allow for "
             "the gaps."
         )
+    elif gaps and not playing:
+        # No point to place them in is not "none fell inside a point": the
+        # bench's dropped-frame clip lost its only point and said just that.
+        worst = max(g1 - g0 for g0, g1 in gaps)
+        notes.append(
+            f"The recording drops frames: {len(gaps)} gap(s) longer than {longer:.2f}s (the "
+            f"longest {worst:.2f}s) - longer than the ball track bridges. No point was found to "
+            "place them in, so a missed serve or hit may have fallen in one."
+        )
     elif info.is_vfr:
         notes.append(
             f"{run.video.name} drops frames now and then; real frame timestamps were used "
@@ -2413,6 +2862,22 @@ def _hand_over(tracker: PlayerTracker) -> tuple:
 def _rate(elapsed: float, tracked_video: float) -> float | None:
     """Wall-clock seconds per minute of video, once something was tracked."""
     return None if tracked_video <= 0 else elapsed / tracked_video * 60.0
+
+
+def chunk_span(start: float, end: float) -> str:
+    """A chunk's span for the progress message, in whole seconds.
+
+    A video's first frame can sit a little before 0 s (-0.30 s on the
+    rehearsal clip), which printed as "-0-150s"; times are clamped at 0.
+
+    Args:
+        start: The chunk's start, in video seconds.
+        end: Its end.
+
+    Returns:
+        For example "0-150s".
+    """
+    return f"{max(0.0, start):.0f}-{max(0.0, end):.0f}s"
 
 
 def _eta(elapsed: float, tracked_video: float, remaining_video: float) -> float | None:

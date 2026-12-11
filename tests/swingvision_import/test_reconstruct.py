@@ -278,6 +278,35 @@ def test_reconstruct_all_excludes_points_with_no_rally_shot_but_does_not_skip_th
     assert result.skipped_points == []
     total_points = sum(len(s.points) for s in result.sets)
     assert total_points == 2
+    assert (result.shot_rows, result.rally_typed_shots) == (6, 4)
+    assert result.no_rally_types is False
+
+
+def test_reconstruct_all_says_when_no_shot_carries_a_rally_type(caplog):
+    # Every shot tracked, but the Type column is "none" throughout: nothing
+    # is invented from Stroke, so there are no points, and that is reported.
+    shots = [
+        _shot(1, 1, HOST, "none", "Serve", "In"),
+        _shot(1, 2, GUEST, "none", "Backhand", "Net"),
+        _shot(2, 1, GUEST, "none", "Serve", "In"),
+    ]
+
+    with caplog.at_level("WARNING", logger="swingvision_import.reconstruct"):
+        result = reconstruct_all(shots, HOST, boundaries="serve")
+
+    assert result.points == []
+    assert result.sets == []
+    assert result.excluded_points == [1, 2]
+    assert (result.shot_rows, result.rally_typed_shots) == (3, 0)
+    assert result.no_rally_types is True
+    assert "None of the 3 shot(s) carries a rally-type Type" in caplog.text
+
+
+def test_an_empty_shot_list_is_not_reported_as_missing_types():
+    result = reconstruct_all([], HOST, boundaries="serve")
+
+    assert result.shot_rows == 0
+    assert result.no_rally_types is False
 
 
 def _reconstructed_point(point_number: int, point_won: bool) -> ReconstructedPoint:
@@ -316,6 +345,26 @@ def test_build_shot_pattern_summary_computes_rally_length_and_win_rate_split():
         "avg_rally_length": 4.75,
         "rally_win_rate_short": 50.0,
         "rally_win_rate_long": 50.0,
+    }
+
+
+def test_build_shot_pattern_summary_leaves_a_point_with_no_winner_out_of_the_win_rates():
+    points = [
+        _reconstructed_point(1, point_won=True),  # 2 shots -> short, won
+        _reconstructed_point(2, point_won=None),  # 6 shots, winner unknown
+    ]
+    shots_by_point = {
+        1: [_shot(1, i, HOST, "in_play", "Forehand", "In") for i in range(2)],
+        2: [_shot(2, i, HOST, "in_play", "Forehand", "In") for i in range(6)],
+    }
+
+    summary = build_shot_pattern_summary(points, shots_by_point)
+
+    # Its length still counts; it is neither a won nor a lost long rally.
+    assert summary == {
+        "avg_rally_length": 4.0,
+        "rally_win_rate_short": 100.0,
+        "rally_win_rate_long": 0.0,
     }
 
 
@@ -705,6 +754,29 @@ def test_a_tiebreak_turn_left_open_runs_into_the_next_sets_first_game():
     unfinished = twelve + _tiebreak([1, 2, 2, 2], host_wins=False)[:5]
     unfinished += [_served(False, True)] * 2 + [_served(True, True)] * 6
     assert len(assign_boundaries_by_server(unfinished)[0].points) == 48 + 7
+
+
+def test_a_seven_nil_tiebreak_followed_by_another_set_keeps_its_first_point():
+    twelve = []
+    for game in range(12):
+        twelve += _game_of(game % 2 == 0, game % 2 == 0)
+    # 7-0 to the host, served H, G G, H H, G G. The guest received first, so
+    # the guest opens set 2: the tiebreak's last turn and set 2's first game
+    # are one run of six serves, leaving only five tiebreak points apart.
+    points = twelve + _tiebreak([1, 2, 2, 2]) + _game_of(False, False) + _game_of(True, True)
+    sets = assign_boundaries_by_server(points)
+    # Before the fix the tiebreak's first point joined game 12 (five points)
+    # and the set closed 7-6 with no tiebreak marked.
+    assert _games(sets) == [(7, 6, True, 55), (1, 1, False, 8)]
+    assert [p.game_number for p in sets[0].points[-8:]] == [12] + [13] * 7
+    assert [p.is_tiebreak_game for p in sets[0].points[-7:]] == [True] * 7
+    # Only the score can say the run's first two serves finish it: with one of
+    # the five read the other way (4-1) nothing finishes, and no tiebreak is
+    # claimed - the Games & sets step lists the set instead.
+    misread = list(points)
+    misread[49] = _served(False, False)
+    sets = assign_boundaries_by_server(misread)
+    assert not any(p.is_tiebreak_game for s in sets for p in s.points)
 
 
 def test_short_turns_before_twelve_games_are_not_a_tiebreak():
