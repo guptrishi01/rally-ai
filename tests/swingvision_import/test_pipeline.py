@@ -2140,3 +2140,24 @@ def test_the_host_name_is_blank_when_no_export_can_say_it(import_config, synthet
     workbook.save(blank)
     record = MatchRecord(date="2026-08-06", opponent="Alex", result="W", source_file=str(blank))
     assert pipeline._host_name(record) == ""
+
+
+def test_suggest_skips_a_point_marked_as_not_played(synthetic_non_pro_xlsx, import_config):
+    """A point left out of the match is not worth paying to ask about."""
+    from swingvision_import import games_review
+
+    pipeline = SwingVisionImportPipeline(import_config)
+    json_path = pipeline.ingest(
+        synthetic_non_pro_xlsx, date="2026-08-06", opponent="Alex", result="W"
+    )
+    record = load_pending(json_path)
+    flagged = [p for s in record.sets for p in s.points if p.needs_review]
+    games_review.apply_action(
+        record, {"action": "not_played", "point": flagged[0].source_point_number}
+    )
+    save_pending(record, import_config.pending_dir)
+
+    client = _FakeSuggestionClient()
+    pipeline.suggest(client, json_path)
+
+    assert len(client.messages.calls) == len(flagged) - 1

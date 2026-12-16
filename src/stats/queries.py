@@ -23,7 +23,7 @@ from .models import (
     SelfAssessment,
     ServingStats,
 )
-from .scoring import reconstruct
+from .scoring import game_winner, reconstruct
 
 _FETCH_POINTS_SQL = """
     SELECT
@@ -36,7 +36,8 @@ _FETCH_POINTS_SQL = """
         p.point_won,
         p.point_end_type,
         p.net_approach,
-        p.is_tiebreak_game
+        p.is_tiebreak_game,
+        p.notes
     FROM point p
     JOIN "set" s ON p.set_id = s.set_id
     WHERE s.match_id = ?{set_filter}
@@ -61,7 +62,13 @@ def _pct(numerator: int, denominator: int) -> float | None:
 
 
 def _game_finished(game: list[PointRow], ad_scoring: bool) -> bool | None:
-    """Says who won a standard game, if it finished by the rules.
+    """Says who won a standard game: by the rules, else by a reviewer's decision.
+
+    The one game-winner rule (`scoring.game_winner`): the points give the
+    winner when they finish the game by the rules; a game they do not
+    finish counts only when the reviewer decided it in the "Games & sets"
+    step (a decision line on its last point's notes). Anything else - a
+    fragment, the end of a recording - is incomplete.
 
     Args:
         game: The game's points in order.
@@ -70,19 +77,12 @@ def _game_finished(game: list[PointRow], ad_scoring: bool) -> bool | None:
 
     Returns:
         True if the tracked player won it, False if they lost it, None if
-        the points do not make a finished game (cut off, or a fragment).
+        it is not known to have finished.
     """
-    mine = theirs = 0
-    for index, row in enumerate(game):
-        if row.point_won:
-            mine += 1
-        else:
-            theirs += 1
-        lead = max(mine, theirs)
-        if lead >= 4 and (abs(mine - theirs) >= 2 or not ad_scoring):
-            # Finished here; points after this do not make a legal game.
-            return mine > theirs if index == len(game) - 1 else None
-    return None
+    won, _ = game_winner(
+        [row.point_won for row in game], game[-1].notes, ad_scoring=ad_scoring
+    )
+    return won
 
 
 def _fetch_points(
@@ -115,6 +115,7 @@ def _fetch_points(
             point_end_type=row[7],
             net_approach=bool(row[8]),
             is_tiebreak_game=bool(row[9]),
+            notes=row[10],
         )
         for row in cursor.fetchall()
     ]

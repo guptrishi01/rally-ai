@@ -550,7 +550,9 @@ def test_a_point_with_no_winner_reaches_the_review_modal_with_its_suggestion(
             "point_number": point.point_number, "point_end_type": "winner",
             "point_won": True, "net_approach": False}
     confirmed = client.post(f"/api/pending/{STAGED}/confirm-point", json=body)
-    assert confirmed.get_json() == {"flags_remaining": 0, "games_remaining": 0}
+    # Its one game is a single point: it does not finish by the rules, so
+    # the Games & sets step (tracked matches too, 2026-12-10) still asks.
+    assert confirmed.get_json() == {"flags_remaining": 0, "games_remaining": 1}
 
 
 # --- Review fixes (2026-12-10): one launch per Start, busy files ------------
@@ -715,13 +717,14 @@ def test_a_registration_that_loses_a_race_never_deletes_the_winners_video(
     assert _media_files(webapp_config) == ["2026-08-21_Alex/Match_Day.MP4"]
 
 
-def test_another_video_that_day_never_replaces_a_stopped_job(client, launcher, webapp_config):
-    """A job is keyed on the staged name predicted for its match, and two
-    matches against one opponent on one day predict the same name until the
-    first is staged. With the first run stopped (failed, or "interrupted"
-    by a restart overnight), the track form for the second match's video
-    replaced the first job - its resume button and arguments gone - and
-    tracked the second video under the first match's name."""
+SECOND = "2026-08-21_Alex_2.json"
+
+
+def test_another_video_that_day_is_a_distinct_match(client, launcher, webapp_config):
+    """Owner's decision (2026-12-10): a second entry with the same date and
+    opponent is a new match - its own staged name and media folder - not a
+    409. The first job (here stopped: failed, or interrupted overnight)
+    keeps its record, arguments and video."""
     first = _start(client, video_file=(io.BytesIO(b"morning"), "morning.mp4"))
     assert first.status_code == 202
     launcher.processes[0].returncode = 1  # the run stopped
@@ -729,9 +732,135 @@ def test_another_video_that_day_never_replaces_a_stopped_job(client, launcher, w
 
     second = _start(client, video_file=(io.BytesIO(b"evening"), "evening.mp4"))
 
-    assert second.status_code == 409, second.get_json()
-    assert "morning.mp4" in second.get_json()["error"]
-    job = client.get(f"/api/tracking/{STAGED}").get_json()
-    assert job["video"] == "morning.mp4"
+    assert second.status_code == 202, second.get_json()
+    assert second.get_json()["json_filename"] == SECOND
+    assert client.get(f"/api/tracking/{STAGED}").get_json()["video"] == "morning.mp4"
+    assert client.get(f"/api/tracking/{SECOND}").get_json()["video"] == "evening.mp4"
+    assert _media_files(webapp_config) == [
+        "2026-08-21_Alex/morning.mp4", "2026-08-21_Alex_2/evening.mp4",
+    ]
+    assert Path(launcher.launches[1][0][0]) == (
+        webapp_config.media_dir / "2026-08-21_Alex_2" / "evening.mp4"
+    )
+    # Resuming the first (once the second stops) runs the first video again.
+    launcher.processes[1].returncode = 0
+    assert client.post(f"/api/tracking/{STAGED}/resume").status_code == 202
+    assert launcher.launches[2][0] == launcher.launches[0][0]
+
+
+def test_another_video_beside_one_waiting_from_the_phone_is_a_distinct_match(
+    client, launcher, import_config, webapp_config
+):
+    """Only the phone's own video is protected from the form; a different
+    video that day is another match and leaves the waiting one alone."""
+    folder = webapp_config.media_dir / "2026-08-21_Alex"
+    folder.mkdir(parents=True)
+    waiting = folder / "phone.mp4"
+    waiting.write_bytes(b"the phone's verified bytes")
+    TrackingJobs(import_config.pending_dir, launcher).prepare(
+        STAGED, [str(waiting)], date="2026-08-21", opponent="Alex", video=waiting.name,
+        prepared_by="phone",
+    )
+
+    response = _start(client)
+
+    assert response.status_code == 202, response.get_json()
+    assert response.get_json()["json_filename"] == SECOND
+    assert waiting.read_bytes() == b"the phone's verified bytes"
+    assert client.get(f"/api/tracking/{STAGED}").get_json()["state"] == "ready"
+
+
+def test_the_same_video_sent_again_reuses_its_job_and_never_duplicates(
+    client, launcher, webapp_config
+):
+    """What the form already did for an identical re-submission (same file
+    name, date and opponent - match identity is the file name, as for
+    exports): a running job is refused, a stopped one is run again from its
+    checkpoints under the same name. No "_2" match is ever made of it."""
+    assert _start(client).status_code == 202
+    running = _start(client)
+    assert running.status_code == 409
+    launcher.processes[0].returncode = 1
+    again = _start(client)
+    assert again.status_code == 202 and again.get_json()["json_filename"] == STAGED
+    assert [s["json_filename"] for s in client.get("/api/tracking").get_json()] == [STAGED]
+    assert _media_files(webapp_config) == ["2026-08-21_Alex/Match_Day.MP4"]
+
+
+def test_an_import_never_takes_the_name_a_tracking_job_reserved(
+    client, launcher, import_config, webapp_config, xlsx_bytes
+):
+    """From registration until it stages, a job's staged name is its own: an
+    export imported for the same date and opponent gets the next suffix,
+    also after a server restart (the reservation is read from the job
+    records on disk, nothing new is stored)."""
+    assert _start(client).status_code == 202
+    launcher.alive_pids.add(launcher.processes[0].pid)  # still tracking, seen anew
+    restarted = create_app(import_config, webapp_config, tracking_launcher=launcher).test_client()
+
+    imported = restarted.post(
+        "/api/import",
+        data={"xlsx_file": (io.BytesIO(xlsx_bytes), "export.xlsx"), "date": "2026-08-21",
+              "opponent": "Alex", "result": "L"},
+        content_type="multipart/form-data",
+    )
+
+    assert imported.status_code == 200, imported.get_json()
+    assert imported.get_json()["json_filename"] == SECOND
+    assert not (import_config.pending_dir / STAGED).exists()
+    assert restarted.get(f"/api/tracking/{STAGED}").get_json()["state"] == "running"
+    # The tracker, staging later, lands on the name its job reserved.
+    video = webapp_config.media_dir / "2026-08-21_Alex" / "Match_Day.MP4"
+    staged = TrackerPipeline(import_config=import_config).staged_path(
+        video, date="2026-08-21", opponent="Alex", result="W"
+    )
+    assert staged.name == STAGED
+
+
+def test_the_job_store_keeps_its_records_where_reservations_are_read(import_config):
+    from swingvision_import.review import TRACKING_WORK_DIR
+
+    assert TrackingJobs(import_config.pending_dir).work_dir == (
+        import_config.pending_dir / TRACKING_WORK_DIR
+    )
+
+
+# --- Laptop only: nothing that commits or forgets a run answers a phone -------
+
+_PHONE = {"REMOTE_ADDR": "192.168.1.50"}
+
+
+@pytest.fixture
+def phone_token(client, monkeypatch) -> str:
+    from webapp import companion
+
+    monkeypatch.setattr(companion, "lan_addresses", lambda: ["192.168.1.23"])
+    code = client.post("/api/companion/pairing").get_json()["code"]
+    response = client.post("/api/pair", json={"code": code}, environ_base=_PHONE)
+    assert response.status_code == 200
+    return response.get_json()["token"]
+
+
+def test_the_track_form_answers_only_the_laptop(client, launcher, phone_token, webapp_config):
+    response = client.post(
+        "/api/track", data=_form(), content_type="multipart/form-data",
+        headers={"Authorization": f"Bearer {phone_token}"}, environ_base=_PHONE,
+    )
+    assert response.status_code == 403
+    assert launcher.launches == []
+    assert _media_files(webapp_config) == []
+
+
+def test_resume_and_dismiss_answer_only_the_laptop(client, launcher, phone_token):
+    assert _start(client).status_code == 202
+    launcher.processes[0].returncode = 1
+    auth = {"Authorization": f"Bearer {phone_token}"}
+
+    resumed = client.post(f"/api/tracking/{STAGED}/resume", headers=auth, environ_base=_PHONE)
+    dismissed = client.delete(f"/api/tracking/{STAGED}", headers=auth, environ_base=_PHONE)
+
+    assert resumed.status_code == 403 and dismissed.status_code == 403
     assert len(launcher.launches) == 1
-    assert _media_files(webapp_config) == ["2026-08-21_Alex/morning.mp4"]
+    assert client.get(f"/api/tracking/{STAGED}").status_code == 200
+    # The laptop itself still can.
+    assert client.post(f"/api/tracking/{STAGED}/resume").status_code == 202

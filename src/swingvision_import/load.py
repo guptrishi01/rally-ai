@@ -35,7 +35,7 @@ class UnresolvedReviewError(ValueError):
 
 
 class UnresolvedGamesError(UnresolvedReviewError):
-    """Raised when a reconstruction's games and sets do not add up yet.
+    """Raised when a reconstruction's or tracked match's games and sets do not add up yet.
 
     The "Games & sets" review step (games_review.py) lists each open
     discrepancy - an unfinished game, a game served by both players, a
@@ -127,19 +127,6 @@ def _already_loaded(
     return any(row[0] not in claimed_elsewhere for row in cursor.fetchall())
 
 
-def _ad_scoring(record: MatchRecord) -> bool:
-    """The match's game format, from the record or the tracker's stated one.
-
-    Args:
-        record: The match being loaded.
-
-    Returns:
-        False when either the record or its tracking block says no-ad.
-    """
-    stated = ((record.tracking or {}).get("scoring") or {}).get("ad_scoring", True)
-    return bool(record.ad_scoring) and bool(stated)
-
-
 def finalize_and_load(
     connection: sqlite3.Connection,
     record: MatchRecord,
@@ -167,8 +154,9 @@ def finalize_and_load(
         EmptyReconstructionError: If a Shots reconstruction has no points
             although its export had shot rows (record.source_shot_count).
         UnresolvedReviewError: If any point still has needs_review=True.
-        UnresolvedGamesError: If a reconstruction's games and sets still
-            have an open discrepancy (games_review.unresolved).
+        UnresolvedGamesError: If a reconstruction's or tracked match's
+            games and sets still have an open discrepancy
+            (games_review.unresolved).
         ValueError: If this match is already loaded (see _already_loaded).
         sqlite3.IntegrityError: If a value violates the schema's
             constraints (e.g. an invalid point_end_type); the whole
@@ -235,7 +223,7 @@ def finalize_and_load(
                 record.pros,
                 record.cons,
                 record.notes,
-                _ad_scoring(record),
+                games_review.ad_scoring(record),
             ),
         )
         match_id = cursor.lastrowid

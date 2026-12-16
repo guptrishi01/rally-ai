@@ -58,6 +58,17 @@ line the ellipse lies is kept (`LandingCall.clearance_m`): the tier rule in
 `assemble` lets an estimated landing decide a point's winner on its own
 only when that clearance is at least `LandingConfig.wide_margin_m`.
 
+Light it has not been checked in
+--------------------------------
+Every check of the estimate so far was in daylight; at night it has had
+no wide call to check (owner's decision, 2026-12-10: night estimates go to
+review). `held_light` says when a recording's light is unlike the daylight
+reference, from what the run already measures - the court surface's
+brightness and colour against `conditions`' reference, judged with the
+same limits as the retraining note (`conditions.limits`). `assemble` then
+shows a landing called with room to spare as a suggestion, never a staged
+winner, and says why in an import note.
+
 What it never does
 ------------------
 It is never used where a bounce past the net was seen - a seen bounce
@@ -76,8 +87,9 @@ from dataclasses import dataclass, field
 
 import numpy as np
 
+from . import conditions as conditions_stage
 from .calibrate import Calibration
-from .config import LandingConfig
+from .config import LandingConfig, RetrainingConfig
 from .court import (
     DOUBLES_WIDTH_M,
     NET_HEIGHT_CENTRE_M,
@@ -1172,6 +1184,59 @@ def judge_shot(
     share = {RESULT_IN: call.in_share, RESULT_OUT: call.out_share, RESULT_NET: call.net_share}
     tagged = Tagged(call.value, Provenance.INFERRED, round(share[call.value], 3), SOURCE)
     return tagged, call, record
+
+
+def held_light(
+    scene,
+    reference: conditions_stage.ConditionsReference | None,
+    retraining: RetrainingConfig | None = None,
+    config: LandingConfig | None = None,
+) -> str | None:
+    """Why estimated landings are held back for review on this recording, if they are.
+
+    The estimate has been checked only in daylight. A recording is held
+    back when what the run measured of its court surface (`scene`) is
+    outside the daylight reference by the retraining note's own limits
+    (`conditions.limits`): darker than `dim_below` (night, dusk or heavy
+    shade), or a court colour further from the reference's than
+    `chroma_above` - on the floodlit 2026-12-01 recording a blue court
+    read near grey (RGB 121, 121, 116), while its brightness (121) sat
+    inside the daylight range, so brightness alone does not see floodlit
+    night. A brighter court is not held back: the estimate was checked on
+    such a daylight recording (2026-08-18 part 1). Nothing measured means
+    nothing held back.
+
+    Args:
+        scene: The run's court summary (`ball.SceneStats`); None when
+            none was measured.
+        reference: The daylight reference; None when none is installed.
+        retraining: Supplies the limits.
+        config: Supplies `hold_unvalidated_light`.
+
+    Returns:
+        A plain sentence saying what was measured, or None when the
+        estimates are not held back.
+    """
+    config = config or LandingConfig()
+    if not config.hold_unvalidated_light or scene is None or reference is None:
+        return None
+    bounds = conditions_stage.limits(reference, retraining or RetrainingConfig())
+    found = []
+    if scene.brightness < bounds["dim_below"]:
+        found.append(
+            f"the court is darker than any daylight recording the estimate was checked on "
+            f"(brightness {scene.brightness:.0f}, below {bounds['dim_below']:.0f})"
+        )
+    chroma = conditions_stage.chromaticity(scene.court_rgb)
+    distance = float(np.linalg.norm(np.subtract(chroma, reference.chroma)))
+    if distance > bounds["chroma_above"]:
+        rgb = ", ".join(f"{v:.0f}" for v in scene.court_rgb)
+        ref = ", ".join(f"{v:.0f}" for v in reference.court_rgb)
+        found.append(
+            f"the court's colour (RGB {rgb}) is unlike the daylight reference's ({ref}), as "
+            "under floodlights or on another surface"
+        )
+    return "; ".join(found) or None
 
 
 def hit_time_sd(hit) -> float:

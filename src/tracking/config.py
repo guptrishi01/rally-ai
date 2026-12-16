@@ -964,7 +964,10 @@ class StrokeModelConfig:
             the rules; `scripts/track_match.py` asks for the hybrid unless
             told otherwise, falling back to the rules when no pinned model
             file is installed.
-        model: The learned model's entry in `tracking.models.REGISTRY`.
+        model: The learned model's entry in `tracking.models.REGISTRY`:
+            "stroke-logreg-v2" (trained on the train recording, 2026-08-18
+            part 1). "stroke-logreg-v1" was trained on a test recording and
+            is loadable by name only.
         threshold: Least calibrated probability at which the learned model
             names a stroke; None for the threshold stored in the model file
             (chosen at training time by blocked cross-validation).
@@ -993,7 +996,7 @@ class StrokeModelConfig:
     """
 
     classifier: str = "rules"
-    model: str = "stroke-logreg-v1"
+    model: str = "stroke-logreg-v2"
     threshold: float | None = None
     hybrid_policy: str = "groundstrokes"
     l2: float = 1.0
@@ -1284,6 +1287,13 @@ class LandingConfig:
             Off: on hidden seen bounces - all of which had cleared the
             net - about one fit in ten said the ball went into it.
         seed: Seed for the refits, so a re-stage gives the same answer.
+        hold_unvalidated_light: Hold estimated landings back for review on
+            a recording whose light is unlike the daylight the estimate was
+            checked in (`landing.held_light`; owner's decision, 2026-12-10:
+            night estimates go to review): a call with room to spare is
+            then a suggestion, not a staged winner. The limits are the
+            retraining note's (`RetrainingConfig`), so the two cannot
+            disagree about what "unlike" means.
     """
 
     enabled: bool = True
@@ -1312,6 +1322,7 @@ class LandingConfig:
     wide_margin_m: float = 1.0
     call_net: bool = False
     seed: int = 0
+    hold_unvalidated_light: bool = True
 
 
 @dataclass(frozen=True)

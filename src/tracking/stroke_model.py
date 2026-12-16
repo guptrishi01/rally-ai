@@ -608,7 +608,7 @@ class StrokeModel:
         temperature: Calibration temperature applied to the logits.
         threshold: Least calibrated probability at which it names a
             stroke.
-        name: The model's name, e.g. "stroke-logreg-v1".
+        name: The model's name, e.g. "stroke-logreg-v2".
         checksum: SHA-256 of the file it was loaded from, when loaded.
         meta: What it was trained on and how it measured - informational.
     """
@@ -825,7 +825,7 @@ def train_stroke_model(
 
 
 def load_stroke_model(
-    name: str = "stroke-logreg-v1", models_config: ModelConfig | None = None
+    name: str = "stroke-logreg-v2", models_config: ModelConfig | None = None
 ) -> StrokeModel:
     """Loads the pinned stroke model from the per-user weights folder.
 

@@ -158,9 +158,18 @@ def test_flipping_one_point_leaves_its_game_for_the_games_step(tmp_path):
 
 
 def test_a_tracked_matchs_later_sets_are_recounted_too():
+    attempts = iter(range(1, 100))
+
     def game(number, results):
         return [
-            PointRecord(number, i + 1, True, won, "winner" if won else "unforced_error")
+            PointRecord(
+                number,
+                i + 1,
+                True,
+                won,
+                "winner" if won else "unforced_error",
+                source_point_number=next(attempts),
+            )
             for i, won in enumerate(results)
         ]
 

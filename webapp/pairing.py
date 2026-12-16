@@ -626,15 +626,19 @@ class PairingStore:
             for d in devices
         ]
 
-    def revoke(self, token: str) -> bool:
+    def revoke(self, token: str, remember_owner: bool = True) -> bool:
         """Unpairs one device.
 
-        Its owner id is remembered against a digest of the token (newest
-        _REVOKED_KEPT kept), so the same phone pairing again with
-        `replaces` still owns its uploads.
+        Unpaired on the laptop, its owner id is remembered against a digest
+        of the token (newest _REVOKED_KEPT kept), so the same phone pairing
+        again with `replaces` still owns its uploads. A phone that unpairs
+        itself asked for a fresh start and throws its token away, so
+        nothing is remembered for it (`remember_owner=False`): a copy of
+        that token can never be used to claim its uploads later.
 
         Args:
             token: The token to remove.
+            remember_owner: Keep the owner id for a later `replaces`.
 
         Returns:
             True if a device was removed, False if nothing matched.
@@ -647,7 +651,8 @@ class PairingStore:
             data["devices"] = [d for d in data["devices"] if d["token"] != token]
             revoked = data["revoked_owners"]
             revoked.pop(_token_digest(token), None)
-            revoked[_token_digest(token)] = _owner_of_record(removed[0])
+            if remember_owner:
+                revoked[_token_digest(token)] = _owner_of_record(removed[0])
             for stale in list(revoked)[: max(0, len(revoked) - _REVOKED_KEPT)]:
                 del revoked[stale]
             self._write(data)

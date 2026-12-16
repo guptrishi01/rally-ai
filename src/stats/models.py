@@ -29,6 +29,9 @@ class PointRow:
             approach's own success is always just point_won restricted to
             net_approach points - there's no separate net_point_won field.
         is_tiebreak_game: Whether this point was played in a tiebreak game.
+        notes: The point's notes; on a game's last point they may carry a
+            reviewer's decision on who won the game
+            (`scoring.decided_in_notes`).
     """
 
     set_number: int
@@ -41,6 +44,7 @@ class PointRow:
     point_end_type: str
     net_approach: bool
     is_tiebreak_game: bool
+    notes: str | None = None
 
 
 @dataclass(frozen=True)

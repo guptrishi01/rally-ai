@@ -63,7 +63,11 @@ SCHEMA_NAME = "rally-ai/raw-export"
 # 1.1.0: a tracked match's shots are the reviewer-corrected shots, each
 # with a `correction` status and the tracker's `original` values beside any
 # value a person changed (tagged user_entered).
-SCHEMA_VERSION = "1.1.0"
+# 1.2.0: a game's winner follows one rule everywhere - what its points give
+# when they finish it by the rules, otherwise the reviewer's decision
+# (games' winner_basis "points" / "decision" / "unfinished"; a game neither
+# settles has no winner, where 1.1.0 took its last point's).
+SCHEMA_VERSION = "1.2.0"
 MPH_TO_KMH = 1.609344
 SCHEMA_PATH = Path(__file__).with_name("raw_export.schema.json")
 TABLES = ("shots", "points", "games", "sets", "events")
@@ -186,8 +190,12 @@ SPECS: dict[str, tuple[Column, ...]] = {
         _c("points", "int", "Points staged in the game"),
         _c("points_without_winner", "int"),
         _c("winner", "str", "tracked_player / opponent / null"),
-        _c("winner_basis", "str", "last_point / rules / unknown"),
-        _c("winner_review_status", "str", "The deciding point's status, or unknown"),
+        _c("winner_basis", "str", "points (they finish it by the rules) / decision / unfinished"),
+        _c(
+            "winner_review_status",
+            "str",
+            "The last point's status; confirmed_human for a reviewer's decision; or unknown",
+        ),
     ),
     "sets": (
         _c("set_number", "int"),
@@ -609,20 +617,24 @@ def _point_row(view: match_view.PointView) -> dict:
 
 
 def _game_rows(record: MatchRecord, views: Sequence[match_view.PointView]) -> list[dict]:
-    """One row per game, winner and how it is known."""
+    """One row per game, its winner by the one rule and how it is known.
+
+    See `match_view.game_winners`: the points when they finish the game by
+    the rules, else the reviewer's decision, else no winner.
+    """
     winners = match_view.game_winners(record)
     games: dict[tuple[int, int], list[match_view.PointView]] = {}
     for view in views:
         games.setdefault((view.set_number, view.point.game_number), []).append(view)
     rows = []
     for (set_number, game), members in games.items():
-        winner, basis = winners.get((set_number, game), (None, "unknown"))
+        winner, basis = winners.get((set_number, game), (None, "unfinished"))
         if winner is None:
             status = match_view.UNKNOWN
-        elif basis == "last_point":
-            status = members[-1].status
+        elif basis == "decision" and members[-1].status != match_view.FINALIZED:
+            status = match_view.CONFIRMED_HUMAN
         else:
-            status = match_view.UNCONFIRMED
+            status = members[-1].status
         rows.append(
             {
                 "set_number": set_number,
@@ -646,9 +658,10 @@ def _set_rows(record: MatchRecord, finalized: bool, games: Sequence[dict]) -> li
 
     Staged, a tracked set's source, completeness and unknown games are the
     tracker's score block's. Finalized, the tally is the database's: a set
-    whose score the user entered keeps it ("entered" - `review.retally_sets`
-    leaves an entered set alone), any other was recounted at finalize
-    ("database"). Its unknown games are then counted again from this
+    whose score the user entered is labelled "entered" (the Games & sets
+    gate held its games to that score unless the reviewer kept the set as
+    counted), any other was recounted at finalize ("database"). Its
+    unknown games are then counted again from this
     export's own games rows, since review has settled points the staging
     block could not; `complete` (whether the set's end is known) is about
     where the set's games stop, which review does not change, so it is kept.
@@ -948,7 +961,7 @@ def record_from_database(connection: sqlite3.Connection, match_id: int) -> Match
     """
     row = connection.execute(
         "SELECT date, opponent, result, match_type, location, energy_rating, mental_rating, "
-        "pros, cons, notes FROM match WHERE match_id = ?",
+        "pros, cons, notes, ad_scoring FROM match WHERE match_id = ?",
         (match_id,),
     ).fetchone()
     if row is None:
@@ -964,6 +977,7 @@ def record_from_database(connection: sqlite3.Connection, match_id: int) -> Match
         pros=row[7],
         cons=row[8],
         notes=row[9],
+        ad_scoring=bool(row[10]),
     )
     sets = connection.execute(
         'SELECT set_id, set_number, games_won, games_lost, is_tiebreak_set FROM "set" '

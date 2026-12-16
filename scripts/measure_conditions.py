@@ -12,13 +12,24 @@ Usage:
     python scripts/measure_conditions.py sample match.mp4 samples.jsonl \\
         --calibration calibration.json --start 0 --end 1200 --every 30
 
-    # 2. Build the reference from every sample collected:
+    # 2. Measure crispness (motion smear) on bursts of consecutive frames,
+    #    appended to the same file (also repeatable over separate ranges):
+    python scripts/measure_conditions.py crispness match.mp4 samples.jsonl \\
+        --start 0 --end 5740 --bursts 96 [--seconds 1]
+
+    # 3. Build the reference from every sample collected:
     python scripts/measure_conditions.py build samples.jsonl match.mp4 \\
         --detector motion-ball [--tracking-baseline baseline.json] \\
         [--out src/tracking/models/ball_conditions_reference.json]
 
+`build` writes the `crispness` spread (and its method under
+`extra.crispness`) whenever the samples file holds crispness bursts; the
+smear warning (`conditions.compare(..., crispness=)`) judges a run only
+against a reference that has one, so leaving step 2 out silently turns
+that warning off - `build` says so when it happens.
+
 After retraining the learned ball model (docs/ball-model-training.md), run
-both steps over the recordings it was trained on, with `--detector` set to
+every step over the recordings it was trained on, with `--detector` set to
 the new model's registry name, so the note describes the model in use.
 """
 
@@ -86,7 +97,7 @@ def sample(args: argparse.Namespace) -> int:
 
 
 def read_samples(path: Path) -> tuple[list[conditions.ConditionSample], int]:
-    """Reads a samples file.
+    """Reads a samples file's court samples (crispness lines are skipped).
 
     Args:
         path: The JSON-lines file `sample` appends to.
@@ -97,16 +108,111 @@ def read_samples(path: Path) -> tuple[list[conditions.ConditionSample], int]:
     """
     found: dict[float, conditions.ConditionSample] = {}
     failed = set()
-    for line in path.read_text(encoding="utf-8").splitlines():
-        if not line.strip():
-            continue
-        data = json.loads(line)
+    for data in _lines(path):
         if "failed" in data:
             failed.add(float(data["failed"]))
-        else:
+        elif "crispness_start" not in data:
             item = conditions.ConditionSample.from_dict(data)
             found[round(item.pts, 3)] = item
     return [found[key] for key in sorted(found)], len(failed)
+
+
+def _lines(path: Path) -> list[dict]:
+    """A JSON-lines file's records, blank lines skipped."""
+    lines = path.read_text(encoding="utf-8").splitlines()
+    return [json.loads(line) for line in lines if line.strip()]
+
+
+def burst_starts(start: float, end: float, bursts: int, seconds: float) -> list[float]:
+    """Where `bursts` bursts of `seconds` begin, evenly spaced over [start, end].
+
+    The same spacing staging uses on a run (`TrackingPipeline._crispness`):
+    each burst centred in its own equal share of the span, so none runs
+    past `end`.
+
+    Args:
+        start: First second of the stretch.
+        end: Last second of the stretch.
+        bursts: How many bursts.
+        seconds: Each burst's length.
+
+    Returns:
+        The burst starts, in order; empty when `bursts` is not positive.
+
+    Raises:
+        ValueError: If the stretch is shorter than one burst.
+    """
+    if end - start < seconds:
+        raise ValueError(f"The stretch {start:g}-{end:g}s is shorter than one {seconds:g}s burst.")
+    span = end - start - seconds
+    count = max(0, bursts)
+    return [start + span * (k + 0.5) / count for k in range(count)]
+
+
+def crisp(args: argparse.Namespace) -> int:
+    """Measures crispness on bursts and appends them to the samples file.
+
+    Args:
+        args: Parsed arguments.
+
+    Returns:
+        The exit status.
+    """
+    starts = burst_starts(args.start, args.end, args.bursts, args.seconds)
+    reading = conditions.sample_crispness(args.video, starts, args.seconds)
+    by_start = dict(zip(_measured_starts(starts, reading), reading.values))
+    args.samples.parent.mkdir(parents=True, exist_ok=True)
+    with args.samples.open("a", encoding="utf-8") as handle:
+        for moment in starts:
+            item = {"crispness_start": round(moment, 3), "seconds": args.seconds}
+            if moment in by_start:
+                item["crispness"] = round(by_start[moment], 4)
+            elif moment in reading.failed:
+                item["failed_burst"] = True
+            else:
+                item["quiet"] = True
+            handle.write(json.dumps(item) + "\n")
+    print(
+        f"{len(reading.values)} crispness burst(s) written to {args.samples}; "
+        f"{len(reading.quiet)} too quiet to say, {len(reading.failed)} undecodable."
+    )
+    return 0
+
+
+def _measured_starts(starts: list[float], reading: conditions.CrispnessReading) -> list[float]:
+    """The starts of the bursts that gave a value, in order (the reading keeps order)."""
+    left_out = set(reading.quiet) | set(reading.failed)
+    return [moment for moment in starts if moment not in left_out]
+
+
+def read_crispness(path: Path) -> tuple[list[float], int, int, set[float]]:
+    """Reads a samples file's crispness bursts.
+
+    Args:
+        path: The JSON-lines file `crispness` appends to.
+
+    Returns:
+        (one value per measured burst in start order, duplicates removed;
+        quiet bursts; undecodable bursts; the burst lengths seen).
+    """
+    values: dict[float, float] = {}
+    quiet: set[float] = set()
+    failed: set[float] = set()
+    seconds: set[float] = set()
+    for data in _lines(path):
+        if "crispness_start" not in data:
+            continue
+        moment = round(float(data["crispness_start"]), 3)
+        seconds.add(float(data.get("seconds", 1.0)))
+        if "crispness" in data:
+            values[moment] = float(data["crispness"])
+        elif data.get("failed_burst"):
+            failed.add(moment)
+        else:
+            quiet.add(moment)
+    measured = set(values)
+    ordered = [values[key] for key in sorted(values)]
+    return ordered, len(quiet - measured), len(failed - measured), seconds
 
 
 def build(args: argparse.Namespace) -> int:
@@ -134,6 +240,20 @@ def build(args: argparse.Namespace) -> int:
     if args.tracking_baseline:
         tracking = json.loads(Path(args.tracking_baseline).read_text(encoding="utf-8"))
     span = (samples[0].pts, samples[-1].pts) if samples else (0.0, 0.0)
+    smear, quiet, failed_bursts, lengths = read_crispness(args.samples)
+    extra = {}
+    if smear:
+        lengths_text = "/".join(f"{v:g}" for v in sorted(lengths))
+        extra["crispness"] = {
+            "measured": args.measured or dates.today().isoformat(),
+            "method": (
+                f"conditions.sample_crispness: {len(smear) + quiet + failed_bursts} burst(s) "
+                f"of {lengths_text} s (reduced to {conditions.CRISPNESS_WIDTH} px wide); the "
+                f"spread is over the {len(smear)} per-burst values ({quiet} too quiet to say, "
+                f"{failed_bursts} undecodable). Same file as 'video'."
+            ),
+            "bursts": len(smear),
+        }
     reference = conditions.build_reference(
         samples,
         video=identity,
@@ -145,8 +265,16 @@ def build(args: argparse.Namespace) -> int:
         ),
         failed_samples=failed,
         tracking=tracking,
+        extra=extra,
+        crispness=smear or None,
     )
     path = reference.save(args.out)
+    if not smear:
+        print(
+            "Warning: no crispness bursts in the samples file, so the reference has no "
+            "crispness spread and the smear warning will not judge any run against it. "
+            "Run the `crispness` step first."
+        )
     print(f"Reference written to {path}:")
     print(json.dumps(reference.to_dict(), indent=2))
     return 0
@@ -169,6 +297,14 @@ def build_parser() -> argparse.ArgumentParser:
     one.add_argument("--end", type=float, required=True)
     one.add_argument("--every", type=float, default=30.0, help="seconds between samples")
     one.set_defaults(handler=sample)
+    smear = commands.add_parser("crispness", help="measure motion smear on bursts of frames")
+    smear.add_argument("video", type=Path)
+    smear.add_argument("samples", type=Path, help="JSON-lines file bursts are appended to")
+    smear.add_argument("--start", type=float, default=0.0)
+    smear.add_argument("--end", type=float, required=True)
+    smear.add_argument("--bursts", type=int, default=96, help="bursts, evenly spaced")
+    smear.add_argument("--seconds", type=float, default=1.0, help="each burst's length")
+    smear.set_defaults(handler=crisp)
     two = commands.add_parser("build", help="build the reference file from samples")
     two.add_argument("samples", type=Path)
     two.add_argument("video", type=Path, help="the reference recording, for its identity")

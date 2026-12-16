@@ -24,6 +24,8 @@ import logging
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 
+from stats import scoring
+from swingvision_import import games_review
 from swingvision_import.records import MatchRecord, PointRecord
 
 logger = logging.getLogger(__name__)
@@ -259,37 +261,89 @@ class PointView:
 def game_winners(record: MatchRecord) -> dict[tuple[int, int], tuple[bool | None, str]]:
     """Each game's winner (True = tracked player) and how it is known.
 
-    A game is won by whoever won its last point, and is unknown when that
-    point has no winner. The tracker's own score block fills in a game that
-    leaves unknown: the rules of tennis can know a game's winner even when
-    its last point's winner is not staged.
+    One rule, the same as finalize and the statistics use (owner's
+    decision, 2026-12-10): a game is won by what its points give when they
+    finish it by the rules (`stats.scoring.game_winner_by_rules`);
+    otherwise only a reviewer's explicit decision names a winner - in a
+    staged match the "Games & sets" step's, in a finalized one the
+    decision line on the game's last point's notes. A game neither settles
+    has no winner (None), never a guess from its last point or a majority.
 
     Args:
-        record: The match.
+        record: The match, staged or read back from the database.
 
     Returns:
         (set_number, game_number) -> (winner, basis), basis being
-        "last_point", "rules" or "unknown".
+        "points", "decision" or "unfinished".
     """
+    ad = games_review.ad_scoring(record)
+    staged = _staged_results(record, ad) if games_review.applies(record) else {}
+    set_aside = games_review.not_played_points(record)
     winners: dict[tuple[int, int], tuple[bool | None, str]] = {}
     for set_record in record.sets:
-        last: dict[int, PointRecord] = {}
+        groups: dict[int, list[PointRecord]] = {}
         for point in set_record.points:
-            last[point.game_number] = point
-        for game, point in last.items():
-            won = point.point_won
-            winners[(set_record.set_number, game)] = (
-                won,
-                "unknown" if won is None else "last_point",
+            groups.setdefault(point.game_number, []).append(point)
+        match_tiebreak = len(groups) == 1 and all(
+            point.is_tiebreak_game for point in set_record.points
+        )
+        for game, points in groups.items():
+            key = (set_record.set_number, game)
+            if staged.get(key, (None, "unfinished"))[1] != "unfinished":
+                winners[key] = staged[key]
+                continue
+            # Points marked not played are not part of the match.
+            points = [p for p in points if p.source_point_number not in set_aside]
+            if not points:
+                winners[key] = (None, "unfinished")
+                continue
+            tiebreak = bool(points[0].is_tiebreak_game)
+            # The rule again, with a finalized decision line on the last
+            # point (a finalized match joined to its staged JSON).
+            winners[key] = scoring.game_winner(
+                [point.point_won for point in points],
+                points[-1].notes,
+                tiebreak=tiebreak,
+                ad_scoring=ad,
+                first_to=scoring.MATCH_TIEBREAK_POINTS if match_tiebreak else None,
             )
-    score = (record.tracking or {}).get("score") or {}
-    for entry in score.get("sets") or ():
-        number = entry.get("set_number")
-        for index, who in enumerate(entry.get("game_winners") or ()):
-            key = (number, index + 1)
-            if who in ("host", "guest") and winners.get(key, (None, ""))[0] is None:
-                winners[key] = (who == "host", "rules")
     return winners
+
+
+def _staged_results(
+    record: MatchRecord, ad: bool
+) -> dict[tuple[int, int], tuple[bool | None, str]]:
+    """Game results from the "Games & sets" view, keyed by staged game.
+
+    A staged game the review step sees exactly as staged (the same played
+    points; points marked not played left out) takes the view's result,
+    with the reviewer's decisions. A staged game a merge or split has
+    reshaped is left to the caller, which counts its points by the rules.
+
+    Args:
+        record: A staged match the review step applies to.
+        ad: Its game format.
+
+    Returns:
+        (set_number, game_number) -> (winner, basis).
+    """
+    staged: dict[tuple[int, int], list[PointRecord]] = {}
+    set_of = {}
+    for one in record.sets:
+        for point in one.points:
+            staged.setdefault((one.set_number, point.game_number), []).append(point)
+            set_of[id(point)] = one.set_number
+    set_aside = games_review.not_played_points(record)
+    results = {}
+    for game in games_review.view(record).games:
+        keys = {(set_of[id(p)], p.game_number) for p in game.points}
+        if len(keys) != 1:
+            continue
+        key = keys.pop()
+        kept = [p for p in staged[key] if p.source_point_number not in set_aside]
+        if len(kept) == len(game.points) and all(a is b for a, b in zip(kept, game.points)):
+            results[key] = games_review.game_result(game, ad)
+    return results
 
 
 def point_attempts(point: PointRecord) -> tuple[int, ...]:

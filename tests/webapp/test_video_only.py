@@ -428,6 +428,10 @@ def _finalize(client):
     body = {"set_number": 1, "game_number": 1, "point_number": 1,
             "point_end_type": "ace", "point_won": True, "net_approach": False}
     assert client.post(f"/api/pending/{STAGED}/confirm-point", json=body).status_code == 200
+    # Its one game is a single point, which does not finish it by the rules:
+    # the reviewer decides it in Games & sets (tracked matches too).
+    decision = {"action": "game_won", "point": 1, "winner": "host"}
+    assert client.post(f"/api/pending/{STAGED}/games", json=decision).status_code == 200
     response = client.post(f"/api/pending/{STAGED}/finalize")
     assert response.status_code == 200, response.get_json()
     return response.get_json()["match_id"]
@@ -517,7 +521,8 @@ def test_the_dashboard_track_form_carries_its_journal_too(client, launcher, impo
     )
     assert response.status_code == 202, response.get_json()
     assert not any("Served well" in arg for arg in launcher.launches[0])
-    _tracker_stages(import_config)
+    # The tracker stages the job's own video (the name is reserved for it).
+    _tracker_stages(import_config, source_file="C:/nowhere/Match_Day.MP4")
     match_id = _finalize(client)
     assert _match_row_journal(import_config, match_id) == JOURNAL
 
@@ -685,13 +690,14 @@ def test_the_review_footage_check_reads_a_tracked_matchs_own_recording(
     assert probed == ["morning.mp4", "evening.mp4"]
 
 
-def test_a_phone_journal_never_lands_on_an_imported_match_that_took_its_name(
+def test_an_import_that_day_never_takes_the_name_a_phone_job_reserved(
     client, token, launcher, import_config
 ):
     """A job is keyed on the staged name predicted when it is registered.
-    If another match against that opponent that day is imported from an
-    export before the tracker finishes, the import takes that name - and
-    the job's pros, cons and notes were written onto the imported match."""
+    An export of another match against that opponent that day, imported
+    before the tracker finishes, used to take that name (and got the job's
+    pros, cons and notes). The job now reserves the name until it stages
+    (owner's decision, 2026-12-10), so the import gets the next suffix."""
     from swingvision_import.records import MatchRecord, PointRecord, SetRecord
     from swingvision_import.review import save_pending
 
@@ -700,8 +706,60 @@ def test_a_phone_journal_never_lands_on_an_imported_match_that_took_its_name(
         date="2026-08-21", opponent="Alex", result="L", source_file="C:/x/export.xlsx",
         sets=[SetRecord(1, 6, 4, points=[PointRecord(1, 1, True, True, "ace")])],
     )
+
+    assert save_pending(imported, import_config.pending_dir).name == SECOND
+    client.get("/api/tracking")
+    assert not (import_config.pending_dir / STAGED).exists()
+    second = json.loads((import_config.pending_dir / SECOND).read_text("utf-8"))
+    assert {key: second.get(key) for key in JOURNAL} == {key: None for key in JOURNAL}
+
+
+def test_a_phone_journal_never_lands_on_an_imported_match_that_holds_its_name(
+    client, token, launcher, import_config
+):
+    """Defence in depth for a match that holds the name anyway (staged under
+    it before reservations existed): only the tracker's own staging gets the
+    job's journal."""
+    from swingvision_import.records import MatchRecord, PointRecord, SetRecord
+    from swingvision_import.review import save_pending
+
+    _complete(client, token, _video_submission(client, token, {**TRACK_METADATA, **JOURNAL}))
+    imported = MatchRecord(
+        date="2026-08-21", opponent="Alex", result="L", source_file="C:/x/export.xlsx",
+        sets=[SetRecord(1, 6, 4, points=[PointRecord(1, 1, True, True, "ace")])],
+        pending_name=STAGED,
+    )
     save_pending(imported, import_config.pending_dir)
 
     client.get("/api/tracking")
 
     assert _staged_journal(import_config) == {key: None for key in JOURNAL}
+
+
+def test_a_second_phone_video_that_day_is_a_distinct_match_while_the_first_waits(
+    client, token, launcher, webapp_config
+):
+    """Two video-only uploads against one opponent on one day, the first
+    still waiting for Start: the second is registered as its own match
+    ("_2", its own folder), not refused."""
+    first = _complete(client, token, _video_submission(client, token, slots=("morning.mp4",)))
+    assert first.get_json()["json_filename"] == STAGED
+    second = _complete(
+        client, token, _video_submission(client, token, key="video-2", slots=("evening.mp4",))
+    )
+    assert second.status_code == 200, second.get_json()
+    assert second.get_json()["json_filename"] == SECOND
+    states = {s["json_filename"]: s["state"] for s in client.get("/api/tracking").get_json()}
+    assert states == {STAGED: "ready", SECOND: "ready"}
+    assert (webapp_config.media_dir / "2026-08-21_Alex" / "morning.mp4").read_bytes() == VIDEO
+    assert (webapp_config.media_dir / "2026-08-21_Alex_2" / "evening.mp4").read_bytes() == VIDEO
+    assert launcher.launches == []
+
+
+def test_the_phone_cannot_resume_or_dismiss_its_waiting_job(client, token, launcher):
+    _complete(client, token, _video_submission(client, token))
+    for method, path in (("post", f"/api/tracking/{STAGED}/resume"),
+                         ("delete", f"/api/tracking/{STAGED}")):
+        response = getattr(client, method)(path, headers=_auth(token), environ_base=_LAN)
+        assert response.status_code == 403
+    assert client.get(f"/api/tracking/{STAGED}").get_json()["state"] == "ready"

@@ -866,3 +866,61 @@ def test_a_served_attempt_can_be_re_read_as_one_whose_serve_was_not_seen():
     )
     again = segment.as_unseen(bare, "B", FAR, "why", SegmentConfig())
     assert again.shots[0].label is None and again.zone_source is None
+
+
+def _walking(pts):
+    """A near-end "hit" nothing saw: inferred contact at a walking player's feet."""
+    return P.hit(pts, NEAR, confidence=0.45, provenance=Provenance.INFERRED)
+
+
+def _bounced(pts):
+    """A far-end "hit" from the server bouncing the ball: weak and inferred."""
+    return P.hit(pts, FAR, confidence=0.2, provenance=Provenance.INFERRED)
+
+
+def test_a_serve_nothing_saw_gives_way_to_one_seen_struck_later_in_its_play():
+    # 2026-08-18 part 2, 273-285s: the near player walks back to the baseline
+    # (inferred "hits", the first read as a serve) while the far player bounces
+    # the ball; the real serve, seen struck overhead from behind the far
+    # baseline, follows - then the near player's return.
+    piece = P.Piece(
+        [
+            (_walking(0.0), SERVE),
+            (_bounced(1.7), FOREHAND),
+            (_walking(3.4), FOREHAND),
+            (_bounced(5.0), FOREHAND),
+            (_walking(6.5), FOREHAND),
+            (P.hit(8.0, FAR), OVERHEAD),
+            (P.hit(9.1, NEAR, 2.5), FOREHAND),
+            (P.hit(10.6, FAR, 2.5), FOREHAND),
+        ]
+    )
+    events, labels = P.build(piece)
+    labels = (P.label(0, SERVE, 0.5, Provenance.INFERRED),) + labels[1:]
+    found = segment.segment(events, labels)
+    assert kinds(found) == [EXCLUDED, SERVED]
+    assert found.attempts[0].reasons[-1].startswith("a serve nothing saw, replaced by a serve")
+    served = found.attempts[1]
+    assert (served.server, served.server_side) == ("B", FAR)
+    assert served.start - found.attempts[0].start == pytest.approx(8.0)
+    # The same play with the first serve seen struck keeps it: nothing replaces a seen serve.
+    seen = (P.label(0, SERVE, 0.8),) + labels[1:]
+    assert kinds(segment.segment(events, seen))[0] == SERVED
+
+
+def test_a_later_serve_from_the_same_end_does_not_replace_one_nothing_saw():
+    piece = P.Piece(
+        [
+            (_walking(0.0), SERVE),
+            (_bounced(1.7), FOREHAND),
+            (_bounced(3.2), FOREHAND),
+            (P.hit(4.5, NEAR), SERVE),
+        ]
+    )
+    events, labels = P.build(piece)
+    labels = (P.label(0, SERVE, 0.5, Provenance.INFERRED),) + labels[1:]
+    gone, found = segment.superseded_serves(
+        list(events.shots), {0: (0.2, False)}, {label.index: label for label in labels},
+        SegmentConfig(),
+    )
+    assert (gone, found) == (set(), {})

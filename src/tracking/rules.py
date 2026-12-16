@@ -84,8 +84,13 @@ SET_ILLEGAL = "set_illegal"
 SET_ENDS = "set_ends"
 NO_SERVER = "no_server"
 MISSING_POINT = "missing_point"
+OPENING_TIEBREAK = "opening_tiebreak"
 
 _TIEBREAK_PROBE = 4
+# Points that must fit, side and end included, before the start of a
+# recording with no score entered is read as a tiebreak: enough to span a
+# change of ends, which ordinary games never make within seven points.
+_OPEN_PROBE = 7
 _SCORE = re.compile(r"(\d+)\s*-\s*(\d+)\s*(?:\(\s*(\d+)\s*\))?")
 
 
@@ -497,6 +502,84 @@ def _fits_tiebreak(points: Sequence[RulePoint], start: int) -> bool:
     return True
 
 
+def _opening_fits(
+    points: Sequence[RulePoint], start: int, number: int
+) -> tuple[str, str, int] | None:
+    """How the points from `start` fit a tiebreak whose point `number` is the first.
+
+    Server, end and side are all checked, so ends must change where the
+    rotation says.
+
+    Returns:
+        (the tiebreak's first server, the end its first point was served
+        from, how many of the `_OPEN_PROBE` points from `start` fit), or
+        None when `start`'s point has no server, end or side to place.
+    """
+    head = points[start]
+    if head.server is None or head.end not in _OTHER_END or head.zone is None:
+        return None
+    first = head.server if tiebreak_server(number, "A") == "A" else other(head.server)
+    first_end = next(
+        end for end in _OTHER_END if _tiebreak_expects(number, first, end, False)[1] == head.end
+    )
+    fitting = sum(
+        (point.server, point.end, point.zone)
+        == _tiebreak_expects(number + place, first, first_end, False)
+        for place, point in enumerate(points[start : start + _OPEN_PROBE])
+    )
+    return first, first_end, fitting
+
+
+def _opening_tiebreak(
+    points: Sequence[RulePoint], start: int, under_way: bool
+) -> tuple[int, str, str] | None:
+    """Whether the points from `start` are a tiebreak, with nothing to say a set reached six-all.
+
+    For a recording with no score entered, which may have begun part-way
+    through a set. The rotation (one point, then two each, from deuce,
+    ends changing after every six) must fit `_OPEN_PROBE` points exactly,
+    across a change of ends. A tiebreak already under way (its first
+    point before the recording) is considered only when `under_way`:
+    nothing was recorded before `start`.
+
+    Args:
+        points: Every point.
+        start: Where the tiebreak would begin in the recording.
+        under_way: Whether it may have begun before the recording.
+
+    Returns:
+        (the number of `start`'s point in the tiebreak, the tiebreak's
+        first server, the end its first point was served from), or None.
+    """
+    if len(points) - start < _OPEN_PROBE:
+        return None
+    for number in range(1, 13 if under_way else 2):
+        fit = _opening_fits(points, start, number)
+        if fit is not None and fit[2] == _OPEN_PROBE:
+            return number, fit[0], fit[1]
+    return None
+
+
+def _nearly_opening(points: Sequence[RulePoint], start: int) -> int | None:
+    """Where one point keeps the points from `start` from fitting a tiebreak's first seven.
+
+    Returns:
+        The index of the one point that does not fit, or None when more
+        or none do not.
+    """
+    if len(points) - start < _OPEN_PROBE:
+        return None
+    fit = _opening_fits(points, start, 1)
+    if fit is None or fit[2] != _OPEN_PROBE - 1:
+        return None
+    return next(
+        start + place
+        for place, point in enumerate(points[start : start + _OPEN_PROBE])
+        if (point.server, point.end, point.zone)
+        != _tiebreak_expects(place + 1, fit[0], fit[1], False)
+    )
+
+
 def tiebreak_length(entered: EnteredSet | None, target: int) -> int | None:
     """How many points a tiebreak had, from the score the user entered.
 
@@ -539,7 +622,11 @@ class _Tiebreak:
 
 
 def _take_tiebreak(
-    points: Sequence[RulePoint], start: int, target: int, length: int | None = None
+    points: Sequence[RulePoint],
+    start: int,
+    target: int,
+    length: int | None = None,
+    opening: tuple[int, str, str] | None = None,
 ) -> _Tiebreak:
     """Takes the points of a tiebreak beginning at `start`.
 
@@ -559,19 +646,30 @@ def _take_tiebreak(
     tiebreak is read with the two players the other way round; nothing
     is changed, and it is reported.
 
+    Args:
+        points: Every point.
+        start: The tiebreak's first point in the recording.
+        target: Points needed to win it.
+        length: Its points, when the entered score gives them.
+        opening: For a tiebreak already under way when the recording
+            began (`_opening_tiebreak`): the number of `start`'s point,
+            the first server and the first end.
+
     Returns:
         The tiebreak's points, what was left out of it, missing points and
         where the players were found swapped.
     """
     first = points[start].server
     first_end = points[start].end
+    number = 1
+    if opening is not None:
+        number, first, first_end = opening
     limit = length or target
     keys: list[int] = []
     dropped: dict[int, str] = {}
     missing: list[tuple[int, float, float]] = []
     swapped_at = None
     last = points[start]
-    number = 1
     at = start
     while at < len(points) and (length is None or number <= length):
         point = points[at]
@@ -654,6 +752,44 @@ def _tiebreak_findings(
         )
         problems.append(f"players swapped from point {number}")
     return findings, "; ".join(problems)
+
+
+def _opening_finding(
+    taken: _Tiebreak,
+    number: int,
+    before: int,
+    by_key: Mapping[int, RulePoint],
+    names: Mapping[str, str],
+) -> Finding:
+    """What reading a tiebreak at the start of a set's recording needs to say.
+
+    Args:
+        taken: The tiebreak as read.
+        number: The number of its first recorded point.
+        before: Games recorded before it in the set.
+        by_key: The points.
+        names: Display name per person.
+
+    Returns:
+        An UNDETERMINED finding on the games before the recording.
+    """
+    first = by_key[taken.keys[0]]
+    began = (
+        f"it was under way when the recording began - its first recorded point is its point "
+        f"{number}, and points 1-{number - 1} were not recorded"
+        if number > 1
+        else f"{before} game(s) of the set were recorded before it"
+    )
+    return Finding(
+        OPENING_TIEBREAK,
+        taken.keys,
+        f"UNDETERMINED - how set 1 began: no score was entered, and from {first.start:.0f}s "
+        f"the points are served exactly as a tiebreak's are (one point, then two each, from "
+        "the deuce side, the players changing ends after every six), so the recording began "
+        f"part-way through a set and this is its tiebreak; {began}. It is read as the end of "
+        "set 1. How many games of the set came before the recording, and who won them, is not "
+        "known. What would resolve it: entering the final score.",
+    )
 
 
 def _stray(before: RulePoint, stray: RulePoint, after: RulePoint) -> tuple[str, str]:
@@ -927,6 +1063,39 @@ def build_structure(
     start_known = True
     unknown_ends = False
     said_not_tiebreak = -1
+    # No score entered: the recording may have begun part-way through a
+    # set, so until a set end is found a tiebreak may come at any count
+    # (`_opening_tiebreak`) - read only off an exact fit across a change
+    # of ends.
+    open_set = not entered and six_all is not None
+    said_nearly = False
+
+    def nearly(index: int) -> None:
+        """Reports, once, a tiebreak the points from `index` fit but for one point."""
+        nonlocal said_nearly
+        bad = _nearly_opening(points, index)
+        if said_nearly or bad is None:
+            return
+        said_nearly = True
+        odd = points[bad]
+        who = "with no server" if odd.server is None else f"by {names[odd.server]}"
+        findings.append(
+            Finding(
+                OPENING_TIEBREAK,
+                tuple(point.key for point in points[index : index + _OPEN_PROBE]),
+                f"UNDETERMINED - whether a tiebreak began at {points[index].start:.0f}s: no "
+                "score was entered, so the recording may have begun part-way through a set. "
+                f"Of the {_OPEN_PROBE} points from {points[index].start:.0f}s, "
+                f"{_OPEN_PROBE - 1} are served as a tiebreak's first {_OPEN_PROBE} are (one "
+                "point, then two each, from the deuce side, the players changing ends after "
+                f"the sixth); the point at {odd.start:.0f}s is not - it was read as served "
+                f"{who} from the {odd.end} end, {odd.zone} side. They are read as ordinary "
+                "games, and nothing is changed. What would resolve it: watching the point at "
+                f"{odd.start:.0f}s, or entering the final score with the tiebreak's points in "
+                "brackets.",
+            )
+        )
+
     at = 0
     while at < len(points):
         point = points[at]
@@ -956,7 +1125,14 @@ def build_structure(
             set_games == six_all or (not start_known and set_games >= six_all + 6)
         )
         target = 0
-        if deciding and _fits_tiebreak(points, at):
+        opening = None
+        if open_set and sets_done == 0 and set_games < six_all:
+            opening = _opening_tiebreak(points, at, not games)
+            if opening is None:
+                nearly(at)
+        if opening is not None:
+            target = scoring.tiebreak_points
+        elif deciding and _fits_tiebreak(points, at):
             target = scoring.match_tiebreak_points
         elif plausible and _fits_tiebreak(points, at):
             target = scoring.tiebreak_points
@@ -985,15 +1161,19 @@ def build_structure(
                     set_starts.append(begins)
                     sets_done += 1
             stated = entered[sets_done] if start_known and sets_done < len(entered) else None
-            taken = _take_tiebreak(points, at, target, tiebreak_length(stated, target))
+            taken = _take_tiebreak(points, at, target, tiebreak_length(stated, target), opening)
             dropped.update(taken.dropped)
             found, problem = _tiebreak_findings(taken, names)
             findings.extend(found)
-            games.append(
-                Game(
-                    taken.keys, point.server, point.end, True, target, not problem, problem
-                )
-            )
+            server, end = point.server, point.end
+            if opening is not None:
+                number, server, end = opening
+                findings.append(_opening_finding(taken, number, len(games), by_key, names))
+                if number > 1:
+                    problem = "; ".join(
+                        filter(None, [f"points 1-{number - 1} before the recording", problem])
+                    )
+            games.append(Game(taken.keys, server, end, True, target, not problem, problem))
             at = taken.stop
             set_games, sets_done = 0, sets_done + 1
             set_starts.append(len(games))
@@ -1025,6 +1205,11 @@ def build_structure(
             starts_tiebreak = (twelfth or before_match_tiebreak or late) and _fits_tiebreak(
                 points, stop
             )
+            if open_set and sets_done == 0 and set_games + 1 < six_all:
+                starts_tiebreak = starts_tiebreak or (
+                    _opening_tiebreak(points, stop, False) is not None
+                )
+                nearly(stop)
             if stop + 1 < len(points) and _same(points[stop + 1], point) and not starts_tiebreak:
                 kind, why = _stray(run[-1], nxt, points[stop + 1])
                 if kind == DROPPED:

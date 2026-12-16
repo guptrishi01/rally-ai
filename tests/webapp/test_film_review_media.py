@@ -16,6 +16,7 @@ from pathlib import Path
 
 import pytest
 
+from swingvision_import import games_review
 from swingvision_import.db import get_connection
 from swingvision_import.load import finalize_and_load
 from swingvision_import.records import MatchRecord, PointRecord, SetRecord
@@ -42,6 +43,9 @@ def _finalize_tracked(
             point.point_won, point.point_end_type = True, "winner"
             point.confirmed_by = "human"
         point.needs_review = False
+    # Game 2 is one point: its points do not finish it, so the reviewer
+    # decides it in Games & sets (tracked matches too, 2026-12-10).
+    games_review.apply_action(record, {"action": "game_won", "point": 7, "winner": "guest"})
     connection = get_connection(import_config.db_path, import_config.schema_path)
     try:
         match_id = finalize_and_load(

@@ -817,6 +817,7 @@ class _Landings:
     estimates: dict
     court: str
     config: LandingConfig
+    held: str | None = None
 
     def judge(
         self, attempt: Attempt, segmented: SegmentedShot
@@ -836,6 +837,10 @@ class _Landings:
         tagged, _, record = landing_stage.judge_shot(
             estimate, shot.hit.side, self.court, zone, serve, self.config
         )
+        if self.held is not None and record["call"]["wide"]:
+            # Light the estimate was never checked in: a call with room to
+            # spare is held back for review (`landing.held_light`).
+            record["held"] = self.held
         return tagged, record
 
 
@@ -978,6 +983,7 @@ RECONSTRUCTION = {
 
 CONFIDENT = "confident"
 SUGGESTION = "suggestion"
+HELD_LIGHT = "estimated_held_light"
 UNKNOWN_CALL = "unknown"
 CALLS = (CONFIDENT, SUGGESTION, UNKNOWN_CALL)
 _SEEN_RESULT = (Provenance.MEASURED, Provenance.INTERPOLATED)
@@ -1002,7 +1008,10 @@ class WinnerCall:
             (the only winner the rules allow, given the endings that
             were seen, in a game with one legal reading left),
             "weak_reading" (an ending read without the evidence to rely
-            on it), "rules_partial" (settled by the rules in a game
+            on it), "estimated_held_light" (a landing estimated with room
+            to spare, held back for review because the recording's light
+            is unlike any the estimate was checked in;
+            `landing.held_light`), "rules_partial" (settled by the rules in a game
             with several readings left), "rules_on_weak" (the rules settle
             it only if such readings are right), "readings" (most legal
             readings of its game go that way) or "none".
@@ -1067,13 +1076,16 @@ def _evidence(trace: ShotTrace, config: AssembleConfig) -> str:
     A result estimated from the ball's flight (`landing`) is "estimated"
     when its 95% region clears the deciding line by
     `LandingConfig.wide_margin_m` - it then counts as an ending that can
-    be relied on - and "weak" otherwise; an estimated "Net" is always weak.
+    be relied on - and "weak" otherwise; an estimated "Net" is always weak,
+    and so is one held back because the recording's light is unlike any the
+    estimate was checked in (`landing.held_light`).
     """
     result = trace.fields["result"]
     if result.value is None:
         return "none"
     if result.source == landing_stage.SOURCE:
-        wide = bool(((trace.landing or {}).get("call") or {}).get("wide"))
+        landed = trace.landing or {}
+        wide = bool((landed.get("call") or {}).get("wide")) and "held" not in landed
         return ESTIMATED if wide and result.value != RESULT_NET else "weak"
     if "result" in trace.guesses:
         return "weak"
@@ -1111,6 +1123,12 @@ def _weak_reason(trace: ShotTrace) -> str:
     """Why a weak reading is only a suggestion, in words."""
     if trace.fields["result"].source == landing_stage.SOURCE:
         call = (trace.landing or {}).get("call") or {}
+        if "held" in (trace.landing or {}):
+            return (
+                "the landing was not seen; it was estimated from the ball's flight with room to "
+                "spare, but held back for review because this recording's light is unlike any "
+                f"the estimate was checked in: {trace.landing['held']}"
+            )
         return (
             "the landing was not seen; it was estimated from the ball's flight, but not with "
             f"room to spare: {call.get('reason', 'no reason recorded')}"
@@ -1231,8 +1249,12 @@ def _settle_endings(
                 )
                 calls[number] = WinnerCall(SUGGESTION, winner, "rules", reason, count)
             elif number in shown:
+                held = "held" in (traces[last[number]].landing or {})
                 calls[number] = WinnerCall(
-                    SUGGESTION, shown[number], "weak_reading", _weak_reason(traces[last[number]]),
+                    SUGGESTION,
+                    shown[number],
+                    HELD_LIGHT if held else "weak_reading",
+                    _weak_reason(traces[last[number]]),
                     count,
                 )
             elif number in verdict.settled:
@@ -1703,7 +1725,7 @@ def _landing_summary(traces: Sequence[ShotTrace], known: dict[int, dict]) -> dic
     """Counts what the landing estimates (`landing`) did on this match."""
     records = [t.landing for t in traces if t.landing is not None]
     calls = [(r.get("call") or {}) for r in records]
-    return {
+    summary = {
         "source": landing_stage.SOURCE,
         "shots": len(records),
         "abstained": sum(not (r.get("estimate") or {}).get("ok") for r in records),
@@ -1715,6 +1737,28 @@ def _landing_summary(traces: Sequence[ShotTrace], known: dict[int, dict]) -> dic
         "wide": sum(bool(c.get("wide")) for c in calls),
         "confident_points": sum(e["basis"] == ESTIMATED for e in known.values()),
     }
+    held = [r["held"] for r in records if "held" in r]
+    if held:
+        summary["held_light"] = {"reason": held[0], "wide_calls": len(held)}
+    return summary
+
+
+def _held_light_note(held: dict) -> str:
+    """The import note for landings held back in light they were never checked in.
+
+    Args:
+        held: `_landing_summary`'s "held_light" block.
+
+    Returns:
+        One plain sentence or two.
+    """
+    return (
+        "Landings estimated from the ball's flight are held back for review on this "
+        f"recording: {held['reason']}. The estimate has only been checked in daylight, so "
+        f"{held['wide_calls']} landing(s) it called with room to spare are not used to stage a "
+        f"winner: {held['points']} point(s) that would have been called from them are staged with "
+        "no winner and shown as suggestions instead."
+    )
 
 
 def _summary(
@@ -1782,6 +1826,7 @@ def assemble(
     tracking_start: float | None = None,
     audio: AudioOnsets | None = None,
     landings: dict | None = None,
+    light_hold: str | None = None,
 ) -> TrackedMatch:
     """Turns the tracker's events and strokes into a `RawMatchExport`.
 
@@ -1802,6 +1847,9 @@ def assemble(
             (`landing.estimate_shots`), by `landing.key` of the hit time;
             used only for a shot whose landing was not seen and whose
             result is otherwise unknown. None for none.
+        light_hold: Why estimated landings are held back for review on
+            this recording (`landing.held_light`); None in light the
+            estimate was checked in.
 
     Returns:
         The export, the segmentation, a trace per row, notes and summary.
@@ -1809,7 +1857,7 @@ def assemble(
     config = config or TrackerConfig()
     judged = None
     if landings:
-        judged = _Landings(landings, config.events.court, config.landing)
+        judged = _Landings(landings, config.events.court, config.landing, light_hold)
     segmentation = segment(
         events,
         labels,
@@ -1848,6 +1896,15 @@ def assemble(
         for name in (SEEN, NOT_ARRIVED, ESTIMATED, RULES, UNSEEN)
     }
     summary["landings"] = _landing_summary(traces, known)
+    held = summary["landings"].get("held_light")
+    if held is not None:
+        # Points the held-back landings would have called with confidence.
+        ends = [traces[end - 1] for number, (_, end) in spans.items() if number in known]
+        held["points"] = sum(
+            "held" in (t.landing or {}) and t.fields["result"].value != RESULT_NET for t in ends
+        )
+        held["suggested"] = sum(e["basis"] == HELD_LIGHT for e in known.values())
+        notes = [*notes, _held_light_note(held)]
     summary["calls"] = {
         name: sum(ending["call"] == name for ending in known.values()) for name in CALLS
     }

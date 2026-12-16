@@ -1,6 +1,6 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "$id": "https://rally-ai.local/schemas/raw-export-1.1.0.json",
+  "$id": "https://rally-ai.local/schemas/raw-export-1.2.0.json",
   "title": "Rally AI raw match export",
   "description": "One match's shots, points, games, sets and events with units, coordinate frame, clock, per-value provenance and per-point review status. CSV form: one file per table, tagged columns expanded to <name>, <name>_provenance, <name>_confidence, <name>_source, plus metadata.json.",
   "type": "object",
@@ -30,7 +30,7 @@
       "const": "rally-ai/raw-export"
     },
     "schema_version": {
-      "const": "1.1.0"
+      "const": "1.2.0"
     },
     "generated_at": {
       "type": "string"
@@ -952,7 +952,7 @@
             "string",
             "null"
           ],
-          "description": "last_point / rules / unknown"
+          "description": "points (they finish it by the rules) / decision / unfinished"
         },
         "winner_review_status": {
           "enum": [

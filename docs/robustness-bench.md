@@ -351,6 +351,14 @@ the ball turns into a faint streak, so hits are timed late or missed". The refer
 (an older or retrained one) records crispness and does not judge it. Measured at staging
 cost: about 3.5 s a burst, so about 1 min a run.
 
+**An out-of-focus camera (measured 2026-12-11, warning only, no tracking run).** The first
+20 s of window B, blurred with OpenCV (the bench has no defocus variant yet), 16 bursts:
+unblurred 1.48, Gaussian sigma 2 px 1.03, disk radius 3 px 1.12 - no warning; Gaussian sigma
+4 px 0.67 and disk radius 6 px 0.77 - the warning fires. So strong defocus is named and mild
+defocus is not, and whether mild defocus hurts tracking is unmeasured. When it fires, the
+warning's text blames a slow shutter, which is the wrong advice for a camera out of focus;
+rewording it is an open decision.
+
 ### The verdict rule (task: were `crf38`, `drops`, `rotcrop` in window A really silent?)
 
 Partly the rule, partly the tracker:

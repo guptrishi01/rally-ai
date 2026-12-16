@@ -7,7 +7,7 @@ interface GamesReviewStepProps {
   /** Opens one point in the Points step, to confirm its winner there. */
   onReviewPoint: (point: Pick<GamePoint, 'set_number' | 'game_number' | 'point_number'>) => void
   /** Told the open count after every load or decision. */
-  onChanged: (open: number) => void
+  onChanged: (open: number, notPlayed: number[]) => void
 }
 
 const KIND_LABEL: Record<GamesDiscrepancy['kind'], string> = {
@@ -36,7 +36,10 @@ const LEAD_SECONDS = 5
 
 /**
  * The "Games & sets" step: what the confirmed points add up to. Games come
- * from changes of server; this lists every game whose points do not finish
+ * from changes of server (a SwingVision import) or the tracker's serving
+ * pattern (a tracked match, whose sets are kept as staged). A game is won
+ * by what its points give when they finish it by the rules, otherwise by
+ * the reviewer's decision here. This lists every game whose points do not finish
  * it, every game served by both players, and every set that does not add up
  * to the score (the Sets sheet, or one entered at import). Each is settled
  * by confirming the remaining point winners in the Points step, or by an
@@ -57,7 +60,7 @@ export default function GamesReviewStep({
     try {
       const fresh = await api.games(jsonFilename)
       setReview(fresh)
-      onChanged(fresh.open)
+      onChanged(fresh.open, fresh.not_played)
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Failed to load the games.')
     }
@@ -73,7 +76,7 @@ export default function GamesReviewStep({
     try {
       const fresh = await api.decideGames(jsonFilename, action)
       setReview(fresh)
-      onChanged(fresh.open)
+      onChanged(fresh.open, fresh.not_played)
     } catch (err) {
       setError(err instanceof Error ? err.message : 'That decision was refused.')
     } finally {
@@ -103,7 +106,11 @@ export default function GamesReviewStep({
               .map((s) => `${s.games_won}-${s.games_lost}`)
               .join(', ')} (${source}).`
           : 'There is no score to check them against - enter the final score at import to check the sets.'}{' '}
-        Games come from changes of server.
+        {review.tracked
+          ? 'Games and sets are as the tracker staged them, from its serving pattern.'
+          : 'Games come from changes of server.'}{' '}
+        A game counts for whoever its points give it to when they finish it by the rules;
+        otherwise you decide it here.
       </p>
 
       <div className="mt-4 overflow-x-auto">
@@ -148,7 +155,14 @@ export default function GamesReviewStep({
         </p>
       )}
 
-      {review.open === 0 ? (
+      {review.open === 0 && (review.waiting ?? 0) > 0 && (
+        <p className="mt-6 text-[14px] leading-relaxed" data-testid="games-waiting">
+          {review.waiting} game(s) below wait on point winners: confirm those points in the
+          Points step and each game is checked again.
+        </p>
+      )}
+
+      {review.discrepancies.length === 0 ? (
         <p className="h3 mt-6" style={{ color: 'var(--color-win)' }} data-testid="games-clear">
           Every game and set adds up.
         </p>

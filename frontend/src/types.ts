@@ -475,6 +475,9 @@ export interface GamesDiscrepancy {
   /** Only when exactly one way of giving the open games adds up to the
    *  score - offered, never applied. */
   suggestion: { winner: 'host' | 'guest'; reason: string } | null
+  /** An unfinished game whose only trouble is points with no winner yet:
+   *  how many. The Points step settles those, so `open` leaves it out. */
+  waiting_on_points?: number
   details: GameDetail[]
 }
 
@@ -515,7 +518,12 @@ export interface GamesReview {
   decisions: GamesDecision[]
   audit: GamesDecision[]
   not_played: number[]
+  /** Discrepancies the finalize gate counts (waiting games left out). */
   open: number
+  /** Unfinished games waiting only on point winners from the Points step. */
+  waiting?: number
+  /** Staged by Rally AI's own tracker (its sets are kept as staged). */
+  tracked?: boolean
   flags_remaining: number
   /** Full-length footage only; `reason` says why not otherwise. */
   footage: { available: boolean; reason: string | null; videos: string[] }
