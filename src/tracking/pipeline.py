@@ -2212,6 +2212,12 @@ class TrackerPipeline:
             tracking_start=run.start,
             audio=audio,
             landings=landings,
+            light_hold=landing_stage.held_light(
+                stitched.scene,
+                conditions_stage.load_reference(config.retraining.reference_path),
+                config.retraining,
+                config.landing,
+            ),
         )
         return events, tracked
 

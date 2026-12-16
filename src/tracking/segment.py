@@ -993,6 +993,55 @@ def late_serves(
     return found
 
 
+def superseded_serves(
+    shots: Sequence[Shot],
+    serves: dict[int, tuple[float, bool]],
+    labels: dict[int, StrokeLabel],
+    config: SegmentConfig,
+    standing: Standing | None = None,
+) -> tuple[set[int], dict[int, tuple[float, bool]]]:
+    """Serves nothing saw, that a serve seen later in their own rally replaces.
+
+    At an end where serves are seen well (`bounce_before_serve_sides`), a
+    chosen serve whose contact was not seen and which the stroke classifier
+    did not see struck as a serve is only a position and a quiet spell. On
+    the footage (2026-08-18 part 2, 273s) that was the near player walking
+    back to the baseline while the far player bounced the ball, and the
+    real serve - seen struck overhead from behind the far baseline at 284s -
+    was read as a rally shot behind it. When `_seen_serve` finds such a
+    serve later in the same group, every hit before it by the other player
+    inferred, the seen serve is taken and the unseen one dropped; the hits
+    before it are play between points.
+
+    Returns:
+        (positions of the serves dropped, the serves taken in their place
+        as position -> (score, False)).
+    """
+    dropped: set[int] = set()
+    found: dict[int, tuple[float, bool]] = {}
+    quiet = LeadIn(float("inf"), 0, True)
+    for group in _rallies(shots, serves, config, standing):
+        if group.kind != SERVED:
+            continue
+        first = shots[group.members[0]]
+        label = labels.get(first.index)
+        unseen = (
+            first.hit.side in config.bounce_before_serve_sides
+            and first.hit.provenance is Provenance.INFERRED
+            and (label is None or label.stroke.provenance is not Provenance.MEASURED)
+        )
+        if not unseen:
+            continue
+        place = _seen_serve(shots, group.members, labels, config, standing, False)
+        if place is None or shots[group.members[place]].hit.side == first.hit.side:
+            continue
+        position = group.members[place]
+        shot = shots[position]
+        dropped.add(group.members[0])
+        found[position] = (serve_score(shot, labels.get(shot.index), quiet, config), False)
+    return dropped, found
+
+
 @dataclass(frozen=True)
 class _Serve:
     """Who served an attempt, from where and when - seen or inferred."""
@@ -1393,6 +1442,10 @@ def segment(
         standing = Standing(players, audio, config)
     picked = pick_serves(ordered, given, config, start, standing)
     picked.update(late_serves(ordered, picked, given, config, standing))
+    gone, replacing = superseded_serves(ordered, picked, given, config, standing)
+    for position in gone:
+        del picked[position]
+    picked.update(replacing)
     relabelled = _relabel(
         events.shots, given, {ordered[i].index: score for i, (score, _) in picked.items()}
     )
@@ -1400,6 +1453,13 @@ def segment(
     by_index = {shot.index: shot for shot in judged.shots}
     shots = [by_index[shot.index] for shot in ordered]
     groups = _rallies(shots, picked, config, standing)
+    for group in groups:
+        if group.kind != SERVED and any(position in gone for position in group.members):
+            group.kind = EXCLUDED
+            group.reason = (
+                "a serve nothing saw, replaced by a serve seen struck later in the same play: "
+                "taken for play between points"
+            )
     final = {label.index: label for label in relabelled}
     _judge_faults(shots, groups, config, standing)
     _bounces_before_serves(shots, groups, final, config)

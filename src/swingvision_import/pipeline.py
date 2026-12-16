@@ -586,11 +586,15 @@ class SwingVisionImportPipeline:
         # Only points still awaiting a human decision are worth asking
         # about: one the reviewer has already confirmed is settled, and a
         # suggestion attached to it is noise the next re-run pays for.
+        # A point marked as not played is left out of the match: no call.
+        set_aside = games_review.not_played_points(record)
         targets = [
             (set_record, point)
             for set_record in record.sets
             for point in set_record.points
-            if point.source_point_number is not None and point.needs_review
+            if point.source_point_number is not None
+            and point.needs_review
+            and point.source_point_number not in set_aside
         ]
 
         # Every call is independent and stateless - one point's own shot
@@ -773,6 +777,7 @@ class SwingVisionImportPipeline:
             for set_record in record.sets
             for point in set_record.points
             if point.needs_review
+            and point.source_point_number not in games_review.not_played_points(record)
             and point.source_point_number in windows
             and point.footage_check is None
         ]

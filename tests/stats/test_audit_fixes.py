@@ -77,6 +77,27 @@ def test_an_unfinished_game_is_neither_held_nor_lost():
     assert stats.service_hold_pct is None
 
 
+def test_a_game_the_reviewer_decided_counts_as_finished():
+    """Owner's decision 2026-12-10: a game its points do not finish counts
+    for hold/break when the reviewer decided it (the decision line on its
+    last point's notes, written at finalize)."""
+    from dataclasses import replace
+
+    from stats.scoring import DECIDED_LOST_NOTE, DECIDED_WON_NOTE
+
+    held = _game(1, True, [True, False])
+    held[-1] = replace(held[-1], notes=DECIDED_WON_NOTE)
+    broken = _game(2, False, [False, True])
+    broken[-1] = replace(broken[-1], notes=DECIDED_LOST_NOTE)
+
+    serving = serving_stats_from_points(held + broken)
+    receiving = receiving_stats_from_points(held + broken)
+
+    assert (serving.service_games_won, serving.service_games_total) == (1, 1)
+    assert serving.service_games_incomplete == 0
+    assert (receiving.return_games_won, receiving.return_games_total) == (0, 1)
+
+
 def test_a_game_ending_on_a_lost_point_after_three_wins_is_not_a_break():
     points = _game(1, False, [True, True, True, False])
 

@@ -30,9 +30,10 @@ phone. You choose the ball detector at that moment.
 2. **Build the frontend once:** `cd frontend && npm run build`.
 3. **Check the model files** are in `%LOCALAPPDATA%\rally-ai\models\`:
    `yolo11n.pt`, `yolo11n-pose.pt`, `ball-heatmap-v2-coarse.onnx`,
-   `ball-heatmap-v2-fine.onnx`, `stroke-logreg-v1.json`. Without the two `.onnx`
+   `ball-heatmap-v2-fine.onnx`, `stroke-logreg-v2.json`. Without the two `.onnx`
    files (or without `onnxruntime`), tracking falls back to the classic ball
-   detector and says so in its log.
+   detector and says so in its log; without the stroke file, strokes are named
+   by the rules alone, with a printed line.
 4. **Free disk space:** the laptop keeps one copy of the video in `data\media\`,
    plus the upload's own copy while it arrives (the phone's chunks in
    `data\submissions\`, deleted once the video has moved). Keep at least three
@@ -120,22 +121,31 @@ phone. You choose the ball detector at that moment.
 5. On the laptop, Overview -> **Tracking from video**: the match shows **Ready to
    track**, "sent from the phone". Choose the ball detector (below) and press **Start
    tracking** when the laptop can be left to it. Only the laptop itself can press
-   Start; a paired phone cannot. One Start is one tracking run: pressing it again (or
+   Start, Resume or Dismiss; a paired phone cannot (and the phone page offers none of
+   them). One Start is one tracking run: pressing it again (or
    in a second dashboard window) is refused with "This match has already been started
    - resume it instead if it stopped." If another match is still being tracked, Start
    is refused - press it when that one finishes. **Dismiss** removes the waiting job
    (the video stays in `data\media\`).
+6. **Two matches against the same opponent on the same day** are two matches: send
+   each video from the phone as usual. The second is filed as `<date>_<opponent>_2`
+   with its own folder, and each gets its own card. A waiting or running tracking
+   job keeps its name until it stages, so an export of another match that day,
+   imported meanwhile, is filed as the next number rather than taking it.
 
 **Fallback: video only, from the laptop.** If the phone path is not working: copy
 the video from the phone to the laptop (USB cable and the Windows Photos import, or any
 file transfer you trust; check the copy's size matches), then Overview -> Load data ->
 **No export - track the video**. Choose the video, fill in the same answers and the
-ball detector, and start; it starts at once. A wrong answer is refused before anything
-is saved, and a second match is refused while one is being tracked. If the phone did
-get the same match (same date and opponent) to the laptop and it is waiting there, the
-form refuses rather than overwrite the phone's checked copy: "This video is already
-waiting to be tracked on the laptop - press Start tracking on its card under Tracking
-on the Overview." Do that instead.
+ball detector, and start; it starts at once. The form works only on the laptop itself.
+A wrong answer is refused before anything is saved, and a second match is refused while
+one is being tracked. If the phone did get the same video (same file name, date and
+opponent) to the laptop and it is waiting there, the form refuses rather than overwrite
+the phone's checked copy: "This video is already waiting to be tracked on the laptop -
+press Start tracking on its card under Tracking on the Overview." Do that instead. A
+*different* video against the same opponent that day is not refused: it becomes a
+second match (`..._2`). So do not rename the copy - with another name it would be
+tracked as a second match beside the phone's.
 
 **With a SwingVision export:** pair as above, attach the `.xlsx` (and the video if you
 want Film Review), tick consent and upload; it is staged for review straight away.
@@ -242,7 +252,9 @@ money and are opt-in.
   an upload while it stages, one run per Start, the track form not overwriting a
   phone's waiting video, Film Review's own recording, the camera check's wording) are
   covered by unit tests only. The phone page must be rebuilt (`npm run build`) for its
-  part of them, and none was tried on a real phone.
+  part of them, and none was tried on a real phone. The same holds for the 2026-12-11
+  changes (laptop-only Resume/Dismiss/track form, a second same-day match as its own
+  match, a tracking job holding its name, nothing kept for a phone's own unpair).
 - **No full-length new match rehearsed:** only a 3.5-minute clip. Hours above are
   from earlier whole-match runs, not this rehearsal.
 - **Accuracy:** tracked winners, strokes and far-end hits are guesses that review

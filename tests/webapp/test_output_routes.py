@@ -10,6 +10,7 @@ import pytest
 
 from outputs import highlights, raw_export
 from outputs.schema_check import validate
+from swingvision_import import games_review
 from swingvision_import.db import get_connection
 from swingvision_import.load import finalize_and_load
 from swingvision_import.review import save_pending
@@ -31,6 +32,8 @@ def tracked_match_id(import_config):
             point.point_won, point.point_end_type = True, "winner"
             point.confirmed_by = "human"
         point.needs_review = False
+    # Game 2 is one point: the reviewer decides it in Games & sets.
+    games_review.apply_action(record, {"action": "game_won", "point": 7, "winner": "guest"})
     connection = get_connection(import_config.db_path, import_config.schema_path)
     match_id = finalize_and_load(connection, record)
     connection.close()

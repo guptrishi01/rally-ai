@@ -125,6 +125,34 @@ def test_main_writes_the_model_and_the_report_and_says_it_is_a_weak_reference(
     assert saved["dataset"]["recording_sha256"] == TRAIN_SHA
 
 
+def test_main_names_the_model_and_writes_it_under_that_name_by_default(
+    monkeypatch, tmp_path, capsys
+):
+    contexts, rows = synthetic_match()
+    monkeypatch.setattr(train, "load_contexts", lambda work, config: contexts)
+    monkeypatch.setattr(train.models, "default_weights_dir", lambda: tmp_path / "weights")
+    from swingvision_import import parse
+
+    class Parser:
+        def __init__(self, config):
+            pass
+
+        def parse(self, path):
+            return SimpleNamespace(shots=rows)
+
+    monkeypatch.setattr(parse, "SwingVisionParser", Parser)
+
+    code = train.main(
+        [str(tmp_path), "--reference", "x.xlsx", "--clock-offset", "1.99", "--folds", "3",
+         "--name", "stroke-logreg-v9", *_train_run(tmp_path)]
+    )
+
+    out = tmp_path / "weights" / "stroke-logreg-v9.json"
+    assert code == 0 and "stroke-logreg-v9" in capsys.readouterr().out
+    model = sm.StrokeModel.from_dict(json.loads(out.read_text(encoding="utf-8")))
+    assert model.name == "stroke-logreg-v9"
+
+
 def test_main_refuses_too_few_paired_shots(monkeypatch, tmp_path):
     contexts, rows = synthetic_match(6)
     monkeypatch.setattr(train, "load_contexts", lambda work, config: contexts)

@@ -181,3 +181,83 @@ def test_only_recent_revocations_are_remembered(tmp_path, monkeypatch):
     # The oldest revocation fell off the end; the two newest still carry over.
     assert store.owner_of(store.redeem(store.new_code(), replaces=(tokens[0],)).token) != owners[0]
     assert store.owner_of(store.redeem(store.new_code(), replaces=(tokens[2],)).token) == owners[2]
+
+
+# --- 3. The re-pair reclaim, reviewed as an attacker (2026-12-11) -------------
+
+
+def _upload_one(client, token, address=_PHONE) -> str:
+    return client.post(
+        "/api/submissions",
+        json={"idempotency_key": "key-a", "metadata": _METADATA},
+        headers=_auth(token),
+        environ_base=address,
+    ).get_json()["submission_id"]
+
+
+def test_a_phone_that_unpaired_itself_leaves_nothing_to_claim(client):
+    """The person chose a fresh start; a copy of the old token (another app,
+    a backup of the phone) must not bring the uploads back with a new code."""
+    old = _pair(client)
+    _upload_one(client, old)
+    assert client.delete("/api/pair", headers=_auth(old), environ_base=_PHONE).status_code == 200
+
+    again = _pair(client, _OTHER_PHONE, replaces=old)
+
+    assert _listed(client, again, _OTHER_PHONE) == []
+
+
+def test_the_laptop_revoking_by_token_keeps_the_phones_uploads_claimable(client):
+    """DELETE /api/pair from the laptop with the token in the body is the
+    laptop's revoke, the same as the Overview's: the phone can carry on."""
+    old = _pair(client)
+    submission_id = _upload_one(client, old)
+    assert client.delete("/api/pair", json={"token": old}).status_code == 200
+
+    assert _listed(client, _pair(client, replaces=old)) == [submission_id]
+
+
+def test_a_wrong_or_spent_code_does_not_use_up_the_reclaim(client):
+    old = _pair(client)
+    submission_id = _upload_one(client, old)
+    _revoke_on_the_laptop(client, old)
+    refused = client.post(
+        "/api/pair", json={"code": "00000000", "replaces": old}, environ_base=_OTHER_PHONE
+    )
+    assert refused.status_code == 401
+
+    # The phone itself, with a real code, still gets its upload back.
+    assert _listed(client, _pair(client, replaces=old)) == [submission_id]
+
+
+def test_a_near_miss_of_the_old_token_claims_nothing(client):
+    old = _pair(client)
+    _upload_one(client, old)
+    _revoke_on_the_laptop(client, old)
+    near = old[:-1] + ("A" if old[-1] != "A" else "B")
+
+    stranger = _pair(client, _OTHER_PHONE, replaces=near)
+
+    assert _listed(client, stranger, _OTHER_PHONE) == []
+    # And the real phone's claim is still there.
+    assert len(_listed(client, _pair(client, replaces=old))) == 1
+
+
+def test_the_old_token_is_dead_after_the_reclaim_and_never_stored(client, webapp_config):
+    old = _pair(client)
+    _upload_one(client, old)
+    _revoke_on_the_laptop(client, old)
+    new = _pair(client, replaces=old)
+
+    stale = client.get("/api/submissions", headers=_auth(old), environ_base=_PHONE)
+    assert stale.status_code == 401
+    # Naming it as the Bearer header (not the body) changes nothing either.
+    code = _mint(client)
+    third = client.post(
+        "/api/pair", json={"code": code}, headers=_auth(old), environ_base=_OTHER_PHONE
+    ).get_json()["token"]
+    assert _listed(client, third, _OTHER_PHONE) == []
+    assert len(_listed(client, new)) == 1
+    # Only digests of revoked tokens are kept on disk, never a token.
+    state = webapp_config.pairing_path.read_text("utf-8")
+    assert "revoked_owners" in state and old not in state

@@ -1,4 +1,4 @@
-import { lazy, Suspense, useCallback, useEffect, useState } from 'react'
+import { lazy, Suspense, useCallback, useEffect, useRef, useState } from 'react'
 import { AnimatePresence, motion } from 'motion/react'
 import { api } from '../api'
 import FootagePanel from './FootagePanel'
@@ -64,8 +64,8 @@ export default function ReviewModal({ detail, onAllConfirmed, onClose }: ReviewM
   const [confirming, setConfirming] = useState<string | null>(null)
   const [fixing, setFixing] = useState<string | null>(null)
   const [replaying, setReplaying] = useState<string | null>(null)
-  // The "Games & sets" step (SwingVision imports): what the points add up
-  // to. Finalize waits for it as it waits for the points.
+  // The "Games & sets" step (SwingVision Shots imports and tracked matches):
+  // what the points add up to. Finalize waits for it as it waits for the points.
   const gamesApply = Boolean(detail.games_review_applies)
   const [gamesOpen, setGamesOpen] = useState(detail.games_remaining ?? 0)
   const [step, setStep] = useState<'points' | 'games'>(
@@ -74,12 +74,40 @@ export default function ReviewModal({ detail, onAllConfirmed, onClose }: ReviewM
       : 'points',
   )
   const pointsLeft = points.length
+  // Points marked "not played" in Games & sets leave the queue (and come
+  // back on undo): the server no longer asks for a winner for them.
+  const notPlayedSeen = useRef<string | null>(null)
   const onGamesChanged = useCallback(
-    (open: number) => {
+    async (open: number, notPlayed: number[]) => {
       setGamesOpen(open)
-      if (open === 0 && pointsLeft === 0) onAllConfirmed()
+      const seen = notPlayed.join(',')
+      const changed = notPlayedSeen.current !== null && notPlayedSeen.current !== seen
+      notPlayedSeen.current = seen
+      let left = pointsLeft
+      if (changed) {
+        try {
+          const fresh = await api.pendingDetail(detail.json_filename)
+          setPoints(fresh.points)
+          setChoices((prev) => ({
+            ...Object.fromEntries(
+              fresh.points.map((p) => [
+                pointKey(p),
+                {
+                  endType: p.point_won === null ? '' : (p.point_end_type ?? ''),
+                  netApproach: p.net_approach,
+                },
+              ]),
+            ),
+            ...prev,
+          }))
+          left = fresh.points.length
+        } catch {
+          // The queue is refreshed the next time the review is opened.
+        }
+      }
+      if (open === 0 && left === 0) onAllConfirmed()
     },
-    [pointsLeft, onAllConfirmed],
+    [pointsLeft, onAllConfirmed, detail.json_filename],
   )
 
   /** Brings one point to the front of the queue and shows the Points step. */

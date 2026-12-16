@@ -656,3 +656,82 @@ def test_no_landing_is_estimated_without_a_camera_above_the_court():
     below = SimpleNamespace(homography=np.diag([1.0, 1.0, 1.0]), image_size=WIDE)
     assert landing.Camera.from_calibration(below) is None
     assert landing.estimate_shots(events, below, FAST) == {}
+
+
+# --------------------------------------------------------------------------
+# Light the estimate was never checked in (owner's decision, 2026-12-10)
+# --------------------------------------------------------------------------
+
+
+def _scene(brightness, rgb):
+    from tracking.ball import SceneStats
+
+    return SceneStats(100, brightness, 25.0, rgb, 0.0)
+
+
+def test_estimates_are_held_back_in_light_unlike_the_daylight_reference():
+    from tracking import conditions
+
+    reference = conditions.load_reference()
+    # The four real recordings' measured courts (cluster 6.7.0 staged files).
+    day = _scene(114.1, (83.1, 119.2, 169.7))  # 2026-08-21, the reference match
+    pale = _scene(152.3, (115.5, 157.7, 220.7))  # 2026-08-18 part 1, brighter
+    other_court = _scene(115.3, (83.8, 124.5, 150.1))  # 2026-08-18 part 2
+    floodlit = _scene(121.4, (123.7, 121.5, 115.1))  # 2026-12-01, night
+    assert landing.held_light(day, reference) is None
+    assert landing.held_light(pale, reference) is None
+    assert landing.held_light(other_court, reference) is None
+    night = landing.held_light(floodlit, reference)
+    assert "court's colour (RGB 124, 122, 115)" in night and "floodlights" in night
+    dark = landing.held_light(_scene(40.0, (32.0, 46.0, 66.0)), reference)
+    assert dark.startswith("the court is darker than any daylight recording")
+    assert "colour" not in dark
+    # Nothing measured, nothing to compare with, or the hold turned off: nothing held.
+    assert landing.held_light(None, reference) is None
+    assert landing.held_light(floodlit, None) is None
+    off = LandingConfig(hold_unvalidated_light=False)
+    assert landing.held_light(floodlit, reference, config=off) is None
+
+
+def test_a_wide_estimate_in_unchecked_light_is_a_suggestion_and_says_why():
+    piece = P.rally(NEAR, "deuce", 3, end="unknown")
+    events, labels = P.build(piece)
+    landings = {landing.key(events.shots[-1].hit.pts): spread(0.0, 18.0)}
+    why = "the court's colour is unlike the daylight reference's"
+    match = assemble.assemble(
+        events, labels, assemble.MatchSetup("Host", "Guest", "A"), landings=landings,
+        light_hold=why,
+    )
+    assert match.export.shots[-1].result == "In"  # the reading itself is kept
+    assert match.traces[-1].landing["held"] == why
+    ending = match.endings[1]
+    assert (ending["known"], ending["call"], ending["basis"]) == (
+        "estimated", "suggestion", "estimated_held_light"
+    )
+    assert ending["host_won"] is True
+    assert "held back for review" in ending["reason"] and why in ending["reason"]
+    assert match.summary["landings"]["confident_points"] == 0
+    assert match.summary["landings"]["held_light"] == {
+        "reason": why, "wide_calls": 1, "points": 1, "suggested": 1
+    }
+    note = next(n for n in match.notes if n.startswith("Landings estimated from the ball's"))
+    assert why in note and "1 point(s) that would have been called" in note
+    # In daylight the same estimate is a call, and nothing about holding back is said.
+    day = _assembled(spread(0.0, 18.0))
+    assert day.endings[1]["call"] == "confident"
+    assert "held_light" not in day.summary["landings"]
+    assert "held" not in day.traces[-1].landing
+    assert not any(n.startswith("Landings estimated from the ball's") for n in day.notes)
+
+
+def test_a_narrow_estimate_in_unchecked_light_is_not_marked_held():
+    piece = P.rally(NEAR, "deuce", 3, end="unknown")
+    events, labels = P.build(piece)
+    landings = {landing.key(events.shots[-1].hit.pts): spread(0.0, 23.0)}
+    match = assemble.assemble(
+        events, labels, assemble.MatchSetup("Host", "Guest", "A"), landings=landings,
+        light_hold="night",
+    )
+    assert "held" not in match.traces[-1].landing
+    assert match.endings[1]["basis"] == "weak_reading"
+    assert "held_light" not in match.summary["landings"]

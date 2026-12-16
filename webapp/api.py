@@ -1129,10 +1129,13 @@ def create_api_blueprint(
             (the job's status, the saved footage paths).
 
         Raises:
-            _TrackRefused: When the video is already staged or registered,
-                another video holds the same predicted staged name, or
-                another match is being tracked - before anything is
-                written, except for a launch race, whose copy is removed.
+            _TrackRefused: When the video is already staged or registered
+                (waiting from the phone, or being tracked), or another
+                match is being tracked - before anything is written,
+                except for a launch race, whose copy is removed. A
+                different video against the same opponent that day is not
+                refused: it is a distinct match under the next suffixed
+                staged name.
         """
         filename = secure_filename(videos[0].filename)
         if not filename:
@@ -1156,20 +1159,12 @@ def create_api_blueprint(
                 json_filename=staged.name,
             )
         # Checked before the upload is written, so a refusal costs nothing.
+        # Another video against this opponent that day never lands here: a
+        # registered job reserves its staged name until it stages
+        # (review.reserved_by_tracking_job), so staged_path gave this one the
+        # next suffix - a distinct match with its own media folder. A job
+        # found here is this very video's (same file name).
         current = tracking_jobs.status(staged.name)
-        if current is not None and current.get("video") not in (None, filename):
-            # Another match against this opponent that day, registered but
-            # not staged yet, so both predict the same staged name: going on
-            # would replace that job (and, from the form, track this video
-            # under that match's name).
-            raise _TrackRefused(
-                409,
-                f"Another video against {fields['opponent']} that day ({current['video']}) is "
-                "registered for tracking and not staged yet, and the two would be staged under "
-                "one name. Track this one once that one is staged, or dismiss that one under "
-                "Tracking on the Overview first.",
-                json_filename=staged.name,
-            )
         if not start_now and current is not None:
             raise _TrackRefused(
                 409,
@@ -1288,11 +1283,15 @@ def create_api_blueprint(
         return status
 
     @api.post("/track")
+    @laptop_only
     def start_tracking():
         """Saves footage and starts tracking it as its own OS process.
 
         Answers 202 with the job's status as soon as the process starts;
-        the match is staged hours later, when the tracker finishes.
+        the match is staged hours later, when the tracker finishes. Laptop
+        only, like Start: it commits hours of CPU, which is never done from
+        a phone (a phone sends its video through /api/submissions, where
+        it waits for Start).
         """
         videos = [f for f in request.files.getlist("video_file") if f and f.filename]
         if len(videos) != 1:
@@ -1350,7 +1349,9 @@ def create_api_blueprint(
         return jsonify(status)
 
     @api.post("/tracking/<path:json_filename>/resume")
+    @laptop_only
     def tracking_resume(json_filename: str):
+        """Relaunches a stopped job. Laptop only, like Start (hours of CPU)."""
         try:
             status = tracking_jobs.resume(Path(json_filename).name)
         except TrackingJobConflict as exc:
@@ -1360,7 +1361,9 @@ def create_api_blueprint(
         return jsonify(status), 202
 
     @api.delete("/tracking/<path:json_filename>")
+    @laptop_only
     def tracking_dismiss(json_filename: str):
+        """Forgets a stopped job. Laptop only: it releases the job's staged name."""
         try:
             found = tracking_jobs.dismiss(Path(json_filename).name)
         except TrackingJobConflict as exc:
@@ -1508,16 +1511,21 @@ def create_api_blueprint(
     def unpair():
         """Revokes a paired device's token.
 
-        A device may revoke its own token (the one it sends). From the
-        laptop itself (loopback), any device's token may be revoked by
-        giving it in the body - the way to cut off a lost phone.
+        A device may revoke its own token (the one it sends) - a fresh
+        start: nothing is kept for a later `replaces` to claim its uploads
+        with. From the laptop itself (loopback), any device's token may be
+        revoked by giving it in the body - the way to cut off a lost phone;
+        that phone's owner id is kept, as for the laptop page's revoke, so
+        the same phone can pair again and carry on (pairing.PairingStore
+        .revoke).
         """
         body = request.get_json(force=True, silent=True)
         body = body if isinstance(body, dict) else {}
         token = _bearer_token()
-        if body.get("token") and request.remote_addr in _LOOPBACK:
+        by_the_laptop = bool(body.get("token")) and request.remote_addr in _LOOPBACK
+        if by_the_laptop:
             token = str(body["token"])
-        if not token or not pairings.revoke(token):
+        if not token or not pairings.revoke(token, remember_owner=by_the_laptop):
             return jsonify({"error": "No paired device has that token."}), 404
         return jsonify({"revoked": True})
 
@@ -2302,11 +2310,16 @@ def create_api_blueprint(
             match_tracking = match_provenance(record.tracking)
             point_view = point_provenance
         points = []
+        set_aside = games_review.not_played_points(record)
         for set_record in record.sets:
             for point in set_record.points:
                 # A point with no winner is shown whatever its flag says:
                 # it cannot be finalized until a person has chosen.
                 if not point.needs_review and point.point_won is not None:
+                    continue
+                # Marked as not played in Games & sets: left out of the
+                # match, so there is nothing to confirm.
+                if point.source_point_number in set_aside:
                     continue
                 shots = (
                     shots_by_point.get(point.source_point_number, [])
@@ -2537,7 +2550,9 @@ def create_api_blueprint(
             1
             for set_record in record.sets
             for point in set_record.points
-            if point.needs_review and point.source_point_number is not None
+            if point.needs_review
+            and point.source_point_number is not None
+            and point.source_point_number not in games_review.not_played_points(record)
         )
         already = sum(
             1

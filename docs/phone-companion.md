@@ -11,7 +11,12 @@ phone unpaired on the laptop keeps its upload when it pairs again
 (*Unpairing*), nothing may change or remove a submission while it stages
 (the 409 table), one Start is one tracking run, and the dashboard's track
 form no longer overwrites a video waiting from the phone (*Video only*).
-Checked in Chromium and WebKit at phone width on the
+Owner's decisions of 2026-12-10, built 2026-12-11: every route that starts,
+resumes or dismisses a tracking job is laptop-only (*Security*); a second
+match against the same opponent on the same day is a distinct match, also
+on the track form; a tracking job reserves its staged name until it stages
+(*Idempotency*); and the re-pair reclaim is confirmed, reviewed as an
+attacker would (*Unpairing*). Checked in Chromium and WebKit at phone width on the
 laptop (*Tested in WebKit*, below), never on a real iPhone. Not built: the
 offline metadata-only queue as a separate step, transcode/overlay crop
 (phase 3), the progress dashboard and streak (phase 4). Written 2026-11-14.
@@ -157,17 +162,29 @@ including:
 | Loading a match into the database | `POST /api/pending/<file>/finalize` | `webapp/api.py` `finalize` |
 | Writing to a finalized match | `PUT /api/matches/<id>/journal` | `webapp/api.py` |
 | Routes that can spend API credit | `POST /api/matches/<id>/coach` and `POST /api/pending/<file>/suggest` (both build `get_anthropic_client()`); `POST /api/pending/<file>/footage` (`get_footage_client()`: the Claude Code subscription by default, the paid API when `RALLY_AI_FOOTAGE_BACKEND=api`) | `webapp/api.py`; `scripts/client.py` |
-| Long jobs on the laptop | `POST /api/track` (a multi-hour tracking process, started at once), `POST /api/tracking/<file>/resume` and `DELETE /api/tracking/<file>` (resume or dismiss a tracking job), `POST /api/matches/<id>/highlights` (rendering), `POST /api/setup-check` | `webapp/api.py`; `webapp/output_routes.py`; `webapp/setup_check.py` |
+| Long jobs on the laptop | `POST /api/matches/<id>/highlights` (rendering), `POST /api/setup-check` (tracking jobs are laptop-only: see below) | `webapp/output_routes.py`; `webapp/setup_check.py` |
 | Uploading and exporting | `POST /api/import`, `/api/submissions*`, `GET /api/matches/<id>/export`, `GET /api/pending/<file>/export`, the label tool's `/api/label/...` | `webapp/api.py`; `webapp/output_routes.py`; `webapp/benchmark_api.py` |
 
 **What a paired token cannot reach:** `/api/companion/*` - minting pairing
 codes, the inbox and device list, revoking another device, *Stage now* and
-*Drop* - and `POST /api/tracking/<file>/start` (starting a job sent from the
-phone). Each of these routes is wrapped in `companion.laptop_only`, which
-answers 403 to any request not from loopback, token or not
-(`webapp/companion.py`, `register_companion_routes`; `tracking_start`,
-`webapp/api.py`). Resume, dismiss and `POST /api/track` are *not* wrapped,
-so a paired token reaches them (table above). A phone also cannot
+*Drop* - and every route that starts, resumes or dismisses a tracking
+job: `POST /api/track` (the dashboard's track form, which starts at once),
+`POST /api/tracking/<file>/start` (starting a job sent from the phone),
+`POST /api/tracking/<file>/resume` and `DELETE /api/tracking/<file>`
+(owner's decision, 2026-12-10: hours of CPU are committed, and a job's
+reserved name released, only by someone at the laptop). Each of these
+routes is wrapped in `companion.laptop_only`, which answers 403 to any
+request not from loopback, token or not (`webapp/companion.py`,
+`register_companion_routes`; `start_tracking`, `tracking_start`,
+`tracking_resume`, `tracking_dismiss`, `webapp/api.py`; tested in
+`tests/webapp/test_tracking.py` and `test_video_only.py`). The phone page
+calls none of them: a phone's video reaches a job only through its own
+submission's `/complete`, which *prepares* the job (state "ready") and
+never starts it; if that `/complete` fails part-way it removes the job it
+just prepared (`_undo_tracking_registration`), which is the call's own
+rollback, not a dismiss a phone can ask for. `GET /api/tracking` and
+`GET /api/tracking/<file>` (reading job status) stay reachable with a
+paired token, like the rest of the dashboard's data. A phone also cannot
 revoke another phone's token: `DELETE /api/pair` takes a token in the body
 only from loopback (`webapp/api.py`, `unpair`).
 
@@ -184,7 +201,10 @@ either end:
   (`frontend/src/mobile/MobileApp.tsx`) calls `DELETE /api/pair` with the
   phone's own token and forgets it locally - a fresh start: it keeps no
   token to name when it pairs again, so an upload in progress is no longer
-  its own (send it again; drop the old one on the laptop).
+  its own (send it again; drop the old one on the laptop). Since
+  2026-12-11 the laptop also remembers nothing for a token revoked this
+  way (`PairingStore.revoke(remember_owner=False)`), so even a copy of
+  that token cannot claim the uploads later.
 - *A phone unpaired on the laptop* notices on its next call (401) and asks
   to be paired again - mid-upload with "This phone was unpaired on the
   laptop. Pair it again - the upload will carry on." It keeps the refused
@@ -204,6 +224,27 @@ either end:
   revoked token itself still opens nothing, a token never issued inherits
   nothing, and pairing still needs a fresh code from the laptop
   (`tests/webapp/test_pairing_review.py`).
+- *The reclaim, as an attacker sees it* (owner-confirmed 2026-12-10,
+  reviewed 2026-12-11). To claim a revoked phone's uploads a device must
+  (1) redeem a live pairing code from the laptop - limited like any other
+  pairing (*Guessing a pairing code*) - and (2) name that phone's old
+  token, a 256-bit secret the laptop never stores (only its SHA-256) and
+  never shows. So a device that never held the token cannot claim them: a
+  token never issued, or one differing in one character, inherits nothing.
+  A wrong, used, expired or rate-limited code does not use the claim up
+  (the code is checked first). The claim is single use - the first pairing
+  that names the token takes the owner id and the entry is removed; a
+  second pairing naming it gets a fresh, empty owner - and the old token
+  stays dead (401 on every route) before and after, also when named as the
+  `Bearer` header of a new pairing. Only a revoke *on the laptop* (the
+  Overview's Unpair, or `DELETE /api/pair` with the token in the body from
+  loopback) is remembered; a phone's own unpair is not. Remembered owners
+  have no time limit; the newest 50 are kept. **What it does not protect
+  against:** a lost phone, revoked on the laptop, still holds its old token
+  in localStorage; whoever has it and also gets a live code from the
+  laptop gets that phone's uploads back with it (its own submissions only,
+  which a paired token's wider reach - above - already exceeds). Tested in
+  `tests/webapp/test_pairing_review.py` (12 tests).
 
 **Guessing a pairing code.** The dev server is threaded (`Flask.run()` has
 defaulted to `threaded=True` since Flask 1.0, and `webapp/app.py` does not
@@ -315,7 +356,35 @@ Retries from the phone cannot create a second match or reset a review:
   (`src/swingvision_import/review.py`) reuses `<date>_<opponent>.json`
   only for a re-staging of the *same exports*; a different match against
   the same opponent on the same day gets a suffix
-  (`<date>_<opponent>_2.json`) instead of replacing the first.
+  (`<date>_<opponent>_2.json`) instead of replacing the first. A video is
+  identified the same way, by its file name (the tracker's staged record
+  names the video it read).
+- **A tracking job's name is reserved** (owner's decision, 2026-12-10). A
+  job is keyed on the staged name its match will have, from the moment it
+  is registered - the dashboard's track form, or a phone's video-only
+  `/complete` - until the tracker stages it hours later.
+  `allocate_pending_name` reads the job records in
+  `<pending_dir>/tracking_work/*.job.json` (`review.reserved_by_tracking_job`)
+  and skips a name held by a job for a different video, so an export
+  imported for the same date and opponent meanwhile, or another video's
+  job, gets the next suffix, and the tracker, which allocates its own name
+  only when it stages, lands on the name its job reserved. Nothing new is
+  stored: the reservation is read from the job records the web app already
+  keeps, so it survives a restart, and dismissing a job releases the name.
+  A job record that cannot be read, or names no video, reserves nothing
+  (taken rather than orphaned, like an unreadable staged file).
+- **A second match that day is a distinct match.** Two different videos
+  against one opponent on one day - from the track form, the phone, or
+  both - are two matches, each with its own staged name and its own media
+  folder (`media/<staged stem>/`). What is still refused: the track form
+  over a video *waiting from the phone* (same file name; its copy is
+  verified against the phone's SHA-256 and its journal kept with the job),
+  any second registration of a video whose job is running or staged, a
+  phone registering the same video twice, and a second run while any run
+  goes (one at a time). Sending the identical job again (same file name,
+  date and opponent) never makes a `_2`: running or waiting it is refused,
+  staged it points at the review, and stopped (failed or interrupted) the
+  form runs the same job again from its checkpoints.
 - **A match under review.** Re-staging the same exports lands on its own
   file, so `SwingVisionImportPipeline.guard_overwrite`
   (`src/swingvision_import/pipeline.py`, called from `_stage_match` in
@@ -609,15 +678,18 @@ The match-day rehearsal found the phone could not send a match without an export
 - **Complete** (`_complete_submission`): no export and exactly one video -> the
   tracker's answers are validated, the file verified as for any upload, then
   `_register_tracking(..., start_now=False, prepared_by="phone")` - the function
-  behind `POST /api/track` - saves the video to `data/media/<date>_<opponent>/`
-  (the copy re-read and matched to the phone's SHA-256 by `VerifiedUpload`), and
+  behind `POST /api/track` - saves the video to `data/media/<staged stem>/`
+  (`<date>_<opponent>/` for the day's first match against that opponent,
+  `<date>_<opponent>_2/` for a second; the copy re-read and matched to the phone's SHA-256 by `VerifiedUpload`), and
   `TrackingJobs.prepare` writes a job record in state **`ready`**. An upload manifest
   is written as for an export. The submission is marked `staged` (its chunks are
   deleted only after that), with `json_filename` naming the file the tracker will stage, and the
   answer carries `tracking: {json_filename, state, video, loaded_match_id}`; a
   repeated `/complete` reports the job's *current* state. Two videos and no export:
   409. Missing answers: 400 with the sentence. The same video already registered or
-  staged: 409. The laptop inbox's *Stage now* (here *Send to tracking*) is the same
+  staged: 409. A *different* video against the same opponent that day is a
+  distinct match under the next suffixed name, even while the first waits
+  (*Idempotency*, above). The laptop inbox's *Stage now* (here *Send to tracking*) is the same
   function. **All or nothing** (`_undo_tracking_registration`): if anything fails
   once the job is prepared - the manifest write on a full disk, a staged copy that
   no longer verifies, marking the submission staged - the job and the copy this
@@ -636,7 +708,9 @@ The match-day rehearsal found the phone could not send a match without an export
   (so a later Resume runs with the same settings) and launches. Start refuses a job
   already started ("This match has already been started - resume it instead if it
   stopped."), and refuses while another match is being tracked. Resume refuses a
-  job never started ("use Start"); Dismiss removes a waiting job (the video stays).
+  job never started ("use Start"); Dismiss removes a waiting job (the video stays,
+  and the job's reserved staged name is released). Resume and Dismiss are
+  loopback only too, as is the dashboard's track form (403 to a paired phone).
   **One Start is one run:** every state change of a job (start, prepare, Start,
   Resume, Dismiss) runs under one lock in the web app (`_one_change_at_a_time`,
   `webapp/tracking_jobs.py`), so two presses at once - two dashboard windows -
@@ -644,18 +718,23 @@ The match-day rehearsal found the phone could not send a match without an export
   through `review.retry_while_busy`, so a record a status poll holds open for a
   moment is neither read as missing nor left saying "ready" with a run going.
 - **The dashboard's track form does not overwrite a video waiting from the phone.**
-  `POST /api/track` for a match whose job is `ready` answers 409 "This video is
+  `POST /api/track` for the same video (same file name, date and opponent) whose
+  job is `ready` answers 409 "This video is
   already waiting to be tracked on the laptop - press Start tracking on its card
   under Tracking on the Overview." (`_register_tracking`, `webapp/api.py`), so the
   phone's SHA-256-checked copy, its pros/cons/notes and `prepared_by` are kept.
   `POST /api/track` also claims the match's staging target (`_claim_target`)
   before saving anything, like a phone's `/complete`, so two registrations of one
   match never save over or delete each other's video; the second gets 409
-  `"staging": "in_progress"`.
+  `"staging": "in_progress"` (also a different match against that opponent that
+  day sent at the very same moment: it is only asked to try again a moment later).
+  A different video against the same opponent that day is **not** refused (owner's
+  decision, 2026-12-10, reversing the 2026-12-10 cross-review's refusal): it is
+  registered as its own match under the next suffixed name, in its own folder.
 - **Unchanged:** the pairing limits, per-phone submission ownership (a phone cannot
   reach another phone's submission on any route) and the integrity checks all apply
-  to this path as before; the new `start` route is outside `/api/submissions` and
-  is laptop-only anyway.
+  to this path as before; the `start`, `resume` and dismiss routes and the track
+  form are outside `/api/submissions` and laptop-only anyway.
 - **Pros, cons and notes are carried, beside the tracker, not through it.** The
   tracking CLI has no options for them, so `_parse_track_fields` returns them as
   `journal` (blank fields dropped) and `TrackingJobs.prepare`/`start` keep them in
@@ -672,8 +751,13 @@ The match-day rehearsal found the phone could not send a match without an export
   the same way. The phone's upload note says they are kept and added when tracking
   stages the match.
 
-Tests: `tests/webapp/test_video_only.py` (29; the last 2, of 2026-12-10, cover the
-all-or-nothing registration). The first 19 were each shown failing
+Tests: `tests/webapp/test_video_only.py` (35: 29 of 2026-12-09/10, the last 2 of
+those covering the all-or-nothing registration; 3 of the 2026-12-10 cross-review,
+whose journal test was reworked on 2026-12-11 into "an import that day takes the
+next suffix"; and 3 new on 2026-12-11 - the journal guard for a match holding the
+name anyway, a second phone video that day is a distinct match, and the phone
+cannot resume or dismiss) and `tests/webapp/test_tracking.py` (distinct
+matches from the form, reservation across a restart, laptop-only routes). The first 19 were each shown failing
 on the code before the video-only change (17 failed, the 2 that passed check what
 already held: the default detector passes no option, an export upload is
 unaffected). The 8 journal tests came after: on the code before the carry, 6 failed
@@ -774,7 +858,9 @@ running server or a real phone.
   `_claim_target` (inside `create_api_blueprint`, `webapp/api.py`) keys the
   claim on `match_slug`, the prefix every `data/uploads/` and `data/media/`
   file of that match shares. Since 2026-12-10 the dashboard's track form
-  (`POST /api/track`) claims it too. The reply is the same 409 with
+  (`POST /api/track`) claims it too. The claim only serialises the writes;
+  which staged name each match gets is decided afterwards by
+  `allocate_pending_name`, which skips names a tracking job has reserved. The reply is the same 409 with
   `"staging": "in_progress"` (`_staging_in_progress_response`); nothing is
   marked failed, so the phone's `completeWhenFree` simply asks again.
 - **A file error names no path.** When staging fails with an operating

@@ -6,12 +6,14 @@ from pathlib import Path
 
 import pytest
 
+from stats.scoring import DECIDED_LOST_NOTE, DECIDED_WON_NOTE
 from swingvision_import import games_review as gr
+from swingvision_import import review
 from swingvision_import.db import get_connection
 from swingvision_import.load import UnresolvedGamesError, finalize_and_load
 from swingvision_import.raw import RawShotRow
 from swingvision_import.reconstruct import ReconstructedPoint, assign_boundaries_by_server
-from swingvision_import.records import MatchRecord, SetRecord
+from swingvision_import.records import MatchRecord, PointRecord, SetRecord
 from swingvision_import.review import load_pending, retally_sets, save_pending
 from tracking.rules import parse_score
 
@@ -58,18 +60,20 @@ def _six_two() -> list:
     return games
 
 
-def test_applies_only_to_a_reconstruction():
+def test_applies_to_a_reconstruction_and_a_tracked_match_not_a_direct_parse():
     record = _record([_game(True, HOLD)])
-    assert gr.applies(record)
+    assert gr.applies(record) and not gr.is_tracked(record)
     record.tracking = {"source": "tracker"}
-    assert not gr.applies(record)
+    assert gr.applies(record) and gr.is_tracked(record)
     plain = MatchRecord(date="d", opponent="o", result="W", sets=[SetRecord(1, 0, 0, False, [])])
     assert not gr.applies(plain)
     assert gr.unresolved(plain) == []
     assert gr.summary_notes(plain) == []
     assert gr.payload(plain)["applies"] is False
     assert gr.rebuild(plain) is plain
-    with pytest.raises(gr.GamesReviewError, match="applies only"):
+    with pytest.raises(
+        gr.GamesReviewError, match="Shots import or a tracked match"
+    ):
         gr.apply_action(plain, {"action": "undo", "decision": 1})
 
 
@@ -386,8 +390,14 @@ def test_a_match_tiebreak_is_one_game_played_to_ten():
     # Serve alternates on from set 1 (which ended on the guest's serve).
     second = [_game(i % 2 == 0, HOLD if i in (1, 3) else LOSE) for i in range(8)]
     decider = [
-        [(True, True)] + [(False, True)] * 2 + [(True, True)] * 2 + [(False, True)] * 2
-        + [(True, False)] * 2 + [(False, True)] * 2 + [(True, False)] + [(True, True)]
+        [(True, True)]
+        + [(False, True)] * 2
+        + [(True, True)] * 2
+        + [(False, True)] * 2
+        + [(True, False)] * 2
+        + [(False, True)] * 2
+        + [(True, False)]
+        + [(True, True)]
     ]
     record = _record(_six_two() + second + decider, target)
     # The tiebreak's lone first point, served between two of the guest's
@@ -428,8 +438,7 @@ def _stopped_in_set_two() -> list:
     fragment is the guest's service game, its points numbered 53 and 54.
     """
     set_one = [
-        _game(index % 2 == 0, HOLD if index % 2 == 0 or index == 9 else LOSE)
-        for index in range(10)
+        _game(index % 2 == 0, HOLD if index % 2 == 0 or index == 9 else LOSE) for index in range(10)
     ]
     set_two = [_game(True, HOLD), _game(False, LOSE), _game(True, HOLD)]
     fragment = _game(False, [True, False])
@@ -496,9 +505,7 @@ def test_no_score_and_a_blank_sets_sheet_invent_no_set_discrepancy():
     # Sets are cut by the rules: 6-4 ends set 1; the rest is set 2.
     assert [len(s.games) for s in view.sets] == [10, 4]
     assert [s.target for s in view.sets] == [None, None]
-    assert [(d["kind"], d["id"]) for d in view.discrepancies] == [
-        (gr.UNFINISHED_GAME, "game:53")
-    ]
+    assert [(d["kind"], d["id"]) for d in view.discrepancies] == [(gr.UNFINISHED_GAME, "game:53")]
     assert "against" not in gr.summary_notes(record)[0]
     gr.apply_action(record, {"action": "game_won", "point": 53, "winner": "none"})
     assert gr.unresolved(record) == []
@@ -610,3 +617,234 @@ def test_an_entered_tiebreak_score_marks_the_thirteenth_game_on_rebuild():
     assert marked == {13}
     assert len([p for p in first.points if p.is_tiebreak_game]) == 12
     assert not any(p.is_tiebreak_game for p in second.points)
+
+
+def test_a_point_marked_not_played_needs_no_winner():
+    """Marked as not played, a flagged point no longer holds finalize back."""
+    from swingvision_import.review import unresolved_flags
+
+    games = _six_two()
+    games[0] = _game(True, [True, True, True, True, True])  # a stray fifth point
+    record = _record(games, gr.build_target([(6, 2)]))
+    stray = next(p for s in record.sets for p in s.points if p.source_point_number == 5)
+    stray.needs_review = True
+    stray.point_won = None
+    stray.point_end_type = None
+    assert len(unresolved_flags(record)) == 1
+    assert gr.not_played_points(record) == frozenset()
+
+    decision = gr.apply_action(record, {"action": "not_played", "point": 5})
+    assert gr.not_played_points(record) == frozenset({5})
+    assert unresolved_flags(record) == [] and gr.unresolved(record) == []
+
+    # Undone, the point is back in the review queue exactly as it was.
+    gr.apply_action(record, {"action": "undo", "decision": decision["id"]})
+    assert len(unresolved_flags(record)) == 1 and stray.needs_review
+
+    # A record this review does not apply to has no such mark.
+    record.tracking = {"source": "tracker"}
+    assert gr.not_played_points(record) == frozenset()
+
+
+def test_a_match_with_a_point_not_played_finalizes_without_it(tmp_path):
+    games = _six_two()
+    games[0] = _game(True, [True, True, True, True, True])
+    record = _record(games, gr.build_target([(6, 2)]))
+    stray = next(p for s in record.sets for p in s.points if p.source_point_number == 5)
+    stray.needs_review = True
+    gr.apply_action(record, {"action": "not_played", "point": 5})
+    conn = get_connection(tmp_path / "m.db", _SCHEMA)
+    match_id = finalize_and_load(conn, record)
+    counted = conn.execute(
+        'SELECT COUNT(*) FROM point p JOIN "set" s ON p.set_id = s.set_id WHERE s.match_id = ?',
+        (match_id,),
+    ).fetchone()[0]
+    assert counted == 32
+
+
+# --- Tracked matches (owner's decision 2026-12-10: one game-winner rule) ------
+
+
+def _tracked(sets, entered=None, scoring=None, reviewed=True) -> MatchRecord:
+    """A match staged as the tracker stages one: sets and games already cut.
+
+    Args:
+        sets: Per set, its games as (host serves, [point winners], tiebreak).
+        entered: (host, guest) games per set entered at staging, or None.
+        scoring: The tracker's stated format block.
+        reviewed: Whether every point has been confirmed.
+    """
+    staged = []
+    number = 0
+    for set_number, games in enumerate(sets, start=1):
+        points = []
+        for game_number, (serving, wins, tiebreak) in enumerate(games, start=1):
+            for point_number, won in enumerate(wins, start=1):
+                number += 2  # attempt numbers skip, as folded faults make them
+                end = None if won is None else ("winner" if won else "unforced_error")
+                points.append(
+                    PointRecord(
+                        game_number,
+                        point_number,
+                        serving,
+                        won,
+                        end,
+                        is_tiebreak_game=tiebreak,
+                        needs_review=not reviewed,
+                        source_point_number=number,
+                    )
+                )
+        staged.append(SetRecord(set_number, 0, 0, False, points))
+    described = [
+        {"set_number": n, "games_won": won, "games_lost": lost, "source": "entered"}
+        for n, (won, lost) in enumerate(entered or [], start=1)
+    ] or [{"set_number": n, "source": "known_winners"} for n in range(1, len(sets) + 1)]
+    return MatchRecord(
+        date="2026-08-21",
+        opponent="Opponent",
+        result="W",
+        sets=staged,
+        tracking={"score": {"sets": described}, "scoring": scoring or {}},
+    )
+
+
+def _tracked_six_two(**kwargs):
+    games = [(i % 2 == 0, HOLD if i not in (1, 3) else LOSE, False) for i in range(8)]
+    return _tracked([games], **kwargs)
+
+
+def test_a_tracked_match_is_checked_against_the_score_entered_at_staging():
+    record = _tracked_six_two(entered=[(6, 2)])
+    view = gr.view(record)
+    assert view.target == {
+        "source": "entered",
+        "sets": [{"set_number": 1, "games_won": 6, "games_lost": 2}],
+    }
+    assert view.discrepancies == [] and gr.unresolved(record) == []
+    # Without an entered score there is nothing to check the sets against.
+    assert gr.view(_tracked_six_two()).target is None
+    partial = _tracked_six_two(entered=[(6, 2)])
+    partial.tracking["score"]["sets"].append({"source": "known_winners"})
+    assert gr.view(partial).target is None
+
+
+def test_confirmed_points_that_do_not_add_up_to_the_entered_score_are_named():
+    record = _tracked_six_two(entered=[(5, 3)])
+    [item] = gr.view(record).discrepancies
+    assert item["kind"] == gr.SET_SCORE
+    assert item["message"].startswith("Set 1 counts 6-2 from its games")
+    assert "the score you entered says 5-3" in item["message"]
+    connection_error = gr.unresolved(record)
+    assert connection_error == [item["message"]]
+
+
+def test_a_tracked_match_keeps_the_trackers_sets_and_lists_a_set_never_reached():
+    first = [(i % 2 == 0, HOLD, False) for i in range(6)]
+    second = [(True, HOLD, False), (False, LOSE, False)]
+    record = _tracked([first, second], entered=[(6, 0), (1, 1), (6, 4)])
+    view = gr.view(record)
+    assert [len(one.games) for one in view.sets] == [6, 2, 0]
+    kinds = [(i["kind"], i["set_number"]) for i in view.discrepancies]
+    # Set 2's tally fits; set 3 was never reached; no "games beyond".
+    assert kinds == [(gr.SET_SCORE, 3)]
+    gr.apply_action(record, {"action": "split", "before": 4})
+    # A split adds a game to set 1 (its first point's set), never to set 2.
+    assert [len(one.games) for one in gr.view(record).sets] == [7, 2, 0]
+
+
+def test_a_game_waiting_on_point_winners_is_not_counted_twice():
+    games = [(i % 2 == 0, HOLD if i not in (1, 3) else LOSE, False) for i in range(8)]
+    games[0] = (True, [True, None, True, None], False)
+    record = _tracked([games], entered=[(6, 2)], reviewed=False)
+    view = gr.view(record)
+    [item] = view.discrepancies
+    assert item["kind"] == gr.UNFINISHED_GAME and item["waiting_on_points"] == 2
+    # Point review lists the two points; the games gate leaves the game to it.
+    assert gr.unresolved(record) == []
+    assert len(review.unresolved_flags(record)) == 32
+    body = gr.payload(record)
+    assert (body["open"], body["waiting"], body["tracked"]) == (0, 1, True)
+    # No deadlock: once the points have winners the game is judged again.
+    for point in record.sets[0].points:
+        if point.point_won is None:
+            point.point_won, point.point_end_type = True, "winner"
+        point.needs_review = False
+    assert review.unresolved_flags(record) == [] and gr.unresolved(record) == []
+
+
+def test_a_decision_cannot_contradict_what_a_games_points_give():
+    record = _tracked_six_two(entered=[(6, 2)])
+    with pytest.raises(gr.GamesReviewError, match="points already finish it"):
+        gr.apply_action(record, {"action": "game_won", "point": 2, "winner": "guest"})
+    # Agreeing with the points settles a game served by both players.
+    record.sets[0].points[1].is_serving = False
+    assert [i["kind"] for i in gr.view(record).discrepancies] == [gr.MIXED_SERVER]
+    gr.apply_action(record, {"action": "game_won", "point": 2, "winner": "host"})
+    assert gr.unresolved(record) == []
+
+
+def test_a_tracked_match_tiebreak_is_played_to_the_stated_points():
+    sets = [
+        [(i % 2 == 0, HOLD if i % 2 == 0 else LOSE, False) for i in range(6)],
+        [(i % 2 == 0, LOSE if i % 2 == 0 else HOLD, False) for i in range(6)],
+        [(True, [True] * 7, True)],
+    ]
+    record = _tracked(sets, scoring={"match_tiebreak_points": 10})
+    super_tiebreak = gr.view(record).sets[2].games[0]
+    assert super_tiebreak.first_to == 10 and super_tiebreak.winner is None
+    record.sets[2].points.extend(
+        PointRecord(1, n, True, True, "winner", is_tiebreak_game=True, source_point_number=900 + n)
+        for n in (8, 9, 10)
+    )
+    assert gr.view(record).sets[2].games[0].winner == gr.HOST
+
+
+def test_a_decided_tracked_game_reaches_sql_and_counts_for_hold_and_break(tmp_path):
+    from stats.queries import match_stats
+
+    games = [(i % 2 == 0, HOLD if i not in (1, 3) else LOSE, False) for i in range(8)]
+    games[0] = (True, [True, True, False], False)  # a point missing from the recording
+    record = _tracked([games], entered=[(6, 2)])
+    connection = get_connection(tmp_path / "db.sqlite", _SCHEMA)
+    with pytest.raises(UnresolvedGamesError, match="Set 1 game 1"):
+        finalize_and_load(connection, record)
+    gr.apply_action(record, {"action": "game_won", "point": 2, "winner": "host"})
+    record.sets[0].points[0].notes = f"{DECIDED_LOST_NOTE}\nseen from the far end"
+    match_id = finalize_and_load(connection, record)
+    rows = connection.execute(
+        'SELECT games_won, games_lost FROM "set" WHERE match_id = ?', (match_id,)
+    ).fetchall()
+    notes = [
+        row[0]
+        for row in connection.execute(
+            "SELECT notes FROM point WHERE game_number = 1 ORDER BY point_number"
+        )
+    ]
+    assert rows == [(6, 2)]
+    # The decision sits on the game's last point; a stale line elsewhere goes.
+    assert notes == ["seen from the far end", None, DECIDED_WON_NOTE]
+    serving = match_stats(connection, match_id).serving
+    connection.close()
+    assert (serving.service_games_won, serving.service_games_total) == (4, 4)
+    assert serving.service_games_incomplete == 0
+
+
+def test_a_tracked_point_marked_not_played_leaves_point_review_and_corrections_still_work():
+    from swingvision_import import corrections
+    from tests.swingvision_import.tracked_match import tracked_record
+
+    record = tracked_record(calls="unknown")
+    numbers = [p.source_point_number for s in record.sets for p in s.points]
+    assert gr.applies(record) and len(review.unresolved_flags(record)) == len(numbers)
+    gr.apply_action(record, {"action": "not_played", "point": numbers[-1]})
+    assert gr.not_played_points(record) == {numbers[-1]}
+    assert len(review.unresolved_flags(record)) == len(numbers) - 1
+    result = corrections.correct_shots(
+        record,
+        numbers[-1],
+        [{"op": "edit", "shot": f"p{numbers[-1]}s1", "values": {"stroke": "Serve"}}],
+        by="Reviewer",
+    )
+    assert result.point.source_point_number == numbers[-1]
+    assert gr.not_played_points(record) == {numbers[-1]}
+    assert len(review.unresolved_flags(record)) == len(numbers) - 1

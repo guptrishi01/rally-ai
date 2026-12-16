@@ -855,3 +855,83 @@ def test_a_missing_tiebreak_is_reported_once_however_many_strays_follow():
     structure = rules.build_structure(played, entered=rules.parse_score("7-6(5)"))
     kinds = [f.kind for f in structure.findings]
     assert kinds.count(rules.NOT_A_TIEBREAK) == 1
+
+
+# --------------------------------------------------------------------------
+# A recording that begins part-way through a set, with no score entered
+# --------------------------------------------------------------------------
+
+
+def test_a_tiebreak_after_the_first_recorded_game_is_read_when_its_rotation_fits():
+    # 2026-08-18 part 2: one game, then the set-1 tiebreak (eleven points,
+    # ends changing after the sixth), then set 2.
+    played = points(
+        ("A", 4), *_tiebreak_as_tracked("B", "far", length=11), ("A", 4, "far"), ("B", 4, "near")
+    )
+    structure = rules.build_structure(played)
+    tiebreak = structure.games[1]
+    assert tiebreak.tiebreak and len(tiebreak.keys) == 11 and tiebreak.trusted
+    assert (tiebreak.server, tiebreak.end) == ("B", "far")
+    assert [(s.first, s.stop, s.complete) for s in structure.sets] == [
+        (0, 2, True), (2, 4, False)
+    ]
+    assert not structure.dropped and not structure.servers
+    text = next(f.text for f in structure.findings if f.kind == rules.OPENING_TIEBREAK)
+    assert text.startswith("UNDETERMINED - how set 1 began: no score was entered")
+    assert "1 game(s) of the set were recorded before it" in text
+    assert text.endswith("What would resolve it: entering the final score.")
+
+
+def test_a_recording_that_begins_inside_a_tiebreak_says_which_point_it_begins_at():
+    played = points(*_tiebreak_as_tracked("A", "near", length=11, missed=(1, 2)), ("B", 4))
+    structure = rules.build_structure(played)
+    tiebreak = structure.games[0]
+    assert tiebreak.tiebreak and len(tiebreak.keys) == 9
+    assert (tiebreak.server, tiebreak.end) == ("A", "near")  # point 1's, worked out
+    assert not tiebreak.trusted and tiebreak.problem == "points 1-2 before the recording"
+    text = next(f.text for f in structure.findings if f.kind == rules.OPENING_TIEBREAK)
+    assert "its first recorded point is its point 3, and points 1-2 were not recorded" in text
+
+
+def test_one_misread_point_leaves_ordinary_games_and_says_what_to_watch():
+    runs = _tiebreak_as_tracked("B", "far", length=11)
+    runs[3] = ("A", ["ad"], "near")  # point 4 read as the near player's (a walk-in taken for it)
+    played = points(("A", 4), *runs)
+    structure = rules.build_structure(played)
+    assert not any(game.tiebreak for game in structure.games)
+    odd = played[4 + 3]
+    found = [f for f in structure.findings if f.kind == rules.OPENING_TIEBREAK]
+    assert len(found) == 1
+    assert found[0].text.startswith(
+        f"UNDETERMINED - whether a tiebreak began at {played[4].start:.0f}s"
+    )
+    assert f"the point at {odd.start:.0f}s is not - it was read as served by player A" in (
+        found[0].text
+    )
+    # The same points with the score entered are not probed at all.
+    entered = rules.parse_score("7-6, 6-4")
+    scored = rules.build_structure(played, entered=entered)
+    assert not any(f.kind == rules.OPENING_TIEBREAK for f in scored.findings)
+
+
+def test_a_point_with_no_server_or_side_keeps_the_opening_probe_from_fitting():
+    runs = _tiebreak_as_tracked("B", "far", length=11)
+    runs[3] = (None, ["ad"], "near")
+    played = points(("A", 4), *runs)
+    text = next(
+        f.text for f in rules.build_structure(played).findings
+        if f.kind == rules.OPENING_TIEBREAK
+    )
+    assert "it was read as served with no server from the near end" in text
+    sideless = points(("A", [None, "ad", "deuce", "ad"]), ("B", 4))
+    assert not any(
+        f.kind == rules.OPENING_TIEBREAK for f in rules.build_structure(sideless).findings
+    )
+
+
+def test_ordinary_games_with_no_score_are_read_as_before():
+    played = points(*twelve_games(), *TIEBREAK_OF_NINE, ("A", 4))
+    structure = rules.build_structure(played)
+    assert [game.tiebreak for game in structure.games].count(True) == 1
+    assert structure.games[12].tiebreak
+    assert not any(f.kind == rules.OPENING_TIEBREAK for f in structure.findings)

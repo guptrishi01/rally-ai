@@ -12,6 +12,7 @@ from collections.abc import Callable
 from pathlib import Path, PurePath
 from typing import TypeVar
 
+from . import games_review
 from .records import LOSING_END_TYPES, VALID_END_TYPES, WINNING_END_TYPES, MatchRecord
 
 # Characters invalid in Windows filenames (a superset of what's invalid on
@@ -110,6 +111,14 @@ def allocate_pending_name(record: MatchRecord, pending_dir: Path) -> str:
     An interrupted recording is not this case at all: its parts arrive
     together and ingest_multi_part merges them into one record.
 
+    A name not staged yet can still be taken: a web app tracking job is
+    keyed on the name its match will stage as, from the moment it is
+    registered until the tracker stages it hours later
+    (`reserved_by_tracking_job`). Any other match - an export imported in
+    the meantime, or another video's job - gets the next suffix, and the
+    tracker itself, which allocates its name only when it stages, lands on
+    the name its job reserved.
+
     Args:
         record: The match being staged.
         pending_dir: Where staged matches live.
@@ -126,6 +135,9 @@ def allocate_pending_name(record: MatchRecord, pending_dir: Path) -> str:
         candidate = f"{stem}.json" if suffix == 1 else f"{stem}_{suffix}.json"
         path = pending_dir / candidate
         if not path.exists():
+            if reserved_by_tracking_job(pending_dir, candidate, names):
+                suffix += 1
+                continue
             return candidate
         try:
             existing = load_pending(path)
@@ -135,6 +147,46 @@ def allocate_pending_name(record: MatchRecord, pending_dir: Path) -> str:
         if names and _source_names(existing) == names:
             return candidate
         suffix += 1
+
+
+# Where the web app keeps its tracking job records, inside pending_dir
+# (webapp/tracking_jobs.py, `TrackingJobs.work_dir`; a test holds the two
+# together). The tracker's progress files and checkpoints share it.
+TRACKING_WORK_DIR = "tracking_work"
+
+
+def reserved_by_tracking_job(pending_dir: Path, candidate: str, names: set[str]) -> bool:
+    """Whether a not-yet-staged name is held by another match's tracking job.
+
+    A web app tracking job's record (`<pending_dir>/tracking_work/<stem>
+    .job.json`) is written when the job is registered - the dashboard's
+    track form or a phone's video-only upload - and names the video it will
+    track. Until the tracker stages that video, the name is the job's: an
+    export imported for the same date and opponent, or another video's job,
+    must not take it. Derived from the records on disk, so it holds across
+    a server restart, and released when the job is dismissed.
+
+    Args:
+        pending_dir: Where staged matches live.
+        candidate: The pending filename being considered (not on disk).
+        names: The source basenames of the match asking (`_source_names`).
+
+    Returns:
+        True when a job record holds this name for a different source -
+        the asking match is not that job's own video. False when there is
+        no record, it names this very video (the tracker staging its own
+        job), or it cannot be read (taken rather than orphan the name, as
+        an unreadable staged file is).
+    """
+    job = pending_dir / TRACKING_WORK_DIR / f"{PurePath(candidate).stem}.job.json"
+    try:
+        record = json.loads(retry_while_busy(lambda: job.read_text(encoding="utf-8")))
+    except (OSError, ValueError):
+        return False
+    video = record.get("video") if isinstance(record, dict) else None
+    if not isinstance(video, str) or not video:
+        return False
+    return names != {PurePath(video).name}
 
 
 def _fields_in_place(value: object) -> dict:
@@ -540,11 +592,16 @@ def unresolved_flags(record: MatchRecord) -> list[str]:
         per point with no winner or no ending type at all (a tracked
         point the tracker could not call), whatever its flag says: such
         a point cannot reach SQL until a person has chosen. Empty if the
-        record is fully resolved and safe to finalize into SQL.
+        record is fully resolved and safe to finalize into SQL. A point
+        the reviewer marked as not played (Games & sets) is not listed:
+        it is left out of the match, so there is no winner to choose.
     """
     flags = []
+    set_aside = games_review.not_played_points(record)
     for set_record in record.sets:
         for point in set_record.points:
+            if point.source_point_number in set_aside:
+                continue
             unknown = point.point_won is None or point.point_end_type is None
             if not point.needs_review and not unknown:
                 continue
@@ -571,105 +628,23 @@ def retally_sets(record: MatchRecord) -> MatchRecord:
     Review settles who won each point, but games, sets and the set rows
     were first built from the guesses. Left alone, SQL would keep set rows
     and game numbers that contradict the reviewed points (every point
-    confirmed lost, set row 6-0 won). So at finalize:
-
-    - A SwingVision Shots reconstruction (every point traceable to its
-      shots, no tracking block) keeps its games from the changes of
-      server, with the reviewer's "Games & sets" decisions applied
-      (`games_review.rebuild`): each game goes to its reviewed winner or
-      the reviewer's decision, game and point numbers, tiebreak marks and
-      every set row follow, and points marked not played are left out.
-    - A tracked match keeps its games (they come from the serving
-      pattern, not from winners); a set whose tally the user entered is
-      left as entered, and any other set is counted again from its games
-      (`_retally_tracked`): every game but the match's very last goes to
-      whoever won more of its points, the last point deciding a tie, even
-      if its points do not finish it by the rules; only the last game of
-      the last set counts just when its points finish it by the rules, and
-      otherwise counts for nobody.
-    - A direct (Pro) parse is returned untouched.
+    confirmed lost, set row 6-0 won). So at finalize, a SwingVision Shots
+    reconstruction and a tracked match alike keep their games (from the
+    changes of server, or the tracker's serving pattern; a tracked match
+    also keeps its sets) with the reviewer's "Games & sets" decisions
+    applied (`games_review.rebuild`). One rule names each game's winner:
+    what its points give when they finish it by the rules, otherwise the
+    reviewer's explicit decision (stored as a line on its last point's
+    notes, so stats and the raw export read the same winner). Game and
+    point numbers, tiebreak marks and every set row follow, and points
+    marked not played are left out. A direct (Pro) parse is returned
+    untouched.
 
     Args:
-        record: The match, every point's winner known.
+        record: The match, every point's winner known and every games
+            discrepancy resolved (the finalize gates).
 
     Returns:
         The same record, updated in place.
     """
-    if record.tracking is not None:
-        return _retally_tracked(record)
-    # Imported here: games_review is only needed for a reconstruction.
-    from . import games_review
-
     return games_review.rebuild(record)
-
-
-def _finished_game_winner(points: list, ad_scoring: bool) -> bool | None:
-    """Who won a game, if its points make a finished game by the rules.
-
-    Args:
-        points: The game's points in order.
-        ad_scoring: Advantage (two clear) or no-ad scoring.
-
-    Returns:
-        True/False for the tracked player winning/losing it; None if the
-        game is unfinished, or runs on past its end.
-    """
-    tiebreak = bool(points) and all(point.is_tiebreak_game for point in points)
-    target = 7 if tiebreak else 4
-    mine = theirs = 0
-    for index, point in enumerate(points):
-        if point.point_won:
-            mine += 1
-        else:
-            theirs += 1
-        if max(mine, theirs) >= target and (
-            abs(mine - theirs) >= 2 or (not ad_scoring and not tiebreak)
-        ):
-            return mine > theirs if index == len(points) - 1 else None
-    return None
-
-
-def _retally_tracked(record: MatchRecord) -> MatchRecord:
-    """Counts a tracked match's set tallies again from its games.
-
-    A tracked game is bounded by the serving pattern, so a game followed by
-    another one did end, even if the tracker missed some of its points: it
-    goes to whoever won more of its points, the last point deciding a tie.
-    Only the very last game of the match can have been cut off by the end
-    of the recording, so it counts only if its points finish it by the
-    rules.
-
-    Args:
-        record: A tracker-staged record, every point's winner known.
-
-    Returns:
-        The same record, its non-entered set tallies recounted in place.
-    """
-    described = ((record.tracking or {}).get("score") or {}).get("sets") or []
-    stated = ((record.tracking or {}).get("scoring") or {}).get("ad_scoring", True)
-    ad_scoring = bool(record.ad_scoring) and bool(stated)
-    for index, set_record in enumerate(record.sets):
-        # Every set is considered, not only those the score block lists: a
-        # shorter block used to leave the later sets' tallies untouched.
-        how = described[index] if index < len(described) else {}
-        if how.get("source") == "entered":
-            continue
-        games: dict[int, list] = {}
-        for point in set_record.points:
-            games.setdefault(point.game_number, []).append(point)
-        last_set = index == len(record.sets) - 1
-        won = lost = 0
-        ordered = list(games.values())
-        for position, game_points in enumerate(ordered):
-            if last_set and position == len(ordered) - 1:
-                winner = _finished_game_winner(game_points, ad_scoring)
-            else:
-                mine = sum(bool(point.point_won) for point in game_points)
-                theirs = len(game_points) - mine
-                winner = mine > theirs or (mine == theirs and bool(game_points[-1].point_won))
-            if winner is True:
-                won += 1
-            elif winner is False:
-                lost += 1
-        set_record.games_won, set_record.games_lost = won, lost
-    return record

@@ -129,6 +129,8 @@ Run these over every recording in the new training set:
 ```
 python scripts/measure_conditions.py sample <video> samples.jsonl --calibration cal.json \
     --start 0 --end 1500 --every 20        # repeat in short ranges
+python scripts/measure_conditions.py crispness <video> samples.jsonl \
+    --start 0 --end 5740 --bursts 96       # motion smear; without it no crispness spread
 python scripts/measure_conditions.py build samples.jsonl <video> \
     --detector ball-heatmap-v1 --tracking-baseline baseline.json
 ```
@@ -324,8 +326,27 @@ refused for training.
 2026-08-21 match before the stroke script had a split guard, and 2026-08-21 is a test
 recording. The pinned file is unchanged; the script now refuses 2026-08-21, so the
 model cannot be refitted on it, and any stroke agreement measured on 2026-08-21 with
-that model is agreement on its own training match, not a held-out figure. Retraining
-it on a train recording is an open decision for the owner.
+that model is agreement on its own training match, not a held-out figure.
+
+**Retrained 2026-12-11: `stroke-logreg-v2` is the default.** Fitted on 2026-08-18 part 1
+only (the one train recording; 147 learnable shots: Serve 42, Forehand 61, Backhand 44;
+abstain threshold 0.83 against v1's 0.69), pinned as `tracking.models.STROKE_LOGREG_V2`,
+and named by `StrokeModelConfig.model` and `load_stroke_model`'s default. v1 stays loadable
+by name (`load_stroke_model("stroke-logreg-v1")`); `track_match.py` has no flag for it yet.
+On 2026-08-18 part 2 (test), agreement with the export's Stroke column (a weak reference):
+
+| | v1 | v2 |
+|---|---|---|
+| Forehand/backhand, over the shots named | 133/137 | 99/101 |
+| Forehand/backhand abstained | 6/143 | 42/143 |
+| Forehand/backhand, abstentions counted as misses | 93% | 69% |
+| Hybrid, abstentions counted as misses | 83% | 76% |
+| Points matched one-to-one (re-stage, same code) | 61/69 | 61/69 |
+
+So v2 agrees as well where it names a stroke but refuses about a quarter of them, and the
+reviewer sees more "Unclear". 147 shots do not pin the threshold well: the five blocked
+folds chose 0.69-0.91. Whether to keep v2 as the default, or use the rules classifier with v2
+opt-in, is an open decision for the owner.
 
 ---
 
@@ -858,3 +879,34 @@ onnxruntime and PyTorch keep their worker threads spinning between calls by defa
 Every saved ball candidate (1800 frames, 112 candidates) was identical between the two runs. So spinning off is 13% faster on the clock, uses half the CPU (less heat, which matters under the sustained-load slowdown above), and changes nothing tracked. The overnight runs from 2026-12-02 use it through a launcher outside the repo (`Documents\rally-ai-runs\quiet_threads.py`); making it a tracker setting is speed step S1 in the test plan.
 
 **Calibration at 0 s:** the 2026-12-01 recording's calibration over its first 8 s abstains ("the lines found do not fit a tennis court in any arrangement"), while single frames from the same seconds, and the blend from 10 s, calibrate. The overnight run starts at 10 s (the first shot is at 39.6 s). Why the blend fails there is not yet known; a run that abstains at its start should try a later moment rather than stop (a follow-up).
+
+## 14. ball-heatmap-v3 on human labels (2026-12-11)
+
+`ball-heatmap-v3` was trained on 2026-08-18 part 1 only (7,030 labels, all from the classic
+tracker's confident balls, none human), so 2026-08-21 is a fair test of it. Scored on the
+2026-08-21 blind human labels (the three blocks at 1371-1586, 2828-3200 and 4226-4361 s;
+368 frames with a visible ball, 31 with none), with v2 re-run on the same code. "Found" is
+any ball in the frame; "right place" is within 10 px.
+
+| Detector | Found (of 368) | Right place | Placed more than 10 px off |
+|---|---|---|---|
+| classic | 279 | 236 | 43 |
+| v2 alone | 272 | 271 | 1 |
+| **v2 + classic (default)** | **338** | **313** | 25 |
+| v3 alone | 169 | 169 | 0 |
+| v3 + classic | 298 | 255 | 43 |
+
+Paired on the same design frames (cluster bootstrap, hit within 10 px): v2 + classic beats
+v3 + classic by +0.18 (95% interval +0.11 to +0.27), and v2 alone beats v3 alone by +0.29
+(+0.20 to +0.37). v3 is weakest at the far half (106/232 against v2's 185/232) and on balls
+the tracker had to bridge (7/27 against 21/27); it is never wrong when it answers (0 wrong
+placements). The earlier figures (v2 + classic 335, classic 276, v2 alone 266) came from
+older code. False-ball rates are not reported: 31 no-ball frames, and the scorer needs 50.
+**v2 + classic stays the default.**
+
+The likely reason, read from the training run and not tested: v3 learned only balls classic
+was already sure of, on another court, so the hard far and bridged balls were never taught;
+v2 had 29,181 labels on 2026-08-21 itself. What v3 trains on next is the owner's decision:
+human labels on part 1 aimed at the far end and at frames classic missed (training stays on a
+train recording), or 2026-08-21 minus its labelled stretches (in-domain, like v2, but it then
+no longer tests another court).

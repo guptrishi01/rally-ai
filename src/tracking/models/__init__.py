@@ -49,6 +49,7 @@ __all__ = [
     "POSE_YOLO",
     "REGISTRY",
     "STROKE_LOGREG",
+    "STROKE_LOGREG_V2",
     "BackendMissingError",
     "LoadedModel",
     "TorchScriptHeatmap",
@@ -190,14 +191,29 @@ POSE_YOLO = ModelSpec(
     sha256="869e83fcdffdc7371fa4e34cd8e51c838cc729571d1635e5141e3075e9319dc0",
 )
 
+# stroke-logreg-v1 was trained on 2026-08-21, a TEST recording, before the split
+# guard existed; it is retired as the default and stays loadable by name only.
 STROKE_LOGREG = ModelSpec(
     name="stroke-logreg-v1",
     task="stroke",
     backend="numpy",
     weights="stroke-logreg-v1.json",
-    release="trained on the owner's 2026-08-21 match (scripts/train_stroke_model.py)",
+    release="trained on the owner's 2026-08-21 match, a test recording - retired as the "
+    "default (scripts/train_stroke_model.py)",
     licence="first-party",
     sha256="3ae95859de244c6d5743fe838049c5d2d8c39c23283361cd1f95f2020b0b0347",
+)
+
+# The default: trained on 2026-08-18 part 1 only, the one train recording.
+STROKE_LOGREG_V2 = ModelSpec(
+    name="stroke-logreg-v2",
+    task="stroke",
+    backend="numpy",
+    weights="stroke-logreg-v2.json",
+    release="trained 2026-12-11 on 2026-08-18 part 1, the train recording "
+    "(scripts/train_stroke_model.py)",
+    licence="first-party",
+    sha256="77dcc4e45769cc0851c9ecd41fb22b0a2d139456c6a344ff01bf2a55556b9e80",
 )
 
 REGISTRY: dict[str, ModelSpec] = {
@@ -211,6 +227,7 @@ REGISTRY: dict[str, ModelSpec] = {
         BALL_HEATMAP_V2_COMPAT,
         POSE_YOLO,
         STROKE_LOGREG,
+        STROKE_LOGREG_V2,
     )
 }
 

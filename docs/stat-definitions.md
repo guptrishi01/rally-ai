@@ -10,7 +10,10 @@ serves), never average the per-match percentages.
 A **finished game** is one whose points end it by the rules: four points or more and two clear
 (advantage scoring), or the first to four (no-ad, where the point at 3-3 decides it). A game cut
 off before it finished - the end of a recording, or a fragment - is neither held nor lost; it is
-counted separately as *incomplete*. Tiebreak games are excluded from game counts, as before.
+counted separately as *incomplete*. A game the reviewer decided in the Games & sets step (a
+point missing from the recording, say) counts as finished, won or lost as decided; the decision
+is stored as a line in its last point's `notes` (`stats.scoring.decided_in_notes`). Tiebreak games
+are excluded from game counts, as before.
 The match's format is stored with it (`match.ad_scoring`).
 
 ## Serving Stats

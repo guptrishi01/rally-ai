@@ -39,6 +39,13 @@ imported match.
 The job is keyed on the staged JSON's filename (`TrackerPipeline
 .staged_path`), which is known before tracking starts: when that file
 appears the match is staged, and the existing review flow takes over.
+From the moment its record is written until then, the job **reserves**
+that name: `swingvision_import.review.allocate_pending_name` reads the
+records here and gives any other match - an export imported for the same
+date and opponent, or another video's job - the next suffix, and the
+tracker, which allocates its name only when it stages, lands on the one
+its job reserved. Nothing new is stored for it, so it survives a restart;
+dismissing a job releases the name.
 """
 
 from __future__ import annotations
@@ -56,7 +63,7 @@ from pathlib import Path
 from threading import RLock
 from typing import Protocol
 
-from swingvision_import.review import retry_while_busy
+from swingvision_import.review import TRACKING_WORK_DIR, retry_while_busy
 
 logger = logging.getLogger(__name__)
 
@@ -335,8 +342,13 @@ class TrackingJobs:
 
     @property
     def work_dir(self) -> Path:
-        """The tracker's own work folder, shared with its progress files."""
-        return self.pending_dir / "tracking_work"
+        """The tracker's own work folder, shared with its progress files.
+
+        A job record here also reserves its staged name until the match is
+        staged (`swingvision_import.review.reserved_by_tracking_job`, which
+        reads these records), so nothing else is staged under it meanwhile.
+        """
+        return self.pending_dir / TRACKING_WORK_DIR
 
     def _record_path(self, json_filename: str) -> Path:
         return self.work_dir / f"{Path(json_filename).stem}.job.json"

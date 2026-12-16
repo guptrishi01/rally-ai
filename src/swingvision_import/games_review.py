@@ -1,14 +1,25 @@
-"""The "Games & sets" review step for a SwingVision Shots reconstruction.
+"""The "Games & sets" review step for a SwingVision Shots reconstruction or a tracked match.
 
 Point review settles who won each point; this settles what the points add
 up to. A reconstruction takes its game boundaries from changes of server
-(`reconstruct.assign_boundaries_by_server`) - seen, not inferred - but a
-game's *winner* and a set's tally still rest on the point winners, and a
+(`reconstruct.assign_boundaries_by_server`), and the independent tracker
+from its own serving pattern (`tracking.rules`) - seen, not inferred - but
+a game's *winner* and a set's tally still rest on the point winners, and a
 recording can drop a point, keep a stray one, or join two games. So:
+
+- **One rule for who won a game** (owner's decision, 2026-12-10): what its
+  points give when they finish it by the rules
+  (`stats.scoring.game_winner_by_rules`), otherwise the reviewer's
+  explicit decision - never a majority of its points or its last point.
+  The decision reaches SQL as a line on the game's last point's notes
+  (`stats.scoring.DECIDED_WON_NOTE`), so the stored set rows, the raw
+  export and the statistics all name the same winner.
 
 - `view` builds the match's games and sets from the staged points, the
   score they must add up to (the Sets sheet, or a score the uploader
-  entered - `target`), and the reviewer's own decisions, and lists every
+  entered - `target`; for a tracked match the score entered at staging,
+  read from its `tracking["score"]` block), and the reviewer's own
+  decisions, and lists every
   **discrepancy**: a game whose points do not finish a game by the rules,
   a game served by both players, a set whose games do not add up to the
   score, games beyond the score.
@@ -36,6 +47,13 @@ from collections.abc import Iterable, Sequence
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 
+from stats.scoring import (
+    MATCH_TIEBREAK_POINTS,
+    TIEBREAK_POINTS,
+    game_winner_by_rules,
+    with_decision_note,
+)
+
 from .records import MatchRecord, PointRecord, SetRecord
 
 HOST = "host"
@@ -51,26 +69,79 @@ EXTRA_GAMES = "extra_games"
 ACTIONS = ("game_won", "not_played", "merge", "split", "accept_set", "undo")
 
 _SET_GAMES = 6
-_TIEBREAK_POINTS = 7
-_MATCH_TIEBREAK_POINTS = 10
-_GAME_POINTS = 4
+_TIEBREAK_POINTS = TIEBREAK_POINTS
+_MATCH_TIEBREAK_POINTS = MATCH_TIEBREAK_POINTS
 
 
 def applies(record: MatchRecord) -> bool:
-    """Whether a record gets this review: a SwingVision Shots reconstruction.
+    """Whether a record gets this review: a Shots reconstruction or a tracked match.
 
     Args:
         record: A staged match.
 
     Returns:
-        True when it was not tracked and every point traces back to its
-        shots (`source_point_number`); a direct (Pro) parse and the
-        tracker's own staging have their own structure.
+        True when every point traces back to its shots or tracker attempt
+        (`source_point_number`) - a SwingVision Shots reconstruction or the
+        independent tracker's staging; False for a direct (Pro) parse,
+        which has its own structure, and for a match read back from SQL.
     """
-    if record.tracking is not None:
-        return False
     points = [point for set_record in record.sets for point in set_record.points]
     return bool(points) and all(point.source_point_number is not None for point in points)
+
+
+def is_tracked(record: MatchRecord) -> bool:
+    """Whether a record was staged by the independent tracker.
+
+    Args:
+        record: A staged match.
+
+    Returns:
+        True when it carries a tracking block: its sets are the ones the
+        tracker staged, never cut again here.
+    """
+    return record.tracking is not None
+
+
+def ad_scoring(record: MatchRecord) -> bool:
+    """The match's game format, from the record or the tracker's stated one.
+
+    Args:
+        record: A staged match.
+
+    Returns:
+        False when either the record or its tracking block says no-ad.
+    """
+    stated = ((record.tracking or {}).get("scoring") or {}).get("ad_scoring", True)
+    return bool(record.ad_scoring) and bool(stated)
+
+
+def _tracked_target(record: MatchRecord) -> dict | None:
+    """The score a tracked match's games must add up to: the one entered.
+
+    The tracker keeps the score entered at staging in its score block,
+    per set, when it fitted the games it found (`source: "entered"`).
+
+    Args:
+        record: A tracked match.
+
+    Returns:
+        A target in `build_target`'s shape, or None when no set's tally
+        was entered (a tally counted from known winners is not a score).
+    """
+    described = ((record.tracking or {}).get("score") or {}).get("sets") or []
+    if not described or any(entry.get("source") != "entered" for entry in described):
+        return None
+    return {
+        "source": "entered",
+        "sets": [
+            {
+                "set_number": index,
+                "games_won": int(entry.get("games_won") or 0),
+                "games_lost": int(entry.get("games_lost") or 0),
+            }
+            for index, entry in enumerate(described, start=1)
+        ],
+    }
 
 
 def build_target(
@@ -141,8 +212,10 @@ class GameView:
         server: HOST or GUEST, or "mixed" when both served points of it.
         winner: HOST, GUEST, NOBODY (left unfinished by the reviewer:
             the match stopped during it) or None when not known.
-        decided: Whether the winner is the reviewer's decision rather
-            than counted from the points.
+        decided: Whether the reviewer decided the game (its winner is
+            still what its points give when they finish it).
+        first_to: Points a tiebreak is played to (seven, or ten for a
+            match tiebreak); None for an ordinary game.
     """
 
     set_number: int
@@ -152,6 +225,7 @@ class GameView:
     server: str
     winner: str | None
     decided: bool = False
+    first_to: int | None = None
 
     @property
     def first(self) -> int:
@@ -217,12 +291,39 @@ class View:
 
 
 def _block(record: MatchRecord) -> dict:
-    """The record's games_review block, with every key present."""
+    """The record's games_review block, with every key present.
+
+    A tracked match staged before this step existed has no block: its
+    target is read from its own score block (`_tracked_target`).
+    """
     block = dict(record.games_review or {})
+    if block.get("target") is None and is_tracked(record):
+        block["target"] = _tracked_target(record)
     block.setdefault("target", None)
     block.setdefault("decisions", [])
     block.setdefault("audit", [])
     return block
+
+
+def not_played_points(record: MatchRecord) -> frozenset[int]:
+    """Source point numbers the reviewer marked as not played.
+
+    Such a point is left out of the games, the score and SQL, so nothing
+    downstream needs a winner for it: `review.unresolved_flags`, the
+    review modal, `suggest` and the footage check all skip it. Undoing
+    the decision takes the number out again and the point is back in the
+    review queue exactly as it was.
+
+    Args:
+        record: A staged match.
+
+    Returns:
+        The numbers; empty for a record this review does not apply to.
+    """
+    if not applies(record):
+        return frozenset()
+    decisions = _block(record)["decisions"]
+    return frozenset(d["point"] for d in decisions if d["action"] == "not_played")
 
 
 def _ordered_points(record: MatchRecord) -> list[tuple[tuple[int, int], PointRecord]]:
@@ -240,6 +341,8 @@ def _game_winner(
 ) -> str | None:
     """Who won a game, when its known winners finish it exactly at its last point.
 
+    `stats.scoring.game_winner_by_rules`, in this module's HOST / GUEST.
+
     Args:
         points: The game's points, in order.
         tiebreak: Whether it is a tiebreak (first to seven, two clear).
@@ -251,19 +354,13 @@ def _game_winner(
         HOST or GUEST; None when a winner is not known, the points do
         not finish the game, or the game runs on past its end.
     """
-    if any(point.point_won is None for point in points):
-        return None
-    target = (first_to or _TIEBREAK_POINTS) if tiebreak else _GAME_POINTS
-    mine = theirs = 0
-    for index, point in enumerate(points):
-        mine += bool(point.point_won)
-        theirs += not point.point_won
-        two_clear = abs(mine - theirs) >= 2 or (not ad_scoring and not tiebreak)
-        if max(mine, theirs) >= target and two_clear:
-            if index != len(points) - 1:
-                return None
-            return HOST if mine > theirs else GUEST
-    return None
+    won = game_winner_by_rules(
+        [point.point_won for point in points],
+        tiebreak=tiebreak,
+        ad_scoring=ad_scoring,
+        first_to=first_to,
+    )
+    return None if won is None else (HOST if won else GUEST)
 
 
 def _set_over(won: int, lost: int, tiebreak_played: bool) -> bool:
@@ -275,13 +372,15 @@ def _set_over(won: int, lost: int, tiebreak_played: bool) -> bool:
 def view(record: MatchRecord) -> View:
     """Builds the match's games and sets, and lists what does not add up.
 
-    Games start from the staged boundaries (changes of server at import),
-    with the reviewer's merges and splits applied and points marked not
-    played left out. Sets are cut at the target's game counts when there
-    is a target, else by the rules from the known game winners.
+    Games start from the staged boundaries (changes of server at import,
+    or the tracker's serving pattern), with the reviewer's merges and
+    splits applied and points marked not played left out. A
+    reconstruction's sets are cut at the target's game counts when there
+    is a target, else by the rules from the known game winners; a tracked
+    match keeps the sets the tracker staged (`_staged_sets`).
 
     Args:
-        record: A staged reconstruction (`applies`).
+        record: A staged reconstruction or tracked match (`applies`).
 
     Returns:
         The view. Empty for a record this review does not apply to.
@@ -302,6 +401,7 @@ def view(record: MatchRecord) -> View:
     result.not_played = sorted(not_played)
 
     games: list[list[PointRecord]] = []
+    staged_set: list[int] = []
     previous = None
     for staged, point in _ordered_points(record):
         number = point.source_point_number
@@ -314,6 +414,7 @@ def view(record: MatchRecord) -> View:
             boundary = True
         if boundary or not games:
             games.append([point])
+            staged_set.append(staged[0])
         else:
             games[-1].append(point)
         previous = staged
@@ -321,11 +422,18 @@ def view(record: MatchRecord) -> View:
     rows = (block["target"] or {}).get("sets", [])
     target_sets = [(one["games_won"], one["games_lost"]) for one in rows]
     match_tiebreaks = {one["set_number"] for one in rows if one.get("match_tiebreak")}
-    sets = _cut_sets(games, target_sets, won_by, record.ad_scoring, match_tiebreaks)
+    tracked = is_tracked(record)
+    if tracked:
+        sets = _staged_sets(games, staged_set, target_sets, won_by, record)
+    else:
+        sets = _cut_sets(games, target_sets, won_by, record.ad_scoring, match_tiebreaks)
     for number, one in enumerate(sets, start=1):
         one.accepted = accepted.get(number)
     result.sets = sets
-    result.discrepancies = _discrepancies(result, target_sets, block["target"])
+    # A tracked match's sets are the tracker's, so no game is "beyond the
+    # score": a set the score does not name is simply not checked.
+    has_target = bool(target_sets) and not tracked
+    result.discrepancies = _discrepancies(result, has_target, block["target"])
     return result
 
 
@@ -338,15 +446,95 @@ def _make_game(
     ad_scoring: bool,
     first_to: int | None = None,
 ) -> GameView:
-    """One GameView, its winner decided by the reviewer or counted."""
+    """One GameView: its winner counted from its points, else the reviewer's.
+
+    The points come first: when they finish the game by the rules, that
+    is its winner, whatever was decided (a decision can only settle a
+    game its points do not finish, or say who won a game served by both
+    players - see `apply_action`). A decision still marks the game as
+    looked at, which settles its discrepancies.
+    """
     servers = {point.is_serving for point in points}
     server = "mixed" if len(servers) > 1 else (HOST if servers.pop() else GUEST)
     decided = [won_by[p.source_point_number] for p in points if p.source_point_number in won_by]
-    if decided:
-        winner, is_decided = decided[-1], True
-    else:
-        winner, is_decided = _game_winner(points, tiebreak, ad_scoring, first_to), False
-    return GameView(set_number, game_number, points, tiebreak, server, winner, is_decided)
+    first_to = (first_to or _TIEBREAK_POINTS) if tiebreak else None
+    winner = _game_winner(points, tiebreak, ad_scoring, first_to)
+    if winner is None and decided:
+        winner = decided[-1]
+    return GameView(
+        set_number, game_number, points, tiebreak, server, winner, bool(decided), first_to
+    )
+
+
+def game_result(game: GameView, ad: bool) -> tuple[bool | None, str]:
+    """A game's winner by the one rule, and how it is known.
+
+    Args:
+        game: A game of the view.
+        ad: The match's game format (`ad_scoring`).
+
+    Returns:
+        (True / False for the tracked player winning / losing it, basis):
+        "points" when its points finish it by the rules, "decision" when
+        the reviewer named its winner, else (None, "unfinished") - which
+        includes a game left unfinished on purpose (the match stopped).
+    """
+    counted = _game_winner(game.points, game.tiebreak, ad, game.first_to)
+    if counted is not None:
+        return counted == HOST, "points"
+    if game.winner in WINNERS:
+        return game.winner == HOST, "decision"
+    return None, "unfinished"
+
+
+def _staged_sets(
+    games: list[list[PointRecord]],
+    staged_set: list[int],
+    target_sets: list[tuple[int, int]],
+    won_by: dict[int, str],
+    record: MatchRecord,
+) -> list[SetView]:
+    """A tracked match's sets: as the tracker staged them, each against its score.
+
+    Each game belongs to the staged set of its first point. A game is a
+    tiebreak when the tracker staged it as one; a set made only of
+    tiebreak points is a match tiebreak, played to the stated match
+    tiebreak points (ten by default). A set the score names but the
+    recording never reached is kept, empty, so its absence is listed.
+
+    Args:
+        games: The games, in play order.
+        staged_set: Each game's staged set number.
+        target_sets: (host, guest) games per set from the entered score.
+        won_by: First-or-any source point number -> the reviewer's winner.
+        record: The tracked match (its scoring format).
+
+    Returns:
+        The sets in order.
+    """
+    scoring = (record.tracking or {}).get("scoring") or {}
+    ad = ad_scoring(record)
+    numbers = sorted(set(staged_set) | set(range(1, len(target_sets) + 1)))
+    sets = []
+    for number in numbers:
+        members = [game for game, owner in zip(games, staged_set) if owner == number]
+        super_tiebreak = len(members) == 1 and all(
+            point.is_tiebreak_game for point in members[0]
+        )
+        first_to = (
+            int(scoring.get("match_tiebreak_points") or _MATCH_TIEBREAK_POINTS)
+            if super_tiebreak
+            else int(scoring.get("tiebreak_points") or _TIEBREAK_POINTS)
+        )
+        views = [
+            _make_game(
+                points, number, position, bool(points[0].is_tiebreak_game), won_by, ad, first_to
+            )
+            for position, points in enumerate(members, start=1)
+        ]
+        target = target_sets[number - 1] if number <= len(target_sets) else None
+        sets.append(SetView(number, views, target))
+    return sets
 
 
 def _cut_sets(
@@ -425,8 +613,15 @@ def _points_text(game: GameView) -> str:
     return f"point(s) {numbers[0]}-{numbers[-1]}" if len(numbers) > 1 else f"point {numbers[0]}"
 
 
-def _discrepancies(result: View, target_sets: list, target: dict | None) -> list[dict]:
-    """Everything in the view that does not add up, in play order."""
+def _discrepancies(result: View, has_target: bool, target: dict | None) -> list[dict]:
+    """Everything in the view that does not add up, in play order.
+
+    An unfinished game whose only trouble is points with no winner yet
+    carries `waiting_on_points` (how many): point review lists those
+    points already, so `unresolved` leaves such a game out rather than
+    count the same gap twice; once they have winners it is judged again.
+    Every other item carries `waiting_on_points: 0`.
+    """
     found: list[dict] = []
     source = "the score you entered" if (target or {}).get("source") == "entered" else (
         "the Sets sheet"
@@ -451,6 +646,7 @@ def _discrepancies(result: View, target_sets: list, target: dict | None) -> list
                             "changes, mark a stray point as not played, or say who won it."
                         ),
                         "suggestion": None,
+                        "waiting_on_points": 0,
                     }
                 )
             if game.winner is None:
@@ -475,9 +671,10 @@ def _discrepancies(result: View, target_sets: list, target: dict | None) -> list
                             f"{why}."
                         ),
                         "suggestion": suggestions.get(game.first),
+                        "waiting_on_points": unknown,
                     }
                 )
-        found.extend(_set_discrepancy(one, source, bool(target_sets)))
+        found.extend(_set_discrepancy(one, source, has_target))
     return found
 
 
@@ -501,6 +698,7 @@ def _set_discrepancy(one: SetView, source: str, has_target: bool) -> list[dict]:
                     "games that were split, or keep them as counted."
                 ),
                 "suggestion": None,
+                "waiting_on_points": 0,
             }
         ]
     won, lost = one.target
@@ -513,8 +711,10 @@ def _set_discrepancy(one: SetView, source: str, has_target: bool) -> list[dict]:
         )
     elif all(game.winner is not None for game in one.games) and counted != (won, lost):
         message = (
-            f"Set {one.set_number} counts {counted[0]}-{counted[1]} from its games, but "
-            f"{source} says {won}-{lost}."
+            f"Set {one.set_number} counts {counted[0]}-{counted[1]} from its games (the point "
+            f"winners, and your decisions on games they do not finish), but {source} says "
+            f"{won}-{lost}. Check the point winners of its games, or keep the set as "
+            "counted or as the score says."
         )
     else:
         return []
@@ -526,6 +726,7 @@ def _set_discrepancy(one: SetView, source: str, has_target: bool) -> list[dict]:
             "games": numbers,
             "message": message,
             "suggestion": None,
+            "waiting_on_points": 0,
         }
     ]
 
@@ -567,6 +768,12 @@ def _suggest(one: SetView, source: str) -> dict[int, dict]:
 def unresolved(record: MatchRecord) -> list[str]:
     """The finalize gate: every discrepancy still open, as sentences.
 
+    A game waiting only on point winners is left out: those points are
+    already listed by `review.unresolved_flags`, which finalize checks
+    first, so the two gates never count the same gap twice - and neither
+    can deadlock, since confirming the points settles both (or, for a
+    game the reviewer decides, point review still asks for the points).
+
     Args:
         record: A staged match.
 
@@ -574,7 +781,7 @@ def unresolved(record: MatchRecord) -> list[str]:
         One sentence per open discrepancy; empty when the games and sets
         add up (or the review does not apply to this record).
     """
-    return [item["message"] for item in view(record).discrepancies]
+    return [item["message"] for item in view(record).discrepancies if not item["waiting_on_points"]]
 
 
 # --------------------------------------------------------------------------
@@ -623,10 +830,14 @@ def apply_action(record: MatchRecord, action: dict, *, by: str = "human") -> dic
 
     Raises:
         GamesReviewError: If the review does not apply to this record, the
-            action is unknown, or its fields do not fit the match.
+            action is unknown, or its fields do not fit the match - among
+            them a game_won that contradicts what the game's own points
+            give (change a point's winner instead).
     """
     if not applies(record):
-        raise GamesReviewError("Games & sets review applies only to a SwingVision import.")
+        raise GamesReviewError(
+            "Games & sets review applies only to a SwingVision Shots import or a tracked match."
+        )
     if not isinstance(action, dict) or action.get("action") not in ACTIONS:
         raise GamesReviewError(f"action must be one of {', '.join(ACTIONS)}.")
     block = _block(record)
@@ -651,6 +862,13 @@ def apply_action(record: MatchRecord, action: dict, *, by: str = "human") -> dic
             raise GamesReviewError(
                 "Only the last game recorded can be left unfinished: every other game was "
                 "followed by another, so somebody won it."
+            )
+        counted = _game_winner(game.points, game.tiebreak, ad_scoring(record), game.first_to)
+        if counted is not None and winner != counted:
+            raise GamesReviewError(
+                f"{_where(game)}'s points already finish it, won by "
+                f"{'you' if counted == HOST else 'your opponent'}: change a point's winner "
+                "in point review instead."
             )
         via = action.get("via")
         if via not in (None, "suggestion"):
@@ -750,12 +968,16 @@ def rebuild(record: MatchRecord) -> MatchRecord:
 
     Every point gets its game and point number from the view, tiebreak
     marks follow the view, each set row is its tally (`SetView.tally`),
-    and points marked not played are left out. Called at finalize (after
-    the gate) and once at import, so the staged numbering matches what
-    the review step shows.
+    and points marked not played are left out. A game the reviewer
+    decided because its points do not finish it gets the decision as a
+    line on its last point's notes (`stats.scoring.with_decision_note`),
+    so stats and the raw export read the same winner back from SQL; any
+    older decision line is taken off every other point. Called at
+    finalize (after the gate) and once at a reconstruction's import, so
+    the staged numbering matches what the review step shows.
 
     Args:
-        record: A staged reconstruction.
+        record: A staged reconstruction or tracked match.
 
     Returns:
         The same record, updated in place; untouched when the review
@@ -764,6 +986,7 @@ def rebuild(record: MatchRecord) -> MatchRecord:
     if not applies(record):
         return record
     current = view(record)
+    ad = ad_scoring(record)
     rebuilt = []
     for one in current.sets:
         points = []
@@ -772,7 +995,12 @@ def rebuild(record: MatchRecord) -> MatchRecord:
                 point.game_number = game.game_number
                 point.point_number = number
                 point.is_tiebreak_game = game.tiebreak
+                point.notes = with_decision_note(point.notes, None)
                 points.append(point)
+            won, basis = game_result(game, ad)
+            if basis == "decision":
+                last = game.points[-1]
+                last.notes = with_decision_note(last.notes, won)
         won, lost = one.tally
         tiebreak = bool(one.games) and one.games[-1].tiebreak
         rebuilt.append(SetRecord(one.set_number, won, lost, tiebreak, points))
@@ -847,20 +1075,24 @@ def payload(record: MatchRecord, shots_by_point: dict | None = None) -> dict:
             exports cannot be read again.
 
     Returns:
-        `applies`, the `target`, every set (target, counted tally, what
-        will be stored, each game's winner and server), the open
-        `discrepancies` - each with `details`: the games it concerns,
+        `applies`, `tracked` (whether the tracker staged it), the
+        `target`, every set (target, counted tally, what will be stored,
+        each game's winner and server), the `discrepancies` - each with
+        `waiting_on_points` and `details`: the games it concerns,
         every point in them (its staged set/game/point key for the
         per-point confirm, server, serving side, winner, whether it still
         needs review, Claude's suggested ending if any) and the game's
         start time and recording part - plus the active `decisions`, the
-        full `audit`, and `open` (how many discrepancies remain).
+        full `audit`, `open` (how many discrepancies the finalize gate
+        still counts - `unresolved`) and `waiting` (how many unfinished
+        games wait only on point winners from point review).
     """
     shots_by_point = shots_by_point or {}
     current = view(record)
     if not applies(record):
         return {
             "applies": False,
+            "tracked": is_tracked(record),
             "target": None,
             "sets": [],
             "discrepancies": [],
@@ -868,6 +1100,7 @@ def payload(record: MatchRecord, shots_by_point: dict | None = None) -> dict:
             "audit": [],
             "not_played": [],
             "open": 0,
+            "waiting": 0,
         }
     staged = {
         id(point): set_record.set_number
@@ -922,8 +1155,10 @@ def payload(record: MatchRecord, shots_by_point: dict | None = None) -> dict:
         details = [game_detail(g) for g in one.games if g.game_number in item["games"]]
         items.append({**item, "details": details})
     block = _block(record)
+    waiting = sum(1 for item in items if item["waiting_on_points"])
     return {
         "applies": True,
+        "tracked": is_tracked(record),
         "target": current.target,
         "sets": [
             {
@@ -951,5 +1186,6 @@ def payload(record: MatchRecord, shots_by_point: dict | None = None) -> dict:
         "decisions": list(block["decisions"]),
         "audit": list(block["audit"]),
         "not_played": current.not_played,
-        "open": len(items),
+        "open": len(items) - waiting,
+        "waiting": waiting,
     }

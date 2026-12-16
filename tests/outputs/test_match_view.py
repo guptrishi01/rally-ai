@@ -2,7 +2,10 @@ from __future__ import annotations
 
 from outputs import match_view
 from outputs.match_view import ScoreState
-from swingvision_import.records import PointRecord
+from stats import scoring
+from swingvision_import import games_review
+from swingvision_import.records import MatchRecord, PointRecord, SetRecord
+from tests.outputs.conftest import build_record
 
 
 def _score(host=0, guest=0, unknown=0, serving=True, tiebreak=False):
@@ -44,7 +47,9 @@ def test_score_counts_unknown_points_instead_of_hiding_them(record):
     assert fourth.game_score_text() is None
     assert fourth.break_point() is None
     second_game = views[4].score
-    assert (second_game.games_host, second_game.games_guest) == (1, 0)
+    # Game 1 has points with no winner, so it is not known to be won.
+    assert (second_game.games_host, second_game.games_guest) == (0, 0)
+    assert second_game.games_unknown == 1
     assert second_game.game_score_text() == ("0", "0")
     assert second_game.break_point() is False
 
@@ -71,13 +76,59 @@ def test_game_score_text_and_break_points():
     assert _score(6, 6, tiebreak=True).break_point() is False
 
 
-def test_game_winners_fall_back_to_the_rules_block(record):
-    record.sets[0].points[3].point_won = None  # the game's last point unknown
+def test_game_winners_follow_the_points_by_the_rules_then_a_decision(record):
     winners = match_view.game_winners(record)
-    assert winners[(1, 1)] == (True, "rules")
-    assert winners[(1, 2)] == (False, "last_point")
-    record.tracking["score"] = {}
-    assert match_view.game_winners(record)[(1, 1)] == (None, "unknown")
+    # No last-point rule and no tracker rules block: game 1 has unknown
+    # points, game 2 is one point - neither is finished.
+    assert winners == {(1, 1): (None, "unfinished"), (1, 2): (None, "unfinished")}
+    for point in record.sets[0].points[:4]:
+        point.point_won, point.point_end_type = True, "winner"
+    games_review.apply_action(record, {"action": "game_won", "point": 7, "winner": "guest"})
+    assert match_view.game_winners(record) == {
+        (1, 1): (True, "points"),
+        (1, 2): (False, "decision"),
+    }
+
+
+def test_a_finalized_decision_is_read_from_the_last_points_notes():
+    points = [PointRecord(1, n, True, True, "winner", notes=None) for n in range(1, 3)] + [
+        PointRecord(2, 1, False, False, "unforced_error", notes=scoring.DECIDED_LOST_NOTE)
+    ]
+    record = MatchRecord(
+        date="d", opponent="o", result="W", sets=[SetRecord(1, 0, 1, False, points)]
+    )
+    assert match_view.game_winners(record) == {
+        (1, 1): (None, "unfinished"),
+        (1, 2): (False, "decision"),
+    }
+
+
+def test_a_match_tiebreak_set_is_played_to_ten():
+    wins = [True] * 7
+    points = [
+        PointRecord(1, n, n % 2 == 0, w, "winner", is_tiebreak_game=True)
+        for n, w in enumerate(wins, start=1)
+    ]
+    record = MatchRecord(
+        date="d", opponent="o", result="W", sets=[SetRecord(3, 1, 0, True, points)]
+    )
+    assert match_view.game_winners(record)[(3, 1)] == (None, "unfinished")
+    points += [PointRecord(1, n, True, True, "winner", is_tiebreak_game=True) for n in (8, 9, 10)]
+    assert match_view.game_winners(record)[(3, 1)] == (True, "points")
+
+
+def test_a_staged_game_reshaped_or_wholly_not_played_is_counted_by_its_points(record):
+    for point in record.sets[0].points:
+        point.point_won, point.point_end_type = True, "winner"
+    games_review.apply_action(record, {"action": "split", "before": 4})
+    games_review.apply_action(record, {"action": "not_played", "point": 7})
+    winners = match_view.game_winners(record)
+    assert winners == {(1, 1): (True, "points"), (1, 2): (None, "unfinished")}
+    merged = build_record()
+    for point in merged.sets[0].points:
+        point.point_won, point.point_end_type = True, "winner"
+    games_review.apply_action(merged, {"action": "merge", "before": 7})
+    assert match_view.game_winners(merged) == winners
 
 
 def test_names_and_blocks(record):

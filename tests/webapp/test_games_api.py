@@ -177,3 +177,24 @@ def test_a_tracked_match_has_no_games_step(client, import_config):
     games = client.get(f"/api/pending/{PENDING}/games").get_json()
     assert games["applies"] is False and games["open"] == 0
     assert games["footage"]["available"] is False
+
+
+def test_a_point_marked_not_played_leaves_the_review_queue(client, xlsx_bytes):
+    _upload(client, xlsx_bytes)
+    detail = client.get(f"/api/pending/{PENDING}").get_json()
+    before = len(detail["points"])
+    number = detail["points"][0]["source_point_number"]
+
+    after = client.post(
+        f"/api/pending/{PENDING}/games", json={"action": "not_played", "point": number}
+    ).get_json()
+    assert after["flags_remaining"] == before - 1
+    detail = client.get(f"/api/pending/{PENDING}").get_json()
+    assert len(detail["points"]) == before - 1
+    assert number not in [p["source_point_number"] for p in detail["points"]]
+
+    undone = client.post(
+        f"/api/pending/{PENDING}/games",
+        json={"action": "undo", "decision": after["decisions"][-1]["id"]},
+    ).get_json()
+    assert undone["flags_remaining"] == before

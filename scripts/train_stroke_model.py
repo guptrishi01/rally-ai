@@ -16,11 +16,13 @@ override, as in `scripts/export_ball_dataset.py`. Register a recording
 deliberately with `scripts/register_split.py`. The reference export is not
 identified by checksum: it must be the same match's export.
 
-The stroke model pinned as `tracking.models.STROKE_LOGREG`
-(`stroke-logreg-v1`) was trained, before this guard existed, on the
-2026-08-21 match - a TEST recording. This script now refuses that
-recording; the pinned file is left as it is, and that is recorded here so
-nobody reads its agreement on 2026-08-21 as held-out.
+The first stroke model, `stroke-logreg-v1` (`tracking.models.STROKE_LOGREG`),
+was trained, before this guard existed, on the 2026-08-21 match - a TEST
+recording. This script now refuses that recording; v1 is retired as the
+default and stays loadable by name, so nobody reads its agreement on
+2026-08-21 as held-out. The default, `stroke-logreg-v2`
+(`tracking.models.STROKE_LOGREG_V2`), was trained with this script on
+2026-08-18 part 1, the one recording registered as train.
 
 `<work folder>` is one tracking run's checkpoint folder (`manifest.json`,
 `calibration.json`, `chunk_*.pkl` - what `scripts/track_match.py` keeps).
@@ -51,8 +53,9 @@ training part alone, so no held-out shot informs its own score.
 
 Unless `--no-save`, the final model is fitted on every paired shot and
 written to the per-user weights folder (never the repository) as
-`stroke-logreg-v1.json`; its SHA-256 is printed - pin it in
-`tracking.models.STROKE_LOGREG` or the tracker refuses to load the file.
+`<--name>.json` (default: `StrokeModelConfig.model`), or to `--out`; its
+SHA-256 is printed - pin it in that name's `tracking.models` entry or the
+tracker refuses to load the file.
 """
 
 from __future__ import annotations
@@ -122,6 +125,12 @@ def build_parser() -> argparse.ArgumentParser:
         "--target-agreement", type=float, default=StrokeModelConfig.target_agreement
     )
     parser.add_argument("--report", type=Path, help="write the measurements here as JSON")
+    parser.add_argument(
+        "--name",
+        default=StrokeModelConfig.model,
+        help="the model's name, written into the file and used for provenance; its "
+        "registry entry names the default output file (default: %(default)s)",
+    )
     parser.add_argument("--out", type=Path, help="model file (default: the weights folder)")
     parser.add_argument("--no-save", action="store_true", help="measure only; write no model")
     parser.add_argument(
@@ -431,7 +440,10 @@ def main(argv: list[str] | None = None) -> int:
 
     config = TrackerConfig()
     choice = StrokeModelConfig(
-        test_fraction=args.test_fraction, folds=args.folds, target_agreement=args.target_agreement
+        model=args.name,
+        test_fraction=args.test_fraction,
+        folds=args.folds,
+        target_agreement=args.target_agreement,
     )
     contexts = load_contexts(args.work, config)
     rows = SwingVisionParser(ImportConfig()).parse(args.reference).shots
@@ -473,12 +485,16 @@ def main(argv: list[str] | None = None) -> int:
                 "held_out_rules": report["held_out"]["rules"]["agreement"],
             }
         )
-        spec = models.STROKE_LOGREG
-        out = args.out or models.default_weights_dir() / spec.weights
+        out = args.out or models.default_weights_dir() / f"{args.name}.json"
         checksum = final.save(out)
-        report["model"] = {"path": str(out), "sha256": checksum, "threshold": final.threshold}
+        report["model"] = {
+            "name": args.name,
+            "path": str(out),
+            "sha256": checksum,
+            "threshold": final.threshold,
+        }
         print(f"Wrote {out}")
-        print(f"SHA-256 {checksum} - pin it as tracking.models.STROKE_LOGREG.sha256.")
+        print(f"SHA-256 {checksum} - pin it as the sha256 of {args.name}'s tracking.models entry.")
     if args.report:
         args.report.write_text(json.dumps(report, indent=2), encoding="utf-8")
         print(f"Wrote {args.report}")

@@ -104,3 +104,46 @@ def test_tally_resets_between_games_and_sets():
 
     assert contexts[-2].is_deuce_point is False  # first point of game 2
     assert contexts[-1].is_deuce_point is False  # first point of set 2, game 1
+
+
+# --- One rule for who won a game (owner's decision, 2026-12-10) ---------------
+
+
+def test_a_game_is_won_only_when_its_points_finish_it_by_the_rules():
+    from stats.scoring import game_winner_by_rules as rule
+
+    assert rule([True] * 4) is True
+    assert rule([False] * 4) is False
+    assert rule([True, False, True]) is None  # cut short: no majority rule
+    assert rule([True, True, True, True, False]) is None  # runs on past its end
+    assert rule([True, None, True, True]) is None  # a point nobody called
+    assert rule([True, True, True, False, False, False, False]) is None  # 3-4 under ad
+    assert rule([True, True, True, False, False, False, False], ad_scoring=False) is False
+    assert rule([True] * 7, tiebreak=True) is True
+    assert rule([True] * 7, tiebreak=True, first_to=10) is None
+    assert rule([True] * 10, tiebreak=True, first_to=10) is True
+    # No-ad never ends a tiebreak without two clear.
+    assert rule([True, False] * 6 + [True], tiebreak=True, ad_scoring=False) is None
+
+
+def test_a_reviewers_decision_travels_on_the_last_points_notes():
+    from stats.scoring import (
+        DECIDED_LOST_NOTE,
+        DECIDED_WON_NOTE,
+        decided_in_notes,
+        game_winner,
+        with_decision_note,
+    )
+
+    assert decided_in_notes(None) is None and decided_in_notes("free text") is None
+    noted = with_decision_note("keep me", True)
+    assert noted == f"{DECIDED_WON_NOTE}\nkeep me" and decided_in_notes(noted) is True
+    flipped = with_decision_note(noted, False)
+    assert flipped == f"{DECIDED_LOST_NOTE}\nkeep me" and decided_in_notes(flipped) is False
+    assert with_decision_note(flipped, None) == "keep me"
+    assert with_decision_note(DECIDED_WON_NOTE, None) is None
+    # The points come first; a decision names a winner only for a game they
+    # do not finish; anything else is unfinished.
+    assert game_winner([False] * 4, DECIDED_WON_NOTE) == (False, "points")
+    assert game_winner([True, False], DECIDED_WON_NOTE) == (True, "decision")
+    assert game_winner([True, False]) == (None, "unfinished")

@@ -321,26 +321,27 @@ def test_a_point_with_no_winner_is_unresolved_whatever_its_flag_says():
     assert retally_sets(untouched).sets[0].games_won == 6
 
 
-def test_a_tracked_matchs_games_are_counted_again_from_its_points():
+def test_a_tracked_matchs_sets_are_counted_by_the_one_game_rule():
+    """No majority and no last-point rule: a game its points do not finish
+    counts for nobody (the games gate makes the reviewer decide it first)."""
     from swingvision_import.review import retally_sets
 
-    def game(number, *won):
+    def game(number, first, *won):
         return [
-            PointRecord(number, n, True, w, "winner" if w else "unforced_error")
+            PointRecord(
+                number, n, True, w, "winner" if w else "unforced_error",
+                source_point_number=first + n,
+            )
             for n, w in enumerate(won, start=1)
         ]
 
-    points = game(1, True, True, True, True) + game(2, False, False, False, False)
-    points += game(3, True, False, True, False, False, True)  # level: the last point decides
-    known = SetRecord(1, 1, 0, points=list(points))
-    entered = SetRecord(2, 6, 2, points=list(points))
-    record = MatchRecord(date="2026-08-06", opponent="Alex", result="W", sets=[known, entered])
-    record.tracking = {
-        "score": {"sets": [{"source": "known_winners"}, {"source": "entered"}]}
-    }
+    points = game(1, 0, True, True, True, True) + game(2, 10, True, False, True)
+    record = MatchRecord(
+        date="2026-08-06", opponent="Alex", result="W", sets=[SetRecord(1, 5, 0, points=points)]
+    )
+    record.tracking = {"score": {"sets": [{"source": "known_winners"}]}}
     retally_sets(record)
-    assert (known.games_won, known.games_lost) == (2, 1)
-    assert (entered.games_won, entered.games_lost) == (6, 2)  # as the user entered it
+    assert (record.sets[0].games_won, record.sets[0].games_lost) == (1, 0)
 
 
 # --- Windows replace race (R5-S4) -----------------------------------------
@@ -548,28 +549,6 @@ def test_apply_outcome_keeps_the_serve_facts_in_step():
     assert first.second_serve_in is None
 
 
-def test_a_tracked_matchs_last_game_counts_only_if_it_finished():
-    from swingvision_import.review import retally_sets
-
-    def game(number, *won):
-        return [
-            PointRecord(number, n, True, w, "winner" if w else "unforced_error")
-            for n, w in enumerate(won, start=1)
-        ]
-
-    def tally(*last_game):
-        points = game(1, True, True, True, True) + game(2, *last_game)
-        record = MatchRecord(date="2026-08-06", opponent="Alex", result="W",
-                             sets=[SetRecord(1, 0, 0, points=points)])
-        record.tracking = {"score": {"sets": []}}
-        retally_sets(record)
-        return record.sets[0].games_won, record.sets[0].games_lost
-
-    assert tally(False, False, False, False) == (1, 1)  # finished: counted
-    assert tally(True, True) == (1, 0)  # cut off by the recording: nobody's
-    assert tally(True, True, True, True, False) == (1, 0)  # runs on past its end
-
-
 def _large_tracked_record() -> MatchRecord:
     """A record shaped like a tracked match: nested tracking dicts on match and points."""
     points = [
@@ -618,3 +597,72 @@ def test_save_pending_still_refuses_a_value_json_cannot_hold(tmp_path):
     with pytest.raises(TypeError, match="set"):
         save_pending(record, tmp_path)
     assert not list(tmp_path.iterdir())  # nothing half-written is left behind
+
+
+# --- A tracking job reserves the name its match will stage as ----------------
+
+
+def _job(pending_dir: Path, json_filename: str, video: object = "match.mp4") -> Path:
+    """Writes a web app tracking job record, as webapp.tracking_jobs does."""
+    from swingvision_import.review import TRACKING_WORK_DIR
+
+    work = pending_dir / TRACKING_WORK_DIR
+    work.mkdir(parents=True, exist_ok=True)
+    path = work / f"{Path(json_filename).stem}.job.json"
+    path.write_text(json.dumps({"json_filename": json_filename, "video": video}), "utf-8")
+    return path
+
+
+def _probe(source: str) -> MatchRecord:
+    return MatchRecord(date="2026-11-14", opponent="Alex", result="W", source_file=source)
+
+
+def test_an_import_skips_a_name_a_tracking_job_holds(tmp_path):
+    from swingvision_import.review import allocate_pending_name
+
+    _job(tmp_path, "2026-11-14_Alex.json")
+    assert allocate_pending_name(_probe("C:/x/export.xlsx"), tmp_path) == "2026-11-14_Alex_2.json"
+    path = save_pending(_probe("C:/x/export.xlsx"), tmp_path)
+    assert path.name == "2026-11-14_Alex_2.json"
+
+
+def test_the_jobs_own_video_lands_on_the_name_it_reserved(tmp_path):
+    """The tracker allocates its name only when it stages; it must land on
+    its job's name even if another video's job (registered later, under the
+    next suffix) staged first."""
+    from swingvision_import.review import allocate_pending_name
+
+    _job(tmp_path, "2026-11-14_Alex.json", "morning.mp4")
+    _job(tmp_path, "2026-11-14_Alex_2.json", "evening.mp4")
+    assert allocate_pending_name(_probe("D:/m/evening.mp4"), tmp_path) == "2026-11-14_Alex_2.json"
+    assert allocate_pending_name(_probe("D:/m/morning.mp4"), tmp_path) == "2026-11-14_Alex.json"
+    # A third video, and an export, both go past every reserved name.
+    assert allocate_pending_name(_probe("D:/m/night.mp4"), tmp_path) == "2026-11-14_Alex_3.json"
+    assert allocate_pending_name(_probe("C:/x/e.xlsx"), tmp_path) == "2026-11-14_Alex_3.json"
+
+
+def test_a_staged_name_is_decided_by_its_file_not_its_job(tmp_path):
+    """Once the tracker has staged, the staged file's own sources decide, as
+    for any staged match; the job record left behind changes nothing."""
+    from swingvision_import.review import allocate_pending_name
+
+    _job(tmp_path, "2026-11-14_Alex.json", "morning.mp4")
+    save_pending(_probe("D:/m/morning.mp4"), tmp_path)
+    assert allocate_pending_name(_probe("D:/m/morning.mp4"), tmp_path) == "2026-11-14_Alex.json"
+    assert allocate_pending_name(_probe("C:/x/e.xlsx"), tmp_path) == "2026-11-14_Alex_2.json"
+
+
+def test_a_dismissed_job_releases_its_name(tmp_path):
+    from swingvision_import.review import allocate_pending_name
+
+    _job(tmp_path, "2026-11-14_Alex.json").unlink()
+    assert allocate_pending_name(_probe("C:/x/export.xlsx"), tmp_path) == "2026-11-14_Alex.json"
+
+
+@pytest.mark.parametrize("content", ["{ not json", "[1, 2]", '{"video": ""}', '{"video": 3}'])
+def test_a_job_record_that_names_no_video_reserves_nothing(tmp_path, content):
+    """Taken rather than orphaned, as an unreadable staged file is."""
+    from swingvision_import.review import allocate_pending_name
+
+    _job(tmp_path, "2026-11-14_Alex.json").write_text(content, "utf-8")
+    assert allocate_pending_name(_probe("C:/x/export.xlsx"), tmp_path) == "2026-11-14_Alex.json"

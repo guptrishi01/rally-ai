@@ -270,7 +270,7 @@ def test_training_calibrates_thresholds_and_records_how():
     assert model.classes == sm.CLASSES and model.features == sm.FEATURES
     assert 0.1 <= model.temperature <= 10 and 0.34 <= model.threshold <= 0.99
     assert model.meta == {"why": "test", "l2": 1.0, "folds": 3}
-    assert model.source == "stroke-learned-v1:stroke-logreg-v1"
+    assert model.source == "stroke-learned-v1:stroke-logreg-v2"
 
 
 def pin(monkeypatch, tmp_path, model, sha=None):
@@ -318,10 +318,33 @@ def test_missing_unpinned_and_wrong_kind_model_files_are_refused(monkeypatch, tm
 
 
 def test_the_default_entry_is_pinned_and_lives_outside_the_repository():
-    spec = models.STROKE_LOGREG
+    spec = models.STROKE_LOGREG_V2
 
     assert spec.task == "stroke" and spec.backend == "numpy"
     assert spec.sha256 is not None and len(spec.sha256) == 64
+    assert StrokeModelConfig().model == spec.name == "stroke-logreg-v2"
+    assert models.REGISTRY[spec.name] is spec
+
+
+def test_v1_trained_on_a_test_recording_stays_loadable_by_name_only(monkeypatch, tmp_path):
+    v1 = models.STROKE_LOGREG
+
+    assert v1.name == "stroke-logreg-v1" and models.REGISTRY[v1.name] is v1
+    assert "test recording" in v1.release and v1.sha256 is not None
+    assert StrokeModelConfig().model != v1.name
+    with pytest.raises(models.WeightsMissingError, match="stroke-logreg-v1"):
+        models.stroke_model_path(v1.name, ModelConfig(weights_dir=tmp_path))
+
+
+def test_load_stroke_model_defaults_to_v2(monkeypatch, tmp_path):
+    asked = []
+    monkeypatch.setattr(
+        sm.models, "stroke_model_path", lambda name, config=None: asked.append(name) or 1 / 0
+    )
+
+    with pytest.raises(ZeroDivisionError):
+        sm.load_stroke_model()
+    assert asked == ["stroke-logreg-v2"]
 
 
 def test_unreadable_or_mismatched_model_files_are_refused(monkeypatch, tmp_path):
