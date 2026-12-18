@@ -67,6 +67,7 @@ from swingvision_import.review import (
 )
 from swingvision_import.sources import source_names
 
+from . import awake
 from .companion import is_loopback, laptop_only, register_companion_routes
 from .config import WebAppConfig
 from .integrity import (
@@ -1469,6 +1470,28 @@ def create_api_blueprint(
             return True
         owner = pairings.submission_owner(submission_id)
         return owner is not None and owner == pairings.owner_of(_bearer_token())
+
+    def _phone_sending() -> bool:
+        return request.path.startswith("/api/submissions") and request.method != "GET"
+
+    @api.before_request
+    def keep_awake_while_a_phone_sends():
+        """Resets the laptop's idle-sleep timer as each phone request arrives.
+
+        Network traffic does not count as use, so a laptop left alone
+        while a phone sends an hour-long video would sleep part-way
+        through (webapp/awake.py). Reset again when the request ends, so a
+        long whole-file check or staging is covered at both ends.
+        """
+        if _phone_sending():
+            awake.stay_awake()
+
+    @api.after_request
+    def keep_awake_after_a_phone_request(response):
+        """The second half of keep_awake_while_a_phone_sends."""
+        if _phone_sending():
+            awake.stay_awake()
+        return response
 
     @api.before_request
     def require_paired_device():

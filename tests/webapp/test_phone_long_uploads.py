@@ -143,3 +143,64 @@ def test_a_practice_video_still_needs_its_own_size_free(client, token, monkeypat
     response = _first_chunk(client, token, created.get_json()["submission_id"], "a.mov", size)
     assert response.status_code == 409
     assert "13.0 GB" in response.get_json()["error"]
+
+
+# --- the laptop stays awake while a phone is sending --------------------
+
+
+def test_stay_awake_resets_the_idle_timer_on_windows():
+    import sys
+
+    from webapp import awake
+
+    assert awake.stay_awake() is (sys.platform == "win32")
+
+
+def test_stay_awake_does_nothing_elsewhere(monkeypatch):
+    from webapp import awake
+
+    monkeypatch.setattr(awake.sys, "platform", "linux")
+    assert awake.stay_awake() is False
+
+
+@pytest.fixture
+def awake_calls(monkeypatch) -> list:
+    from webapp import awake
+
+    calls: list = []
+    monkeypatch.setattr(awake, "stay_awake", lambda: calls.append(1) or True)
+    return calls
+
+
+def test_every_chunk_keeps_the_laptop_awake(client, token, awake_calls):
+    created = client.post(
+        "/api/submissions",
+        json={"idempotency_key": "awake-1", "metadata": {"kind": "practice", "date": "2026-12-18"}},
+        headers=_auth(token),
+    )
+    submission_id = created.get_json()["submission_id"]
+    payload = b"\x01" * 3000
+    for start in range(0, 3000, 1000):
+        piece = payload[start : start + 1000]
+        response = client.put(
+            f"/api/submissions/{submission_id}/files/a.mov",
+            data=piece,
+            headers={
+                **_auth(token),
+                "Content-Range": f"bytes {start}-{start + 999}/3000",
+                "X-Chunk-SHA256": hashlib.sha256(piece).hexdigest(),
+            },
+        )
+        assert response.status_code == 200
+    assert len(awake_calls) >= 3
+    before = len(awake_calls)
+
+    declared = client.post(
+        f"/api/submissions/{submission_id}/files/a.mov/sha256",
+        json={"sha256": hashlib.sha256(payload).hexdigest()},
+        headers=_auth(token),
+    )
+    assert declared.status_code == 200
+    done = client.post(f"/api/submissions/{submission_id}/complete", headers=_auth(token))
+    assert done.status_code == 200, done.get_json()
+    assert len(awake_calls) >= before + 2

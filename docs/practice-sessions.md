@@ -298,7 +298,14 @@ test.
       the video, *Send to the laptop*.
 - [ ] **Keep the phone awake and the page open** until it says *On the laptop*
       (plugged in, Auto-Lock off if you can). If it locks or the Wi-Fi drops,
-      reopen the page and pick the same video - it carries on.
+      reopen the page and pick the same video - it carries on (iOS may
+      give it another name on the second pick; the same size is enough,
+      and the SHA-256 checks still apply).
+- [ ] **The laptop:** plugged in, lid open. While chunks keep arriving the
+      web app resets Windows' idle-sleep timer (`webapp/awake.py`), so an
+      untouched laptop no longer sleeps mid-upload; it does nothing about a
+      closed lid, and tracking afterwards is not covered - set sleep to
+      *Never* while plugged in before pressing Start (as in match-day.md).
 - [ ] On the laptop: *Wall practice* -> first 5 minutes -> **Start**. When it
       shows the numbers, **Render skeleton overlay** and watch it.
 - [ ] Score it: `python scripts/eval_practice.py <session>.practice.json
