@@ -228,6 +228,32 @@ def test_link_caches_every_chunk_and_reuses_the_cache(run, tmp_path, capsys):
     assert lines == [] and [c.checkpoint.window.index for c in again] == [0, 1, 2]
 
 
+def test_the_cache_never_serves_another_runs_linked_tracks(run, tmp_path):
+    """Critic T7: the cache was keyed by chunk index alone, so pointing --cache at
+    another run (or a re-tracked one) silently replayed the wrong tracks."""
+    import os
+    import shutil
+
+    cache = tmp_path / "cache"
+    tune_events.linked_chunks(run.folder, cache, log=lambda _line: None)
+    other = tmp_path / "other-run"
+    shutil.copytree(run.folder, other)
+    lines = []
+    tune_events.linked_chunks(other, cache, log=lines.append)
+    assert lines == [f"Linked chunk {i}." for i in range(3)]
+
+    retracked = sorted(other.glob("chunk_0001_candidates.npz"))[0]
+    later = retracked.stat().st_mtime + 60
+    os.utime(retracked, (later, later))
+    lines.clear()
+    again = tune_events.linked_chunks(other, cache, log=lines.append)
+    assert lines == ["Linked chunk 1."]
+    assert [c.checkpoint.window.index for c in again] == [0, 1, 2]
+    assert tune_events.run_events(again, {}) == tune_events.run_events(
+        tune_events.linked_chunks(run.folder, tmp_path / "fresh"), {}
+    )
+
+
 def test_a_folder_without_sidecars_is_a_problem_not_a_traceback(tmp_path, capsys):
     assert tune_events.main(["link", str(tmp_path), "--cache", str(tmp_path / "c")]) == 2
     assert "No candidate sidecars" in capsys.readouterr().err
