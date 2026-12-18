@@ -106,14 +106,19 @@ export default function Journal({ initialMatchId, onMatchIdConsumed }: JournalPr
 
   async function handleSave() {
     if (!selected) return
+    const forMatch = selected.match_id
     setSaving(true)
     setSaveError(null)
     try {
-      const updated = await api.updateJournal(selected.match_id, { pros, cons, notes })
+      const updated = await api.updateJournal(forMatch, { pros, cons, notes })
       setMatches((prev) => prev?.map((m) => (m.match_id === updated.match_id ? updated : m)) ?? null)
+      // Another match may have been picked while this was saving: its form
+      // must not say "Saved" (or show this match's error) for it.
+      if (formFor.current !== forMatch) return
       setSaved(true)
       window.setTimeout(() => setSaved(false), 2400)
     } catch (err) {
+      if (formFor.current !== forMatch) return
       setSaveError(err instanceof ApiError ? err.message : 'Failed to save.')
     } finally {
       setSaving(false)
@@ -122,13 +127,18 @@ export default function Journal({ initialMatchId, onMatchIdConsumed }: JournalPr
 
   async function handleCoach(force: boolean) {
     if (!selected) return
+    const forMatch = selected.match_id
     setCoaching(true)
     setCoachError(null)
     try {
       const journalText = [pros, cons, notes].filter(Boolean).join('\n\n')
-      setFeedback(await api.coach(selected.match_id, journalText, force))
+      const reply = await api.coach(forMatch, journalText, force)
+      // Never show one match's reflection under another picked meanwhile.
+      if (formFor.current === forMatch) setFeedback(reply)
     } catch (err) {
-      setCoachError(err instanceof ApiError ? err.message : 'Failed to get a reflection.')
+      if (formFor.current === forMatch) {
+        setCoachError(err instanceof ApiError ? err.message : 'Failed to get a reflection.')
+      }
     } finally {
       setCoaching(false)
     }
