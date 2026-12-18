@@ -61,7 +61,9 @@ export default function Journal({ initialMatchId, onMatchIdConsumed }: JournalPr
 
   useEffect(() => {
     api.matches().then((list) => {
-      const byDateDesc = [...list].sort((a, b) => b.date.localeCompare(a.date))
+      const byDateDesc = [...list].sort(
+        (a, b) => b.date.localeCompare(a.date) || b.match_id - a.match_id,
+      )
       setMatches(byDateDesc)
       if (initialMatchId !== null) {
         setSelectedId(initialMatchId)

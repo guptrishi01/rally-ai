@@ -101,7 +101,9 @@ export default function Statistics() {
 
   useEffect(() => {
     api.matches().then((list) => {
-      const byDateAsc = [...list].sort((a, b) => a.date.localeCompare(b.date))
+      const byDateAsc = [...list].sort(
+        (a, b) => a.date.localeCompare(b.date) || a.match_id - b.match_id,
+      )
       setMatches(byDateAsc)
       if (byDateAsc.length > 0) setSelectedId(byDateAsc[byDateAsc.length - 1].match_id)
     })
