@@ -1,0 +1,84 @@
+"""The behaviour harness waits for network-dependent state instead of guessing a delay.
+
+`landscape-flat-provisional` asserted the "updating" indicator was gone after a
+fixed 6 s pause and failed on a loaded machine. These tests pin the harness's
+"wait until absent" action and that the dashboard config uses it wherever a
+step asserts a transient indicator is gone.
+"""
+
+from __future__ import annotations
+
+import importlib.util
+import json
+from pathlib import Path
+
+_ROOT = Path(__file__).resolve().parents[2]
+_spec = importlib.util.spec_from_file_location("e2e_harness", _ROOT / "e2e" / "harness.py")
+harness = importlib.util.module_from_spec(_spec)
+_spec.loader.exec_module(harness)
+
+# Indicators that show only while a request is in flight.
+TRANSIENT = ("updating", "loading", "busy", "spinner")
+
+
+class FakePage:
+    """Records the Playwright calls `_apply_actions` makes."""
+
+    def __init__(self, fail_waits: bool = False):
+        self.calls: list[tuple] = []
+        self.fail_waits = fail_waits
+
+    def wait_for_selector(self, selector, **kwargs):
+        self.calls.append(("wait_for_selector", selector, kwargs))
+        if self.fail_waits:
+            raise TimeoutError(f"Timeout waiting for {selector}")
+
+    def wait_for_timeout(self, ms):
+        self.calls.append(("wait_for_timeout", ms))
+
+
+def test_wait_gone_waits_until_the_selector_is_detached():
+    page = FakePage()
+    problems = harness._apply_actions(page, [{"wait_gone": "#busy", "timeout": 12000}])
+    assert problems == []
+    assert page.calls == [
+        ("wait_for_selector", "#busy", {"state": "detached", "timeout": 12000})
+    ]
+
+
+def test_wait_gone_defaults_to_thirty_seconds():
+    page = FakePage()
+    harness._apply_actions(page, [{"wait_gone": "#busy"}])
+    assert page.calls[0][2] == {"state": "detached", "timeout": 30000}
+
+
+def test_wait_gone_that_never_clears_is_reported_not_swallowed():
+    page = FakePage(fail_waits=True)
+    problems = harness._apply_actions(page, [{"wait_gone": "#busy", "timeout": 10}])
+    assert len(problems) == 1
+    assert "wait_gone" in problems[0] and "Timeout" in problems[0]
+
+
+def _steps():
+    config = json.loads((_ROOT / "e2e" / "dashboard.json").read_text(encoding="utf-8"))
+    return config["steps"]
+
+
+def test_every_transient_indicator_asserted_absent_is_waited_out():
+    unwaited = []
+    for step in _steps():
+        gone = {a["wait_gone"] for a in step.get("actions", []) if "wait_gone" in a}
+        for selector in step.get("assert", {}).get("selector_absent", []):
+            if any(word in selector for word in TRANSIENT) and selector not in gone:
+                unwaited.append((step["name"], selector))
+    assert unwaited == []
+
+
+def test_the_landscape_steps_wait_for_their_data_not_a_fixed_delay():
+    """Every landscape step waits on a selector or text it then asserts."""
+    for step in _steps():
+        if not step["name"].startswith("landscape"):
+            continue
+        actions = step["actions"]
+        assert any("wait_for" in a or "expect_text" in a for a in actions), step["name"]
+        assert not any(a.get("wait", 0) > 2500 for a in actions), step["name"]
