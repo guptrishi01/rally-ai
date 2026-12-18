@@ -15,6 +15,7 @@ const Statistics = lazy(() => import('./tabs/Statistics'))
 const FilmReview = lazy(() => import('./tabs/FilmReview'))
 const LabelTool = lazy(() => import('./label/LabelTool'))
 const PracticeReview = lazy(() => import('./practice/PracticeReview'))
+const MatchReview = lazy(() => import('./match/MatchReview'))
 
 /** `#/label` (match list) or `#/label/<staged file>`; undefined elsewhere. */
 function labelRoute(hash: string): string | null | undefined {
@@ -110,6 +111,14 @@ export default function App() {
     return (
       <Suspense fallback={<Skeleton className="h-96" />}>
         <PracticeReview key={practiceReview} sessionId={decodeURIComponent(practiceReview)} />
+      </Suspense>
+    )
+  }
+  const matchReview = hash.match(/^#\/match-review\/([^/?#]+)/)?.[1]
+  if (matchReview) {
+    return (
+      <Suspense fallback={<Skeleton className="h-96" />}>
+        <MatchReview key={matchReview} file={decodeURIComponent(matchReview)} />
       </Suspense>
     )
   }

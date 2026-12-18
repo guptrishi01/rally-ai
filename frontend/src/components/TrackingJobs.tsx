@@ -289,6 +289,11 @@ export default function TrackingJobs({ refreshKey, onReview, onStaged }: Trackin
                     Review the points
                   </button>
                 )}
+                {job.state === 'staged' && (
+                  <a className="btn btn-sm btn-ghost" href={`#/match-review/${encodeURIComponent(job.json_filename)}`}>
+                    Footage review (experimental)
+                  </a>
+                )}
                 {(job.state === 'interrupted' || job.state === 'failed') && (
                   <button
                     className="btn btn-sm"

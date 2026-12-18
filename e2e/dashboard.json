@@ -3743,6 +3743,123 @@
         ],
         "no_horizontal_scroll": true
       }
+    },
+    {
+      "name": "webkit-match-review",
+      "goto": "/#/match-review/2026-12-18_Footage-Review.json",
+      "settle": 800,
+      "actions": [
+        {
+          "wait_for": "[data-testid='match-review-video']"
+        },
+        {
+          "eval": "async () => { const sleep = (ms) => new Promise((r) => setTimeout(r, ms)); const v = document.querySelector(\"[data-testid='match-review-video']\"); for (let i = 0; i < 300 && (v.readyState < 2 || !v.videoWidth); i++) { if (i % 20 === 19 && v.readyState === 0) v.load(); await sleep(100); } if (!v.videoWidth) throw new Error('the seeded video did not decode (readyState ' + v.readyState + ')'); for (let k = 0; k < 10 && Math.abs(v.currentTime - 25.5) > 0.05; k++) { await new Promise((resolve) => { v.addEventListener('seeked', resolve, { once: true }); v.currentTime = 25.5; setTimeout(resolve, 3000); }); await sleep(150); } const page = document.querySelector(\"[data-testid='match-review']\"); for (let i = 0; i < 50 && Math.abs(Number(page.dataset.t) - 25.5) > 0.06; i++) await sleep(100); const c = document.querySelector(\"[data-testid='match-review-canvas']\"); for (let i = 0; i < 80 && c.dataset.landings !== '1'; i++) await sleep(100); }"
+        }
+      ],
+      "assert": {
+        "selector_present": [
+          "[data-testid='match-review']",
+          "[data-testid='court-map']",
+          "[data-testid='match-review-experimental']",
+          "[data-testid='match-review-points']"
+        ],
+        "text_present": [
+          "Match footage review"
+        ],
+        "eval_true": [
+          "document.querySelector(\"[data-testid='match-review']\").textContent.includes('Experimental')",
+          "document.querySelector(\"[data-stat='points'] dd\").textContent.trim() === \"2 of 5\"",
+          "document.querySelector(\"[data-stat='rally'] dd\").textContent.trim() === \"between points\"",
+          "document.querySelector(\"[data-stat='shots'] dd\").textContent.trim() === \"6 of 11\"",
+          "document.querySelector(\"[data-stat='serve'] dd\").textContent.trim() === \"1 in of 2 seen (50%)\"",
+          "document.querySelector(\"[data-stat='won'] dd\").textContent.trim() === \"none confirmed yet; 2 awaiting review\"",
+          "document.querySelector(\"[data-stroke='serve']\").textContent.trim().startsWith('serve 3')",
+          "document.querySelector(\"[data-stroke='forehand']\").textContent.trim().startsWith('forehand 1')",
+          "document.querySelector(\"[data-stroke='backhand']\").textContent.trim().startsWith('backhand 0')",
+          "document.querySelector(\"[data-testid='court-svg']\").dataset.seen === '3'",
+          "document.querySelector(\"[data-testid='court-svg']\").dataset.estimated === '1'",
+          "document.querySelectorAll(\"[data-testid='court-svg'] g[data-mark='estimated']\").length === 1",
+          "[...document.querySelectorAll(\"[data-testid='court-svg'] g[data-mark='estimated'] circle\")].every((c) => c.getAttribute('fill') === 'none' && c.getAttribute('stroke-dasharray'))",
+          "document.querySelectorAll(\"[data-testid='court-svg'] g[data-mark='measured']\").length + document.querySelectorAll(\"[data-testid='court-svg'] g[data-mark='interpolated']\").length === 3",
+          "document.querySelector(\"[data-testid='match-review-canvas']\").dataset.landings === '1'",
+          "(() => { const c = document.querySelector(\"[data-testid='match-review-canvas']\"); const d = c.getContext('2d').getImageData(0, 0, c.width, c.height).data; let n = 0; for (let i = 3; i < d.length; i += 4) if (d[i] > 0) n++; return n > 100 })()",
+          "document.querySelector(\"tr[data-point='s1g1p1'] [data-winner]\").dataset.winner === 'none' && document.querySelector(\"tr[data-point='s1g1p1'] [data-winner]\").textContent.includes('awaiting review')",
+          "document.querySelector(\"tr[data-point='s1g1p2'] [data-winner]\").dataset.winner === 'none'",
+          "document.querySelector(\"tr[data-point='s1g1p3'] [data-winner]\").dataset.winner === 'none' && document.querySelector(\"tr[data-point='s1g1p3'] [data-winner]\").textContent.includes('no confident winner')",
+          "document.querySelector(\"tr[data-point='s1g1p4'] [data-winner]\").dataset.winner === 'true' && document.querySelector(\"tr[data-point='s1g1p4'] [data-winner]\").textContent.includes('confirmed by you')",
+          "document.querySelector(\"tr[data-point='s1g2p1'] [data-winner]\").dataset.winner === 'false' && document.querySelector(\"tr[data-point='s1g2p1'] [data-winner]\").textContent.includes('confirmed by the footage check')"
+        ],
+        "text_absent": [
+          "km/h",
+          "mph",
+          "undefined",
+          "NaN",
+          "[object Object]"
+        ],
+        "no_horizontal_scroll": true
+      }
+    },
+    {
+      "name": "match-review-no-video",
+      "goto": "/#/match-review/2026-09-02_Sam.json",
+      "settle": 600,
+      "actions": [
+        {
+          "wait_for": "[data-testid='match-review-novideo']"
+        },
+        {
+          "eval": "async () => { const s = document.querySelector(\"[data-testid='match-review-slider']\"); const set = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set; set.call(s, s.max); s.dispatchEvent(new Event('input', { bubbles: true })); await new Promise((r) => setTimeout(r, 300)); }"
+        }
+      ],
+      "assert": {
+        "selector_present": [
+          "[data-testid='match-review-slider']",
+          "[data-testid='court-map']",
+          "[data-testid='match-review-experimental']"
+        ],
+        "selector_absent": [
+          "[data-testid='match-review-video']"
+        ],
+        "eval_true": [
+          "document.querySelector(\"[data-testid='match-review-novideo']\").textContent.includes('match.mp4')",
+          "document.querySelector(\"[data-stat='points'] dd\").textContent.trim() === \"24 of 24\"",
+          "document.querySelector(\"[data-stat='shots'] dd\").textContent.trim() === \"86 of 86\"",
+          "document.querySelector(\"[data-stat='serve'] dd\").textContent.trim() === \"12 unknown\"",
+          "document.querySelector(\"[data-stat='won'] dd\").textContent.trim() === \"none confirmed yet; 24 awaiting review\"",
+          "document.querySelector(\"[data-testid='court-svg']\").dataset.seen === '69'",
+          "document.querySelector(\"[data-testid='court-svg']\").dataset.estimated === '17'",
+          "document.querySelectorAll(\"[data-testid='court-svg'] g[data-mark='estimated']\").length === 17",
+          "[...document.querySelectorAll(\"[data-testid='match-review-points'] [data-winner]\")].every((c) => c.dataset.winner === 'none')"
+        ],
+        "text_absent": [
+          "km/h",
+          "mph",
+          "undefined",
+          "NaN",
+          "[object Object]"
+        ],
+        "no_horizontal_scroll": true
+      }
+    },
+    {
+      "name": "match-review-refused",
+      "goto": "/#/match-review/2026-09-07_Riley.json",
+      "settle": 600,
+      "actions": [
+        {
+          "wait_for": "[data-testid='match-review-error']"
+        }
+      ],
+      "assert": {
+        "selector_absent": [
+          "[data-testid='match-review-video']",
+          "[data-testid='court-map']"
+        ],
+        "eval_true": [
+          "document.querySelector(\"[data-testid='match-review-error']\").textContent.includes('own tracking')"
+        ],
+        "no_horizontal_scroll": true
+      }
     }
   ]
 }

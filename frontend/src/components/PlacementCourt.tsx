@@ -3,27 +3,18 @@ import { api, ApiError } from '../api'
 import type { Bounce, Placement } from '../types'
 import Skeleton from './Skeleton'
 
-// Court geometry in metres (ITF). The origin is the centre of the hitter's
-// baseline: every bounce arrives already turned to face the hitter's way.
-const LENGTH = 23.77
-const NET = LENGTH / 2
-const HALF_DOUBLES = 5.485
-const HALF_SINGLES = 4.115
-const SERVICE = 6.4
-// What is drawn around the court, so long and wide balls still show.
-const MARGIN_X = 2.2
-const MARGIN_Y = 3.2
-const SCALE = 20 // viewBox units per metre
-const VIEW_W = (HALF_DOUBLES + MARGIN_X) * 2 * SCALE
-const VIEW_H = (LENGTH + MARGIN_Y * 2) * SCALE
-
-/** Court metres -> viewBox units; the hitter's baseline is at the bottom. */
-function sx(x: number) {
-  return (x + HALF_DOUBLES + MARGIN_X) * SCALE
-}
-function sy(y: number) {
-  return (LENGTH + MARGIN_Y - y) * SCALE
-}
+import {
+  HALF_DOUBLES,
+  HALF_SINGLES,
+  LENGTH,
+  NET,
+  SERVICE,
+  SCALE,
+  VIEW_H,
+  VIEW_W,
+  sx,
+  sy,
+} from './courtGeometry'
 
 type Who = 'me' | 'opponent'
 type Kind = 'all' | 'serve' | 'rally'
@@ -102,7 +93,7 @@ function areaRows(bounces: Bounce[]) {
   })
 }
 
-function Court() {
+export function Court() {
   const line = { stroke: 'var(--color-line-strong)', strokeWidth: 1.5, vectorEffect: 'non-scaling-stroke' as const }
   return (
     <g>
