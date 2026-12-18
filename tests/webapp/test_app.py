@@ -1226,3 +1226,17 @@ def test_a_failed_reflection_is_a_502_with_the_reason(client, finalized_match_id
 
     assert response.status_code == 502
     assert response.get_json()["error"]
+
+
+def test_a_staged_file_whose_match_is_already_in_the_database_is_listed_as_loaded(
+    client, xlsx_bytes, finalized_match_id
+):
+    """Finalized before loaded_match_id existed: finalize would refuse it
+    ("already loaded"), so the list must not offer it as waiting on review."""
+    _upload(client, xlsx_bytes)  # 2026-08-06 vs Alex, the row finalized_match_id holds
+
+    listed = {m["json_filename"]: m for m in client.get("/api/pending").get_json()}
+
+    entry = listed["2026-08-06_Alex.json"]
+    assert entry["loaded"] is True
+    assert "already in your stats" in entry["note"]
