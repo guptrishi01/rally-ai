@@ -9,6 +9,7 @@ attribute-level escaping internally — never raw user/AI text.
 
 from __future__ import annotations
 
+from collections import Counter
 from pathlib import Path
 
 from jinja2 import Environment, FileSystemLoader, select_autoescape
@@ -176,20 +177,27 @@ def render_history_report(matches: list[MatchStats]) -> str:
     """
     template = _env.get_template("history_report.html.jinja")
 
+    # A date alone names two same-day matches identically on the x axis and
+    # in the hover; the opponent tells them apart.
+    dates = Counter(m.date for m in matches)
+
+    def label(m: MatchStats) -> str:
+        return m.date if dates[m.date] == 1 else f"{m.date} vs. {m.opponent}"
+
     # A match with no data for a figure is left off that line rather than
     # plotted at 0.
     fs_points = [
-        charts.LinePoint(m.date, m.serving.first_serve_pct)
+        charts.LinePoint(label(m), m.serving.first_serve_pct)
         for m in matches
         if m.serving.first_serve_pct is not None
     ]
     ue_points = [
-        charts.LinePoint(m.date, m.point_outcomes.winner_to_ue_ratio)
+        charts.LinePoint(label(m), m.point_outcomes.winner_to_ue_ratio)
         for m in matches
         if m.point_outcomes.winner_to_ue_ratio is not None
     ]
     bp_points = [
-        charts.LinePoint(m.date, m.receiving.break_point_conversion_pct)
+        charts.LinePoint(label(m), m.receiving.break_point_conversion_pct)
         for m in matches
         if m.receiving.break_point_conversion_pct is not None
     ]
@@ -198,7 +206,7 @@ def render_history_report(matches: list[MatchStats]) -> str:
     games_chart = charts.multi_line_chart(
         "games-trend",
         "Service Hold % and Return Win % Over Time",
-        [m.date for m in matches],
+        [label(m) for m in matches],
         [
             charts.LineSeries("Service hold %", [m.serving.service_hold_pct for m in matches]),
             charts.LineSeries("Return win %", [m.receiving.return_win_pct for m in matches]),
