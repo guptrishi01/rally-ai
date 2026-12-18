@@ -53,6 +53,7 @@ export default function ShotCorrections({
     setDrafts(Object.fromEntries(next.shots.map((s) => [s.id, draftOf(s)])))
   }
 
+  const [attempt, setAttempt] = useState(0)
   useEffect(() => {
     let live = true
     api
@@ -62,7 +63,7 @@ export default function ShotCorrections({
     return () => {
       live = false
     }
-  }, [jsonFilename, sourcePointNumber])
+  }, [jsonFilename, sourcePointNumber, attempt])
 
   useEffect(() => () => {
     if (preview) URL.revokeObjectURL(preview.frame.url)
@@ -70,9 +71,20 @@ export default function ShotCorrections({
 
   if (error && !view) {
     return (
-      <p className="mt-4 text-[13px]" style={{ color: 'var(--color-loss)' }}>
-        {error}
-      </p>
+      <div className="mt-4 flex flex-wrap items-center gap-3 text-[13px]" role="alert">
+        <span style={{ color: 'var(--color-loss)' }}>Could not load the shots. {error}</span>
+        <button
+          type="button"
+          className="btn btn-ghost btn-sm"
+          data-testid="shots-load-retry"
+          onClick={() => {
+            setError(null)
+            setAttempt((n) => n + 1)
+          }}
+        >
+          Try again
+        </button>
+      </div>
     )
   }
   if (!view) return <p className="eyebrow mt-4">Loading shots…</p>
