@@ -797,6 +797,55 @@
       }
     },
     {
+      "name": "journal-switch-mid-save",
+      "viewports": [
+        "desktop"
+      ],
+      "goto": "/",
+      "settle": 800,
+      "actions": [
+        {
+          "click": "header nav button:nth-child(2)"
+        },
+        {
+          "wait_for": "[data-testid='journal-save']"
+        },
+        {
+          "eval": "() => { const real = window.fetch; window.fetch = (input, init) => { const url = String(input && input.url ? input.url : input); if (url.endsWith('/journal') && init && init.method === 'PUT') return new Promise((r) => setTimeout(r, 1500)).then(() => real(input, init)); if (url.endsWith('/coach')) return new Promise((r) => setTimeout(r, 1500)).then(() => new Response(JSON.stringify({ match_id: 2, generated_at: '2026-11-01T00:00:00+00:00', model: 'm', journal_text: '', feedback: 'ZZ a late reflection.', stats_fingerprint: 'x', made_from_earlier_stats: false }), { status: 200, headers: { 'Content-Type': 'application/json' } })); return real(input, init) } }"
+        },
+        {
+          "fill": [
+            "main textarea",
+            "Saved on the other match."
+          ]
+        },
+        {
+          "click": "[data-testid='journal-save']"
+        },
+        {
+          "click": "button:has-text('Get a reflection')"
+        },
+        {
+          "click": "[data-testid='journal-note-1']"
+        },
+        {
+          "wait": 2200
+        }
+      ],
+      "assert": {
+        "selector_absent": [
+          "[data-testid='journal-saved']"
+        ],
+        "text_absent": [
+          "ZZ a late reflection.",
+          "undefined",
+          "NaN",
+          "[object Object]"
+        ],
+        "no_horizontal_scroll": true
+      }
+    },
+    {
       "name": "journal-practice-note",
       "goto": "/",
       "settle": 800,
