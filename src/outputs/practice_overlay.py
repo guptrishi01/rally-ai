@@ -41,6 +41,7 @@ from __future__ import annotations
 import bisect
 import json
 import logging
+import os
 import shutil
 import tempfile
 import time
@@ -1108,11 +1109,18 @@ def render_practice_overlay(
             )
         render_seconds = time.monotonic() - render_began
         tell(PracticeRenderProgress("joining", 1.0, f"Joining {len(parts)} part(s)."))
-        media.concat(parts, out, "h264")
+        # Joined and checked under another name, then moved into place whole:
+        # a run stopped part-way never leaves a half-written video under the
+        # output's own name (the web app plays what is there).
+        joined = workdir / f"joined{out.suffix or '.mp4'}"
+        media.concat(parts, joined, "h264")
+        tell(PracticeRenderProgress("verifying", 1.0, f"Checking {out.name} decodes cleanly."))
+        probed = media.probe(joined)
+        decode_errors = media.decode_errors(joined)[:20]
+        size_bytes, digest = joined.stat().st_size, media.sha256(joined)
+        os.replace(joined, out)
     finally:
         shutil.rmtree(workdir, ignore_errors=True)
-    tell(PracticeRenderProgress("verifying", 1.0, f"Checking {out.name} decodes cleanly."))
-    probed = media.probe(out)
     stats = run.stats
     notes = [
         "Ball speed is not measured in practice mode, so none is shown.",
@@ -1131,8 +1139,8 @@ def render_practice_overlay(
         "resolution": probed.resolution,
         "duration_seconds": round(probed.duration, 3),
         "video_codec": probed.video_codec,
-        "size_bytes": out.stat().st_size,
-        "sha256": media.sha256(out),
+        "size_bytes": size_bytes,
+        "sha256": digest,
         "generated_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
         "render_seconds": round(time.monotonic() - began, 1),
         "source_video": video.name,
@@ -1152,11 +1160,15 @@ def render_practice_overlay(
         },
         "counts": _counts(session),
         "segments": manifest_segments,
-        "decode_errors": media.decode_errors(out)[:20],
+        "decode_errors": decode_errors,
         "notes": notes,
     }
+    # Written last, and atomically: its presence beside the overlay is what
+    # says the render finished (webapp/practice.py).
     path = out.with_suffix(".json")
-    path.write_text(json.dumps(manifest, indent=2), encoding="utf-8")
+    temporary = path.with_name(path.name + ".tmp")
+    temporary.write_text(json.dumps(manifest, indent=2), encoding="utf-8")
+    os.replace(temporary, path)
     tell(
         PracticeRenderProgress(
             "done", 1.0, f"{out.name}: {manifest['resolution']}, {manifest['duration_seconds']} s"

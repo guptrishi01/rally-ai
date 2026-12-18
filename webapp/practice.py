@@ -532,11 +532,23 @@ class PracticeJobs:
         found = sorted(folder.glob(f"*{SESSION_SUFFIX}"), key=lambda p: p.stat().st_mtime)
         return found[-1] if found else None
 
+    def manifest_path(self, session_id: str) -> Path:
+        """The renderer's manifest, written beside the overlay with a .json suffix."""
+        return self.overlay_path(session_id).with_suffix(".json")
+
     def _outcome(self, session_id: str, kind: str) -> Path | None:
+        """The file whose presence means a job finished, if it is there.
+
+        A render's is its manifest, not the overlay: scripts/render_practice.py
+        writes the manifest last, after the video is complete and checked, so
+        an overlay with no manifest as new as the job is a render that was
+        stopped part-way (the machine slept, the process was killed) and is
+        never offered for playing.
+        """
         if kind == "track":
             return self.session_file(session_id)
-        overlay = self.overlay_path(session_id)
-        return overlay if overlay.is_file() else None
+        overlay, manifest = self.overlay_path(session_id), self.manifest_path(session_id)
+        return manifest if overlay.is_file() and manifest.is_file() else None
 
     def _job_view(self, session_id: str, kind: str, job: dict | None) -> dict:
         """One job's state: none / ready / running / done / failed / interrupted."""
@@ -634,15 +646,11 @@ class PracticeJobs:
         scripts/render_practice.py writes it as the output's name with a
         .json suffix (skeleton-overlay.mp4 -> skeleton-overlay.json).
         """
-        overlay = self.overlay_path(session_id)
-        for candidate in (overlay.with_suffix(".json"),):
-            try:
-                data = json.loads(candidate.read_text(encoding="utf-8"))
-            except (OSError, ValueError):
-                continue
-            if isinstance(data, dict):
-                return _without_speeds(data)
-        return None
+        try:
+            data = json.loads(self.manifest_path(session_id).read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return None
+        return _without_speeds(data) if isinstance(data, dict) else None
 
     def list(self) -> list[dict]:
         """Every received practice session, newest first."""
