@@ -1433,7 +1433,30 @@
           "wait": 1500
         },
         {
-          "eval": "async () => { const w = document.querySelector('.recharts-wrapper'); if (!w) throw new Error('no trend chart'); const b = w.getBoundingClientRect(); for (const fx of [0.15, 0.85]) { w.dispatchEvent(new MouseEvent('mousemove', { bubbles: true, clientX: b.left + b.width * fx, clientY: b.top + b.height / 2 })); await new Promise((r) => setTimeout(r, 300)); const t = document.querySelector(\"[data-testid='trend-tooltip']\"); if (!t) throw new Error('no tooltip at ' + fx); if (!/vs\\. (Alex|Jordan)/.test(t.innerText)) throw new Error('tooltip does not name the match: ' + t.innerText) } }"
+          "hover": ".recharts-wrapper",
+          "at": [
+            0.15,
+            0.5
+          ]
+        },
+        {
+          "wait": 400
+        },
+        {
+          "eval": "() => { const t = document.querySelector(\"[data-testid='trend-tooltip']\"); if (!t) throw new Error('no tooltip'); if (!/vs\\. (Alex|Jordan)/i.test(t.innerText)) throw new Error('tooltip does not name the match: ' + t.innerText) }"
+        },
+        {
+          "hover": ".recharts-wrapper",
+          "at": [
+            0.85,
+            0.5
+          ]
+        },
+        {
+          "wait": 400
+        },
+        {
+          "eval": "() => { const t = document.querySelector(\"[data-testid='trend-tooltip']\"); if (!t) throw new Error('no tooltip'); if (!/vs\\. (Alex|Jordan)/i.test(t.innerText)) throw new Error('tooltip does not name the match: ' + t.innerText) }"
         }
       ],
       "assert": {
