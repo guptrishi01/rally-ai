@@ -134,7 +134,7 @@ export default function PracticeReview({ sessionId }: Props) {
       ctx.stroke()
       ctx.restore()
     }
-    if (!video.paused) {
+    if (!video.paused && !document.hidden) {
       const f = frames.current
       f.count += 1
       const clockNow = performance.now()
@@ -210,6 +210,12 @@ export default function PracticeReview({ sessionId }: Props) {
     video.addEventListener('timeupdate', tickle)
     video.addEventListener('loadeddata', snapshot)
     video.addEventListener('error', check)
+    // A hidden tab presents no frames; the rate restarts when it is seen again.
+    const visible = () => {
+      frames.current = { count: 0, since: 0 }
+      if (!document.hidden) redraw()
+    }
+    document.addEventListener('visibilitychange', visible)
     // Already loaded (a remount): take the still on the next frame, not inside the effect.
     const early = video.readyState >= 2 ? requestAnimationFrame(snapshot) : 0
     const observer = new ResizeObserver(redraw)
@@ -224,6 +230,7 @@ export default function PracticeReview({ sessionId }: Props) {
       video.removeEventListener('timeupdate', tickle)
       video.removeEventListener('loadeddata', snapshot)
       video.removeEventListener('error', check)
+      document.removeEventListener('visibilitychange', visible)
       observer.disconnect()
     }
   }, [doc, draw])
