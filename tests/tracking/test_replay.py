@@ -550,3 +550,85 @@ def test_the_settings_a_replay_compares_cover_linking_and_events():
         ]
         == 1.5
     )
+
+
+# --------------------------------------------------------------------------
+# Linking once, events many times; a replay as a checkpoint
+# --------------------------------------------------------------------------
+
+
+def test_linking_once_then_replaying_events_matches_a_whole_replay(tracked):
+    config = tracked.pipeline.config
+    linked = replay.link_chunk(tracked.folder, 1, config)
+    assert linked.audio_source == "cached" and linked.notes == ()
+    assert linked.checkpoint.window.index == 1
+    whole = replay.replay_chunk(tracked.folder, 1, config)
+    again = replay.replay_linked(linked, config)
+    assert again.hits == whole.hits and again.bounces == whole.bounces
+    assert again.nets == whole.nets and again.changed == ()
+    # Only the events change when only event settings do; the ball is reused.
+    blind = replace(config, events=replace(config.events, min_kink_mps=1e6))
+    stricter = replay.replay_linked(linked, blind)
+    assert stricter.changed == ("events",)
+    assert len(stricter.events.hits) < len(again.events.hits)
+    frames = [o.frame for o in again.events.ball.observations]
+    assert [o.frame for o in stricter.events.ball.observations] == frames
+
+
+def test_a_linked_chunk_carries_fresh_audio_and_its_notes(tracked):
+    config = tracked.pipeline.config
+    silent = replay.link_chunk(tracked.folder, 0, config, audio=None)
+    assert silent.audio is None and silent.audio_source == "none"
+    deaf = replace(config, events=replace(config.events, audio_min_strength=99.0))
+    noted = replay.link_chunk(tracked.folder, 0, deaf)
+    assert any("audio settings" in note for note in noted.notes)
+    assert replay.replay_linked(noted, deaf).notes == noted.notes
+
+
+def test_replay_linked_uses_the_shipped_settings_when_given_none(tracked):
+    linked = replay.link_chunk(tracked.folder, 0, tracked.pipeline.config)
+    seen = []
+
+    def spy(ball, players, calibration, audio, events_config):
+        """Records the event settings the rules were given."""
+        seen.append(events_config)
+        from tracking import events
+
+        return events.detect_events(ball, players, calibration, audio, events_config)
+
+    replay.replay_linked(linked, event_detector=spy)
+    assert seen == [EventConfig()]
+
+
+def test_an_unchanged_replay_as_a_checkpoint_is_the_checkpoint(tracked):
+    store = tp.CheckpointStore(tracked.folder)
+    for index in replay.sidecar_indexes(tracked.folder):
+        checkpoint = store.load_chunk(index)
+        rebuilt = replay.replayed_checkpoint(
+            replay.replay_chunk(tracked.folder, index, tracked.pipeline.config)
+        )
+        assert rebuilt.hits == checkpoint.hits and rebuilt.bounces == checkpoint.bounces
+        assert rebuilt.nets == checkpoint.nets and rebuilt.discards == checkpoint.discards
+        assert rebuilt.discarded_kinks == checkpoint.discarded_kinks
+        for name in ("frame_numbers", "frame_pts", "state", "confidence", "image_xy", "segment"):
+            assert np.array_equal(
+                getattr(rebuilt.ball, name), getattr(checkpoint.ball, name), equal_nan=True
+            ), name
+        # What was decided before the events is kept as it was.
+        assert rebuilt.near == checkpoint.near and rebuilt.poses == checkpoint.poses
+        assert rebuilt.window == checkpoint.window
+
+
+def test_a_replay_with_other_settings_replaces_the_checkpoints_events(tracked):
+    config = tracked.pipeline.config
+    blind = replace(config, events=replace(config.events, min_kink_mps=1e6))
+    result = replay.replay_chunk(tracked.folder, 0, blind)
+    rebuilt = replay.replayed_checkpoint(result)
+    assert rebuilt.hits == result.hits != result.checkpoint.hits
+    assert rebuilt.bounces == result.bounces
+
+
+def test_a_replay_whose_discards_were_capped_keeps_their_count(tracked):
+    result = replay.replay_chunk(tracked.folder, 0, tracked.pipeline.config)
+    capped = replace(result, events=replace(result.events, discarded_kinks=10_000))
+    assert replay.replayed_checkpoint(capped).discarded_kinks == 10_000
