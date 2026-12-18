@@ -795,3 +795,17 @@ def test_a_laptop_killed_mid_complete_lets_the_phone_finish_after_a_restart(
     assert again.status_code == 200, again.get_json()
     assert again.get_json()["tracking"]["state"] == "ready"
     assert launcher.launches == []
+
+
+def test_a_repeated_complete_before_tracking_does_not_warn_the_file_is_gone(
+    client, token, launcher, caplog
+):
+    """A video waiting to be tracked has no staged file yet - the tracker
+    writes it. A repeat /complete (a phone that timed out, the 12 GiB soak's
+    retry) logged 'staged file ... is gone' as a WARNING for every one."""
+    submission_id = _video_submission(client, token)
+    assert _complete(client, token, submission_id).status_code == 200
+    with caplog.at_level("WARNING"):
+        again = _complete(client, token, submission_id)
+    assert again.status_code == 200
+    assert not [r for r in caplog.records if "is gone" in r.getMessage()]

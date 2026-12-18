@@ -2098,6 +2098,10 @@ def create_api_blueprint(
             if live is not None:
                 payload["tracking"] = _tracking_summary(live)
         json_path = _resolve_pending_path(str(submission.json_filename))
+        if json_path is None and "tracking" in payload:
+            # Waiting for (or in) tracking: the tracker writes the staged
+            # file, so there is none yet - nothing is missing.
+            return payload
         if json_path is None:
             logger.warning(
                 "Submission %s: staged file %s is gone", submission.submission_id,
