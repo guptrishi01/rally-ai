@@ -481,3 +481,48 @@ def test_the_document_cache_is_bounded_and_rebuilt_only_on_change(
     assert jobs.document(SID)["skeleton_job"]["state"] == "none"
     jobs.start(SID, "rallies", 15)
     assert jobs.document(SID)["skeleton_job"]["state"] == "running"
+
+
+# --- critic round 3 (R3-X8) -----------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "job",
+    [
+        {"pid": 4242},  # no started_at
+        {"pid": "not a number", "started_at": 1.0},
+        {"pid": 4242, "started_at": "yesterday"},
+        {"pid": None, "started_at": None, "options": "x"},
+    ],
+)
+def test_a_damaged_job_file_is_a_stopped_run_not_a_500(client, folder, job):
+    (folder / "review").mkdir(exist_ok=True)
+    (folder / "review" / "skeleton-job.json").write_text(json.dumps(job), encoding="utf-8")
+    response = _review(client)
+    assert response.status_code == 200
+    state = response.get_json()["skeleton_job"]
+    assert state["state"] == "failed" and "compute it again" in state["error"]
+
+
+def test_two_requests_at_once_build_the_document_once(
+    webapp_config, folder, launcher, monkeypatch
+):
+    import threading
+    import time
+
+    jobs = SkeletonJobs(_store(webapp_config, launcher))
+    built = []
+    real = pr.review_document
+
+    def slow(*args, **kwargs):
+        built.append(1)
+        time.sleep(0.2)
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(pr, "review_document", slow)
+    threads = [threading.Thread(target=jobs.document, args=(SID,)) for _ in range(4)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join()
+    assert len(built) == 1

@@ -13,12 +13,17 @@ from __future__ import annotations
 
 import json
 import math
+import shutil
+import subprocess
+from pathlib import Path
 
 import pytest
 
 from outputs import match_review as mr
 from outputs import timeline
 from tests.outputs.conftest import GUEST, HOMOGRAPHY, HOST
+
+_FRONTEND = Path(__file__).resolve().parents[2] / "frontend" / "src"
 
 URL = "/api/pending/2026-08-21_Opponent.json/footage-review/video"
 
@@ -237,3 +242,108 @@ def test_a_match_with_no_calibration_has_no_projection(record):
     doc = _doc(record)
     assert doc["calibration"] is None
     assert "picture" in " ".join(doc["not_measured"])
+
+
+# --- a point with no start time (R3-X4) -----------------------------------------
+
+
+def _without_start(doc, index):
+    """The document with one point's start (and end) time missing."""
+    doc = json.loads(json.dumps(doc))
+    doc["points"]["start"][index] = None
+    doc["points"]["end"][index] = None
+    return doc
+
+
+def test_a_point_with_no_start_time_is_counted_apart_not_from_zero(record):
+    whole = _doc(record)
+    doc = _without_start(whole, 1)
+    before = mr.stats_at(doc, 5.0)
+    assert before["points_started"] == 0 and before["current_point"] is None
+    assert before["points_no_time"] == 1
+    end = mr.stats_at(doc, math.inf)
+    assert end["points_started"] == whole["summary"]["points_started"] - 1
+    assert end["points_no_time"] == 1
+    # It is in no running figure: neither served nor finished.
+    served = sum(end["serve"].values())
+    assert served == sum(whole["summary"]["serve"].values()) - 1
+    assert sum(end["confirmed"].values()) == sum(whole["summary"]["confirmed"].values()) - 1
+    assert whole["summary"]["points_no_time"] == 0
+
+
+def test_a_point_with_an_end_but_no_start_is_still_left_out(record):
+    doc = _doc(record)
+    doc = json.loads(json.dumps(doc))
+    doc["points"]["start"][0] = None
+    now = mr.stats_at(doc, math.inf)
+    assert now["points_no_time"] == 1
+    assert sum(now["confirmed"].values()) == sum(doc["summary"]["confirmed"].values()) - 1
+
+
+@pytest.mark.skipif(shutil.which("node") is None, reason="needs Node to run the browser's figures")
+def test_the_browser_counts_the_same_figures_with_and_without_start_times(record, tmp_path):
+    whole = _doc(record)
+    docs = [whole, _without_start(whole, 1), _without_start(whole, 0)]
+    times = [0.0, 5.0, 11.5, 18.0, 24.5, 1e9]
+    source = (_FRONTEND / "match" / "matchReviewMath.ts").read_text(encoding="utf-8")
+    assert "from './matchReviewApi'" in source
+    (tmp_path / "math.ts").write_text(
+        source.replace("from './matchReviewApi'", "from './matchReviewApi.ts'"), encoding="utf-8"
+    )
+    (tmp_path / "matchReviewApi.ts").write_text(
+        f"export const STROKE_GROUPS = {json.dumps(list(mr.STROKE_GROUPS))}\n", encoding="utf-8"
+    )
+    (tmp_path / "docs.json").write_text(json.dumps(docs), encoding="utf-8")
+    script = (
+        "import { readFileSync } from 'node:fs';"
+        f"const docs = JSON.parse(readFileSync({json.dumps(str(tmp_path / 'docs.json'))}, 'utf8'));"
+        f"const m = await import({json.dumps((tmp_path / 'math.ts').as_uri())});"
+        f"console.log(JSON.stringify(docs.map((d) => {json.dumps(times)}"
+        ".map((t) => m.matchStatsAt(d, t)))))"
+    )
+    done = subprocess.run(
+        ["node", "--input-type=module", "-e", script],
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        timeout=60,
+    )
+    if done.returncode != 0 and "Unknown file extension" in done.stderr:
+        pytest.skip("this Node cannot load TypeScript directly")
+    assert done.returncode == 0, done.stderr
+    assert json.loads(done.stdout) == [[mr.stats_at(d, t) for t in times] for d in docs]
+
+
+@pytest.mark.skipif(shutil.which("node") is None, reason="needs Node to run the browser's rule")
+def test_the_caption_finds_the_latest_shot_even_when_times_are_not_in_order(tmp_path):
+    """Critic round 3 (R3-X7): the caption binary-searched shot times, which
+    a shot with no time or a shot added in review leaves out of order."""
+    source = (_FRONTEND / "match" / "matchReviewMath.ts").read_text(encoding="utf-8")
+    (tmp_path / "math.ts").write_text(
+        source.replace("from './matchReviewApi'", "from './matchReviewApi.ts'"), encoding="utf-8"
+    )
+    (tmp_path / "matchReviewApi.ts").write_text("export const STROKE_GROUPS = []", "utf-8")
+    #            0     1     2    3     4    5 (between points)  6 (added late, earlier time)
+    times = [10.0, None, 12.0, 30.0, 31.0, 33.0, 11.0]
+    point = [0, 0, 0, 1, 1, -1, 0]
+    asked = [9.0, 10.5, 11.5, 12.5, 30.5, 34.0]
+    script = (
+        f"const m = await import({json.dumps((tmp_path / 'math.ts').as_uri())});"
+        f"console.log(JSON.stringify({json.dumps(asked)}.map((t) => "
+        f"m.lastShotAtOrBefore({json.dumps(times)}, {json.dumps(point)}, t))))"
+    )
+    done = subprocess.run(
+        ["node", "--input-type=module", "-e", script],
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        timeout=60,
+    )
+    if done.returncode != 0 and "Unknown file extension" in done.stderr:
+        pytest.skip("this Node cannot load TypeScript directly")
+    assert done.returncode == 0, done.stderr
+    # Nothing yet; shot 0; the added shot 6 (11.0 s); shot 2; shot 3; shot 4
+    # (the 33.0 s ball is between points and never captioned).
+    assert json.loads(done.stdout) == [-1, 0, 6, 2, 3, 4]
+    draw = (_FRONTEND / "match" / "matchDraw.ts").read_text(encoding="utf-8")
+    assert "lastShotAtOrBefore(s.t, s.point, t)" in draw

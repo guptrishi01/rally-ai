@@ -188,6 +188,8 @@ def soak(size: int, chunk: int, seed: int, workdir: Path, stage: bool) -> dict:
     restart_at = len(windows) // 2
     # At least one of each, whatever the dice say.
     duplicate_at = len(windows) // 4
+    # Drawn from its own generator, so the rest of the run's dice are unmoved.
+    cut_off_at = random.Random(seed ^ 0x5EED).randrange(len(windows))
     abandon_at = len(windows) // 3
     sent: set[int] = set()
 
@@ -224,7 +226,7 @@ def soak(size: int, chunk: int, seed: int, workdir: Path, stage: bool) -> dict:
             stats["corrupted_rejected"] += 1
             # Fall through: the phone resends the same bytes, intact.
 
-        if rng.random() < 0.02:
+        if rng.random() < 0.02 or index == cut_off_at:
             # The connection drops mid-body: fewer bytes than declared.
             cut = data[: max(1, len(data) // 3)]
             response = phone.put(sid, slot, cut, start, size, declared_length=len(data))
@@ -263,6 +265,9 @@ def soak(size: int, chunk: int, seed: int, workdir: Path, stage: bool) -> dict:
             stats["abandoned_and_resumed"] += 1
 
     _check(phone.missing(sid, slot) == [], f"bytes still missing: {phone.missing(sid, slot)}")
+    # A run that never tried an interruption has not shown it is survived.
+    for counter in ("cut_off_requests", "corrupted_rejected", "duplicates"):
+        _check(stats[counter] >= 1, f"the run never exercised {counter}")
     stats["upload_s"] = round(time.perf_counter() - upload_started, 1)
 
     assembled = webapp_config.submissions_dir / sid / slot
@@ -526,6 +531,47 @@ def soak_practice_http(size: int, chunk: int, seed: int, workdir: Path) -> dict:
 _HTTP_KINDS = ("practice", "match-video", "match-export")
 
 
+MIN_HTTP_CHUNKS = 7
+"""The fewest chunks that give every --http interruption a chunk of its own."""
+
+_INTERRUPTION_SHARES = (
+    ("cut_off", 0.20), ("restart", 0.40), ("duplicate", 0.55),
+    ("out_of_order", 0.65), ("quiet", 0.75),
+)  # fmt: skip
+_INTERRUPTION_MARKS = frozenset(
+    {"cut_off_at_byte", "restart_at_byte", "duplicate_at_byte", "out_of_order_at_byte", "quiet_s"}
+)
+
+
+def interruption_plan(chunks: int) -> dict[str, int]:
+    """Which chunk each --http interruption happens at, none sharing a chunk.
+
+    Out of order sends the following chunk first, so it takes two; the quiet
+    spell moves one later when it would land on the second of them.
+
+    Args:
+        chunks: How many chunks the recording is sent in.
+
+    Returns:
+        Interruption name to chunk index, each from 1 to chunks - 1.
+
+    Raises:
+        SoakFailure: When there are too few chunks for every interruption to
+            have its own (the run would pass without exercising them).
+    """
+    at = {name: int(chunks * share) for name, share in _INTERRUPTION_SHARES}
+    if at["quiet"] == at["out_of_order"] + 1:
+        at["quiet"] += 1
+    used = [*at.values(), at["out_of_order"] + 1]
+    apart = len(set(used)) == len(used) and min(used) >= 1 and max(used) <= chunks - 1
+    _check(
+        apart,
+        f"{chunks} chunk(s) cannot give each interruption its own chunk: send at least "
+        f"{MIN_HTTP_CHUNKS} (a larger file or a smaller --chunk-mb).",
+    )
+    return at
+
+
 def _http_metadata(kind: str, seed: int) -> dict:
     """The metadata a phone sends for each kind of HTTP soak."""
     if kind == "practice":
@@ -642,9 +688,7 @@ def soak_http(kind: str, size: int, chunk: int, seed: int, workdir: Path, port: 
         slot = source.name
         windows = [(a, min(size, a + chunk) - 1) for a in range(0, size, chunk)]
         n = len(windows)
-        at = {name: min(n - 2, max(1, int(n * share))) for name, share in (
-            ("cut_off", 0.20), ("restart", 0.40), ("duplicate", 0.55),
-            ("out_of_order", 0.65), ("quiet", 0.75))}
+        at = interruption_plan(n)
         stats["chunks"] = n
         stats["interruptions"] = {}
 
@@ -698,6 +742,8 @@ def soak_http(kind: str, size: int, chunk: int, seed: int, workdir: Path, port: 
         stats["upload_s"] = round(upload_s, 1)
         stats["upload_mb_per_s"] = round(size / _MB / upload_s, 1)
         _check(phone.slot(sid, slot)["missing_ranges"] == [], "bytes still missing")
+        skipped = sorted(_INTERRUPTION_MARKS - set(stats["interruptions"]))
+        _check(not skipped, f"interruptions planned but never exercised: {skipped}")
 
         verify_started = time.perf_counter()
         status, declared = phone.call(

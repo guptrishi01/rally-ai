@@ -40,6 +40,10 @@ logger = logging.getLogger(__name__)
 CACHE_SIZE = 2
 
 
+class UnreadableStagedMatch(Exception):
+    """A staged file that is gone, damaged or not a staged match."""
+
+
 def register_match_review_routes(
     api: Blueprint, webapp_config: WebAppConfig, resolve_pending
 ) -> None:
@@ -59,7 +63,21 @@ def register_match_review_routes(
 
         Raises:
             NotTrackedError: For a SwingVision import.
+            UnreadableStagedMatch: For a file that is gone or is not a
+                staged match.
         """
+        try:
+            return _cached(path)
+        except NotTrackedError:
+            raise
+        except (OSError, ValueError) as error:
+            logger.warning("Unreadable staged match %s: %s", path.name, error)
+            raise UnreadableStagedMatch(
+                f"{path.name} could not be read as a staged match."
+            ) from error
+
+    def _cached(path: Path):
+        """`_record_and_doc` without the error translation."""
         found = path.stat()
         key = (found.st_mtime_ns, found.st_size)
         with lock:
@@ -88,6 +106,8 @@ def register_match_review_routes(
             record, doc = _record_and_doc(path)
         except NotTrackedError as error:
             return jsonify({"error": str(error)}), 409
+        except UnreadableStagedMatch as error:
+            return jsonify({"error": str(error)}), 422
         video, problem = tracked_video(record, webapp_config.media_dir)
         return _gzipped(
             {
@@ -108,6 +128,8 @@ def register_match_review_routes(
             record, _doc = _record_and_doc(path)
         except NotTrackedError as error:
             return jsonify({"error": str(error)}), 409
+        except UnreadableStagedMatch as error:
+            return jsonify({"error": str(error)}), 422
         video, problem = tracked_video(record, webapp_config.media_dir)
         if video is None:
             return jsonify({"error": problem}), 404

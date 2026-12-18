@@ -144,7 +144,11 @@ export default function Statistics() {
   const [sets, setSets] = useState<SetScope[]>([])
   const [scope, setScope] = useState<StatsScope>({ setNumber: null, gameNumber: null })
   const [scoped, setScoped] = useState<MatchStats | null>(null)
-  const [scopeError, setScopeError] = useState<string | null>(null)
+  const [scopeError, setScopeError] = useState<unknown>(null)
+  const [scopeAttempt, setScopeAttempt] = useState(0)
+  // A failed sets request is not "this match has no sets": it is shown, with a retry.
+  const [setsError, setSetsError] = useState<unknown>(null)
+  const [setsAttempt, setSetsAttempt] = useState(0)
 
   // Reset during render when the match or the scope changes, so stale
   // figures are never shown for one frame and no effect sets state directly.
@@ -153,6 +157,7 @@ export default function Statistics() {
     setSeenMatch(selectedId)
     setScope({ setNumber: null, gameNumber: null })
     setSets([])
+    setSetsError(null)
   }
   const scopeKey = `${selectedId}|${scope.setNumber}|${scope.gameNumber}`
   const [seenScope, setSeenScope] = useState(scopeKey)
@@ -170,13 +175,13 @@ export default function Statistics() {
       .then((list) => {
         if (live) setSets(list)
       })
-      .catch(() => {
-        if (live) setSets([])
+      .catch((err: unknown) => {
+        if (live) setSetsError(err)
       })
     return () => {
       live = false
     }
-  }, [selectedId])
+  }, [selectedId, setsAttempt])
 
   useEffect(() => {
     if (selectedId === null || scope.setNumber === null) return
@@ -186,13 +191,13 @@ export default function Statistics() {
       .then((stats) => {
         if (live) setScoped(stats)
       })
-      .catch((err: Error) => {
-        if (live) setScopeError(err.message)
+      .catch((err: unknown) => {
+        if (live) setScopeError(err)
       })
     return () => {
       live = false
     }
-  }, [selectedId, scope])
+  }, [selectedId, scope, scopeAttempt])
 
   const selected = scope.setNumber === null ? whole : scoped
 
@@ -339,13 +344,32 @@ export default function Statistics() {
         </Reveal>
 
         {whole && <StatsScopePicker sets={sets} scope={scope} onChange={setScope} />}
-        {scopeError && (
-          <p className="mt-4 text-[14px]" style={{ color: 'var(--color-loss)' }}>
-            {scopeError}
-          </p>
+        {whole && setsError !== null && (
+          <div className="mt-4" data-testid="scopes-failure">
+            <LoadFailure
+              what="this match's sets and games"
+              error={setsError}
+              onRetry={() => {
+                setSetsError(null)
+                setSetsAttempt((n) => n + 1)
+              }}
+            />
+          </div>
+        )}
+        {scopeError !== null && (
+          <div className="mt-4" data-testid="scope-stats-failure">
+            <LoadFailure
+              what="the figures for that set or game"
+              error={scopeError}
+              onRetry={() => {
+                setScopeError(null)
+                setScopeAttempt((n) => n + 1)
+              }}
+            />
+          </div>
         )}
 
-        {whole && !selected && !scopeError && <Skeleton className="mt-10 h-72" />}
+        {whole && !selected && scopeError === null && <Skeleton className="mt-10 h-72" />}
 
         {selected && whole && (
           <AnimatePresence mode="wait">

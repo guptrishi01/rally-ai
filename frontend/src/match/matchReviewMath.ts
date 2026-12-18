@@ -9,12 +9,20 @@ export function matchStatsAt(doc: MatchReviewDocument, t: number): MatchStatsNow
   const p = doc.points
   const s = doc.shots
   let started = 0
+  let noTime = 0
   let current: number | null = null
   const serve = { first_in: 0, first_out: 0, first_unknown: 0 }
   const confirmed = { won: 0, lost: 0, awaiting: 0 }
   for (let i = 0; i < p.id.length; i++) {
     const end = p.end[i]
-    if (p.start[i] <= t) {
+    const start = p.start[i]
+    if (start === null || start === undefined) {
+      // No start time recorded: it cannot be placed on the recording, so it
+      // is in no running figure (never counted from 0:00).
+      noTime++
+      continue
+    }
+    if (start <= t) {
       started++
       if (p.server[i] === 'host') {
         const fs = p.first_serve_in[i]
@@ -22,7 +30,7 @@ export function matchStatsAt(doc: MatchReviewDocument, t: number): MatchStatsNow
         else if (fs === false) serve.first_out++
         else serve.first_unknown++
       }
-      if (current === null && t <= (end ?? p.start[i])) current = i
+      if (current === null && t <= (end || start)) current = i
     }
     if (end !== null && end <= t) {
       const w = p.winner[i]
@@ -47,6 +55,7 @@ export function matchStatsAt(doc: MatchReviewDocument, t: number): MatchStatsNow
   }
   return {
     points_started: started,
+    points_no_time: noTime,
     current_point: current === null ? null : p.id[current],
     shots,
     rally_shots: rally,
@@ -55,6 +64,26 @@ export function matchStatsAt(doc: MatchReviewDocument, t: number): MatchStatsNow
     confirmed,
     bounces: { seen, estimated },
   }
+}
+
+/**
+ * The index of the latest shot of a point hit at or before `t`, -1 for none.
+ * A plain scan: shot times are not guaranteed to be in order (a shot with no
+ * time, or one added in review, sits out of place), so a binary search can
+ * land on the wrong shot. A later row wins a tie.
+ */
+export function lastShotAtOrBefore(times: (number | null)[], point: number[], t: number): number {
+  let best = -1
+  let bestTime = -Infinity
+  for (let i = 0; i < times.length; i++) {
+    const at = times[i]
+    if (at === null || at === undefined || point[i] < 0 || at > t) continue
+    if (at >= bestTime) {
+      best = i
+      bestTime = at
+    }
+  }
+  return best
 }
 
 /** A court position in the calibration picture's pixels, or null behind the camera. */

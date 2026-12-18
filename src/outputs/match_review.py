@@ -289,7 +289,10 @@ def stats_at(doc: Mapping, t: float) -> dict:
         t: The moment, video PTS seconds.
 
     Returns:
-        points_started, current_point (its id, None between points),
+        points_started, points_no_time (points with no start time recorded:
+        they cannot be placed on the recording, so they are in no running
+        figure and are counted here instead of from 0:00),
+        current_point (its id, None between points),
         shots (in points), rally_shots (the current point's rally so far: its
         last serve attempt and what followed, a fault before it not counted),
         strokes (the tracked player's, by group), serve (first
@@ -299,9 +302,10 @@ def stats_at(doc: Mapping, t: float) -> dict:
     """
     points = records(doc["points"])
     shots = records(doc["shots"])
-    started = [p for p in points if p["start"] is not None and p["start"] <= t]
+    timed = [(i, p) for i, p in enumerate(points) if p["start"] is not None]
+    started = [p for _, p in timed if p["start"] <= t]
     current = next(
-        (i for i, p in enumerate(points) if p["start"] <= t <= (p["end"] or p["start"])), None
+        (i for i, p in timed if p["start"] <= t <= (p["end"] or p["start"])), None
     )
     so_far = [s for s in shots if s["point"] >= 0 and s["t"] is not None and s["t"] <= t]
     strokes = {group: 0 for group in STROKE_GROUPS}
@@ -315,13 +319,14 @@ def stats_at(doc: Mapping, t: float) -> dict:
         key = {True: "first_in", False: "first_out"}.get(point["first_serve_in"], "first_unknown")
         serve[key] += 1
     confirmed = {"won": 0, "lost": 0, "awaiting": 0}
-    for point in points:
+    for _, point in timed:
         if point["end"] is None or point["end"] > t:
             continue  # not finished yet
         key = {True: "won", False: "lost"}.get(point["winner"], "awaiting")
         confirmed[key] += 1
     return {
         "points_started": len(started),
+        "points_no_time": len(points) - len(timed),
         "current_point": None if current is None else points[current]["id"],
         "shots": len(so_far),
         "rally_shots": (
