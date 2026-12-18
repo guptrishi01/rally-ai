@@ -348,7 +348,10 @@ def test_a_set_made_only_by_the_entered_score_is_not_counted_as_found():
         "Games come from changes of server: 7 game(s) in 1 set(s) "
         "(the score you entered has 2), 0 served by both players."
     )
-    assert "7 of 7 games have a known finish: 4-3 against the score you entered (6-4, 6-3)." in notes[0]
+    assert (
+        "7 of 7 games have a known finish: 4-3 against the score you entered (6-4, 6-3)."
+        in notes[0]
+    )
     assert "0-0" not in notes[0]
     # The empty set is still a discrepancy the reviewer has to see.
     assert any(n.startswith("Set 2 has 0 game(s)") for n in notes[1:])
