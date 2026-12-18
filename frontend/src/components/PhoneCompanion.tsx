@@ -19,6 +19,8 @@ interface PhoneCompanionProps {
 
 const BUSY_POLL_MS = 3000
 const IDLE_POLL_MS = 15000
+/** Minutes without a byte from the phone before the inbox says it has gone quiet. */
+const QUIET_MINUTES = 2
 
 function mmss(seconds: number): string {
   const whole = Math.max(0, Math.ceil(seconds))
@@ -82,6 +84,9 @@ export default function PhoneCompanion({ onReview, onStaged }: PhoneCompanionPro
   const [pairing, setPairing] = useState<PairingCode | null>(null)
   const [linkIndex, setLinkIndex] = useState(0)
   const [now, setNow] = useState(() => Date.now())
+  // When the inbox was last read: how long an upload has gone quiet is
+  // measured against this, not against a clock read while rendering.
+  const [loadedAt, setLoadedAt] = useState(() => Date.now())
   const [busy, setBusy] = useState<string | null>(null)
   const [error, setError] = useState<string | null>(null)
   const seenStaged = useRef<Set<string> | null>(null)
@@ -98,6 +103,7 @@ export default function PhoneCompanion({ onReview, onStaged }: PhoneCompanionPro
         .inbox()
         .then((fresh) => {
           setInbox(fresh)
+          setLoadedAt(Date.now())
           const staged = fresh.submissions
             .filter((s) => s.state === 'staged')
             .map((s) => s.submission_id)
@@ -364,6 +370,32 @@ export default function PhoneCompanion({ onReview, onStaged }: PhoneCompanionPro
                         {formatBytes(item.bytes_received)} of {formatBytes(item.bytes_total)}{' '}
                         &middot; {item.files.length} file{item.files.length === 1 ? '' : 's'}
                       </p>
+                      {(() => {
+                        // A locked phone or one off the Wi-Fi sends nothing,
+                        // and a bar that just stops reads as the laptop
+                        // being stuck. Say so after a couple of minutes.
+                        const quietMin = Math.floor(
+                          (loadedAt - Date.parse(item.updated_at)) / 60000,
+                        )
+                        if (
+                          item.bytes_received >= item.bytes_total ||
+                          !Number.isFinite(quietMin) ||
+                          quietMin < QUIET_MINUTES
+                        ) {
+                          return null
+                        }
+                        return (
+                          <p
+                            className="mt-1 text-[12px] leading-relaxed"
+                            style={{ color: 'var(--color-accent)' }}
+                            data-testid={`inbox-quiet-${item.submission_id}`}
+                          >
+                            Nothing new from the phone for {quietMin} min &mdash; it may be locked
+                            or off the Wi-Fi. Open the page on the phone again and it carries on
+                            from here.
+                          </p>
+                        )
+                      })()}
                     </div>
                   )}
                   {item.files.length > 0 && (

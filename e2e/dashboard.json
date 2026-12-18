@@ -3969,6 +3969,52 @@
         ],
         "no_horizontal_scroll": true
       }
+    },
+    {
+      "name": "dashboard-inbox-quiet-upload",
+      "viewports": [
+        "desktop",
+        "phone"
+      ],
+      "goto": "/",
+      "settle": 600,
+      "actions": [
+        {
+          "eval": "async () => { const j = await (await fetch('/api/companion')).json(); for (const s of j.submissions) { if (s.metadata.note === 'e2e quiet') await fetch('/api/companion/submissions/' + s.submission_id, { method: 'DELETE' }) } for (const d of j.devices) { if (d.name === 'e2e quiet') await fetch('/api/companion/devices/' + d.id, { method: 'DELETE' }) } }"
+        },
+        {
+          "eval": "async () => { const code = (await (await fetch('/api/companion/pairing', { method: 'POST' })).json()).code; const token = (await (await fetch('/api/pair', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ code, device_name: 'e2e quiet' }) })).json()).token; const auth = { Authorization: 'Bearer ' + token }; const s = await (await fetch('/api/submissions', { method: 'POST', headers: { ...auth, 'Content-Type': 'application/json' }, body: JSON.stringify({ idempotency_key: 'e2e-quiet-' + Date.now(), metadata: { kind: 'practice', date: '2026-12-18', note: 'e2e quiet' } }) })).json(); const bytes = new Uint8Array(1000).fill(7); const put = await fetch('/api/submissions/' + s.submission_id + '/files/quiet.mov', { method: 'PUT', headers: { ...auth, 'Content-Range': 'bytes 0-999/4000' }, body: bytes }); if (!put.ok) throw new Error('chunk ' + put.status); window.__quietId = s.submission_id }"
+        },
+        {
+          "eval": "async () => { const t0 = Date.now(); for (;;) { if (document.querySelector(\"[data-testid='inbox-\" + window.__quietId + \"']\")) break; if (Date.now() - t0 > 20000) throw new Error('the upload is not in the inbox'); await new Promise((r) => setTimeout(r, 200)) } if (document.querySelector(\"[data-testid='inbox-quiet-\" + window.__quietId + \"']\")) throw new Error('a fresh upload is called quiet') }"
+        },
+        {
+          "eval": "() => { const real = Date.now.bind(Date); Date.now = () => real() + 5 * 60 * 1000 }"
+        },
+        {
+          "wait_for": "[data-testid^='inbox-quiet-']"
+        },
+        {
+          "expect_text": "it may be locked"
+        },
+        {
+          "eval": "() => { window.__quietText = document.querySelector(\"[data-testid='inbox-quiet-\" + window.__quietId + \"']\").innerText }"
+        },
+        {
+          "eval": "async () => { const j = await (await fetch('/api/companion')).json(); for (const s of j.submissions) { if (s.metadata.note === 'e2e quiet') await fetch('/api/companion/submissions/' + s.submission_id, { method: 'DELETE' }) } for (const d of j.devices) { if (d.name === 'e2e quiet') await fetch('/api/companion/devices/' + d.id, { method: 'DELETE' }) } }"
+        }
+      ],
+      "assert": {
+        "eval_true": [
+          "/Nothing new from the phone for [5-6] min/.test(window.__quietText || '')"
+        ],
+        "text_absent": [
+          "undefined",
+          "NaN",
+          "[object Object]"
+        ],
+        "no_horizontal_scroll": true
+      }
     }
   ]
 }
