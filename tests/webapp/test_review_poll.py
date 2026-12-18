@@ -22,7 +22,10 @@ pytestmark = pytest.mark.skipif(shutil.which("node") is None, reason="needs Node
 
 def _run(expression: str):
     """Evaluates a JS expression with the module bound to `m`."""
-    script = f"import({json.dumps(_TS.as_uri())}).then((m) => console.log(JSON.stringify({expression})))"
+    script = (
+        f"import({json.dumps(_TS.as_uri())})"
+        f".then((m) => console.log(JSON.stringify({expression})))"
+    )
     done = subprocess.run(
         ["node", "--input-type=module", "-e", script],
         capture_output=True,
