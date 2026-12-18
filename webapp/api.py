@@ -1473,7 +1473,12 @@ def create_api_blueprint(
         return owner is not None and owner == pairings.owner_of(_bearer_token())
 
     def _phone_sending() -> bool:
-        return request.path.startswith("/api/submissions") and request.method != "GET"
+        """A paired phone sending something (never a refused stranger)."""
+        return (
+            request.path.startswith("/api/submissions")
+            and request.method != "GET"
+            and pairings.is_paired(_bearer_token())
+        )
 
     @api.before_request
     def keep_awake_while_a_phone_sends():

@@ -347,3 +347,17 @@ def test_a_huge_body_is_not_read_just_to_refuse_it(client, token, webapp_config)
         },
     )
     assert response.status_code == 400
+
+
+def test_an_unpaired_device_cannot_keep_the_laptop_awake(client, token, awake_calls):
+    """Only a phone the laptop accepted holds off sleep: a refused request
+    from the LAN (no token, a revoked one) must not."""
+    for headers in ({}, {"Authorization": "Bearer not-a-token"}):
+        response = client.put(
+            "/api/submissions/abc/files/a.mov",
+            data=b"x",
+            headers={**headers, "Content-Range": "bytes 0-0/1"},
+            environ_base={"REMOTE_ADDR": "192.168.1.50"},
+        )
+        assert response.status_code == 401
+    assert awake_calls == []
