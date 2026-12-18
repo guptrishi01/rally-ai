@@ -7,6 +7,7 @@ from pathlib import Path
 
 import pytest
 
+from swingvision_import.db import get_connection
 from webapp import practice_notes
 
 _SCHEMA_PATH = Path(__file__).resolve().parents[2] / "data" / "schema.sql"
@@ -147,8 +148,10 @@ def test_the_in_place_table_matches_the_schema(tmp_path):
 
     fresh = sqlite3.connect(tmp_path / "fresh.db")
     fresh.executescript(_SCHEMA_PATH.read_text(encoding="utf-8"))
-    upgraded = sqlite3.connect(tmp_path / "upgraded.db")
-    practice_notes.ensure_table(upgraded)
+    schema = _SCHEMA_PATH.read_text(encoding="utf-8")
+    with sqlite3.connect(tmp_path / "upgraded.db") as old:
+        old.executescript(schema[: schema.index("-- PRACTICE NOTE TABLE")])
+    upgraded = get_connection(tmp_path / "upgraded.db", _SCHEMA_PATH)
     assert columns(fresh) == columns(upgraded)
     with pytest.raises(sqlite3.IntegrityError):
         fresh.execute("INSERT INTO practice_note (date, notes, duration_minutes) "
