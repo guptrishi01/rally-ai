@@ -403,6 +403,52 @@
       }
     },
     {
+      "name": "review-games-load-retry",
+      "viewports": [
+        "desktop"
+      ],
+      "goto": "/",
+      "settle": 1200,
+      "actions": [
+        {
+          "eval": "() => { if (window.__realFetch) return; window.__realFetch = window.fetch; window.__failGames = true; window.fetch = (input, init) => { const url = String(input && input.url ? input.url : input); if (window.__failGames && url.endsWith('/games') && !(init && init.method && init.method !== 'GET')) return Promise.reject(new TypeError('Failed to fetch')); return window.__realFetch(input, init) } }"
+        },
+        {
+          "click": "[data-testid='resume-2026-09-07_Riley.json']"
+        },
+        {
+          "wait_for": "[data-testid='games-load-retry']"
+        },
+        {
+          "eval": "() => { window.__failGames = false }"
+        },
+        {
+          "click": "[data-testid='games-load-retry']"
+        },
+        {
+          "wait_for": "[data-testid='games-sets']"
+        },
+        {
+          "wait": 600
+        }
+      ],
+      "assert": {
+        "selector_present": [
+          "[data-testid='games-review']",
+          "[data-testid='games-sets']"
+        ],
+        "selector_absent": [
+          "[data-testid='games-load-retry']"
+        ],
+        "text_absent": [
+          "undefined",
+          "NaN",
+          "[object Object]"
+        ],
+        "no_horizontal_scroll": true
+      }
+    },
+    {
       "name": "review-footage-readings",
       "goto": "/",
       "settle": 1200,
