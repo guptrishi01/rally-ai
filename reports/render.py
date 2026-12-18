@@ -164,12 +164,9 @@ def render_match_report_to_file(
 def render_history_report(matches: list[MatchStats]) -> str:
     """Renders a cross-match trend report.
 
-    Only single-stat trend lines ship this round (FS%, W/UE ratio, BP%)
-    plus the win/loss strip. The combined hold%/return% 2-series line chart
-    from the original ideation needs a genuine multi-series line_chart
-    variant that doesn't exist yet in charts.py — cut for v1 rather than
-    rushed, since there's no real multi-match data yet to validate it
-    against either.
+    Single-stat trend lines (FS%, W/UE ratio, BP%), the combined service
+    hold% / return-win% chart on one shared axis (`charts.multi_line_chart`)
+    and the win/loss strip.
 
     Args:
         matches: MatchStats for each match, ordered oldest to newest.
@@ -196,6 +193,18 @@ def render_history_report(matches: list[MatchStats]) -> str:
         for m in matches
         if m.receiving.break_point_conversion_pct is not None
     ]
+    # Both games figures share every match on the x axis; a match with no
+    # finished service (or return) games is a gap in that line, never 0.
+    games_chart = charts.multi_line_chart(
+        "games-trend",
+        "Service Hold % and Return Win % Over Time",
+        [m.date for m in matches],
+        [
+            charts.LineSeries("Service hold %", [m.serving.service_hold_pct for m in matches]),
+            charts.LineSeries("Return win %", [m.receiving.return_win_pct for m in matches]),
+        ],
+        value_suffix="%",
+    )
     win_loss_entries = [
         charts.StatusEntry(f"{m.date} vs. {m.opponent}", m.result == "W") for m in matches
     ]
@@ -210,6 +219,7 @@ def render_history_report(matches: list[MatchStats]) -> str:
         "bp_chart": charts.line_chart(
             "bp-trend", "Break Point % Over Time", bp_points
         ),
+        "games_chart": games_chart,
         "win_loss_strip": charts.status_strip("win-loss", "Match Results", win_loss_entries),
     }
     return template.render(**context)

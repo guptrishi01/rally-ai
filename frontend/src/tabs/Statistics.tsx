@@ -12,11 +12,13 @@ import {
   YAxis,
 } from 'recharts'
 import { api } from '../api'
-import type { MatchStats } from '../types'
+import type { MatchStats, SetScope } from '../types'
 import Skeleton from '../components/Skeleton'
 import StatTile from '../components/StatTile'
 import Reveal from '../components/Reveal'
 import PlacementCourt from '../components/PlacementCourt'
+import StatsScopePicker from '../components/StatsScopePicker'
+import type { StatsScope } from '../components/statsScope'
 
 // Lazy: three.js/@react-three/fiber only load once someone actually views
 // the Statistics tab, keeping the rest of the app's bundle unaffected.
@@ -116,7 +118,64 @@ export default function Statistics() {
     [matches],
   )
 
-  const selected = matches?.find((m) => m.match_id === selectedId) ?? null
+  const whole = matches?.find((m) => m.match_id === selectedId) ?? null
+
+  // Game-level scope: the tiles and bar charts below follow the picked set
+  // or game; the whole match is the list's own figures, so nothing is fetched.
+  const [sets, setSets] = useState<SetScope[]>([])
+  const [scope, setScope] = useState<StatsScope>({ setNumber: null, gameNumber: null })
+  const [scoped, setScoped] = useState<MatchStats | null>(null)
+  const [scopeError, setScopeError] = useState<string | null>(null)
+
+  // Reset during render when the match or the scope changes, so stale
+  // figures are never shown for one frame and no effect sets state directly.
+  const [seenMatch, setSeenMatch] = useState<number | null>(selectedId)
+  if (seenMatch !== selectedId) {
+    setSeenMatch(selectedId)
+    setScope({ setNumber: null, gameNumber: null })
+    setSets([])
+  }
+  const scopeKey = `${selectedId}|${scope.setNumber}|${scope.gameNumber}`
+  const [seenScope, setSeenScope] = useState(scopeKey)
+  if (seenScope !== scopeKey) {
+    setSeenScope(scopeKey)
+    setScoped(null)
+    setScopeError(null)
+  }
+
+  useEffect(() => {
+    if (selectedId === null) return
+    let live = true
+    api
+      .matchScopes(selectedId)
+      .then((list) => {
+        if (live) setSets(list)
+      })
+      .catch(() => {
+        if (live) setSets([])
+      })
+    return () => {
+      live = false
+    }
+  }, [selectedId])
+
+  useEffect(() => {
+    if (selectedId === null || scope.setNumber === null) return
+    let live = true
+    api
+      .scopedStats(selectedId, scope.setNumber, scope.gameNumber)
+      .then((stats) => {
+        if (live) setScoped(stats)
+      })
+      .catch((err: Error) => {
+        if (live) setScopeError(err.message)
+      })
+    return () => {
+      live = false
+    }
+  }, [selectedId, scope])
+
+  const selected = scope.setNumber === null ? whole : scoped
 
   const servingBars = selected
     ? [
@@ -242,10 +301,19 @@ export default function Statistics() {
           </div>
         </Reveal>
 
-        {selected && (
+        {whole && <StatsScopePicker sets={sets} scope={scope} onChange={setScope} />}
+        {scopeError && (
+          <p className="mt-4 text-[14px]" style={{ color: 'var(--color-loss)' }}>
+            {scopeError}
+          </p>
+        )}
+
+        {whole && !selected && !scopeError && <Skeleton className="mt-10 h-72" />}
+
+        {selected && whole && (
           <AnimatePresence mode="wait">
             <motion.div
-              key={selected.match_id}
+              key={`${whole.match_id}-${scope.setNumber ?? 'm'}-${scope.gameNumber ?? 's'}`}
               initial={{ opacity: 0, y: 12 }}
               animate={{ opacity: 1, y: 0 }}
               exit={{ opacity: 0, y: -6 }}
@@ -359,8 +427,11 @@ export default function Statistics() {
                   Every bounce with a recorded position, on a court drawn to scale. Hover or tab
                   to a dot to read the shot.
                 </p>
+                <p className="mt-2 text-[13px] text-[var(--color-dim)]">
+                  Always the whole match, whatever set or game is picked above.
+                </p>
                 <div className="mt-6">
-                  <PlacementCourt matchId={selected.match_id} />
+                  <PlacementCourt matchId={whole.match_id} />
                 </div>
               </div>
             </motion.div>

@@ -16,6 +16,9 @@ import type {
   Landscape,
   MatchStats,
   PendingDetail,
+  PracticeNote,
+  ScopedMatchStats,
+  SetScope,
   PointReplay,
   Placement,
   SetupCheckResult,
@@ -69,6 +72,30 @@ export const api = {
   matches: () => request<MatchStats[]>('/api/matches'),
 
   matchDetail: (matchId: number) => request<MatchStats>(`/api/matches/${matchId}`),
+
+  /** One match's stats narrowed to a set, or to one game of a set. */
+  scopedStats: (matchId: number, setNumber: number | null, gameNumber: number | null) => {
+    const query = new URLSearchParams()
+    if (setNumber !== null) query.set('set', String(setNumber))
+    if (gameNumber !== null) query.set('game', String(gameNumber))
+    const suffix = query.toString() ? `?${query}` : ''
+    return request<ScopedMatchStats>(`/api/matches/${matchId}${suffix}`)
+  },
+
+  matchScopes: (matchId: number) => request<SetScope[]>(`/api/matches/${matchId}/scopes`),
+
+  practiceNotes: () => request<PracticeNote[]>('/api/practice-notes'),
+
+  addPracticeNote: (note: { date: string; notes: string; duration_minutes: number | null }) =>
+    request<PracticeNote>('/api/practice-notes', json(note)),
+
+  updatePracticeNote: (
+    noteId: number,
+    note: { date: string; notes: string; duration_minutes: number | null },
+  ) => request<PracticeNote>(`/api/practice-notes/${noteId}`, { ...json(note), method: 'PUT' }),
+
+  deletePracticeNote: (noteId: number) =>
+    request<null>(`/api/practice-notes/${noteId}`, { method: 'DELETE' }),
 
   updateJournal: (matchId: number, fields: { pros: string; cons: string; notes: string }) =>
     request<MatchStats>(`/api/matches/${matchId}/journal`, { ...json(fields), method: 'PUT' }),

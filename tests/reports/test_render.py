@@ -159,3 +159,32 @@ def test_render_history_report_to_file_uses_config_output_dir_by_default(tmp_pat
 
     assert written == tmp_path / "generated" / "history.html"
     assert written.exists()
+
+
+def test_render_history_report_charts_hold_and_return_win_together():
+    matches = [
+        make_match_stats(match_id=1, date="2026-07-01"),
+        make_match_stats(match_id=2, date="2026-07-15"),
+    ]
+
+    html_text = render_history_report(matches)
+
+    assert "Service Hold and Return Win Trend" in html_text
+    assert 'id="games-trend"' in html_text
+    assert 'data-label="Service hold % — 2026-07-15" data-value="75%"' in html_text
+    assert 'data-label="Return win % — 2026-07-01" data-value="50%"' in html_text
+
+
+def test_render_history_report_leaves_a_match_with_no_finished_games_as_a_gap():
+    from dataclasses import replace
+
+    empty = make_match_stats(match_id=2, date="2026-07-15")
+    empty = replace(
+        empty,
+        serving=replace(empty.serving, service_games_total=0, service_games_won=0,
+                        service_hold_pct=None),
+    )
+    html_text = render_history_report([make_match_stats(), empty])
+
+    assert "Service hold % — 2026-07-15" not in html_text
+    assert "Return win % — 2026-07-15" in html_text
