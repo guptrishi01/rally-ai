@@ -3,6 +3,7 @@ import ImpactMap from './ImpactMap'
 import { reviewApi, type ReviewDocument, type ReviewWindow } from './reviewApi'
 import { drawFrame, type Layers } from './reviewDraw'
 import { clock, fitPicture, statsAt, type Fit } from './reviewMath'
+import { failedAgain, isCurrent, loadFailureView, mayFetch, pollStep, type WindowFailure } from './reviewPoll'
 
 /**
  * Footage review (experimental) for a tracked wall-practice session.
@@ -37,6 +38,7 @@ export default function PracticeReview({ sessionId }: Props) {
   const [actionError, setActionError] = useState<string | null>(null)
   const [scope, setScope] = useState<'rallies' | 'all'>('rallies')
   const [undecodable, setUndecodable] = useState(false)
+  const [overlayFailed, setOverlayFailed] = useState(false)
 
   const videoRef = useRef<HTMLVideoElement | null>(null)
   const canvasRef = useRef<HTMLCanvasElement | null>(null)
@@ -45,6 +47,10 @@ export default function PracticeReview({ sessionId }: Props) {
   const cornersRef = useRef<Corner[] | null>(null)
   const windows = useRef(new Map<number, ReviewWindow>())
   const pending = useRef(new Set<number>())
+  // Windows that failed to load, each with when it may be asked for again.
+  const failed = useRef(new Map<number, WindowFailure>())
+  // Counts each time the windows are dropped: an answer asked for before is stale.
+  const generation = useRef(0)
   const fitRef = useRef<Fit | null>(null)
   const shownT = useRef(-1)
   const frames = useRef({ count: 0, since: 0 })
@@ -52,17 +58,38 @@ export default function PracticeReview({ sessionId }: Props) {
   // A window arriving while the video is paused redraws through this.
   const redrawPaused = useRef<() => void>(() => undefined)
 
-  const load = useCallback(() => {
-    reviewApi
-      .document(sessionId)
-      .then((next) => {
-        docRef.current = next
-        windows.current.clear()
-        setDoc(next)
-        setError(null)
-      })
-      .catch((e: Error) => setError(e.message))
-  }, [sessionId])
+  // `forced`: the reviewer changed something (wall marks, a run started), so
+  // the document is taken whatever a poll would have kept.
+  const load = useCallback(
+    (forced = false) => {
+      reviewApi
+        .document(sessionId)
+        .then((next) => {
+          setError(null)
+          const previous = docRef.current
+          const step = pollStep(previous, next, forced)
+          if (step === 'same') return
+          if (step === 'job' && previous) {
+            // Only the run's progress moved: the overlay data is unchanged.
+            const merged = { ...previous, skeleton_job: next.skeleton_job }
+            docRef.current = merged
+            setDoc(merged)
+            return
+          }
+          if (step === 'replace-and-clear') {
+            generation.current += 1
+            windows.current.clear()
+            pending.current.clear()
+            failed.current.clear()
+            setOverlayFailed(false)
+          }
+          docRef.current = next
+          setDoc(next)
+        })
+        .catch((e: Error) => setError(e.message))
+    },
+    [sessionId],
+  )
 
   useEffect(() => {
     load()
@@ -72,7 +99,7 @@ export default function PracticeReview({ sessionId }: Props) {
   const running = doc?.skeleton_job.state === 'running'
   useEffect(() => {
     if (!running) return
-    const timer = window.setInterval(load, 3000)
+    const timer = window.setInterval(() => load(), 3000)
     return () => window.clearInterval(timer)
   }, [running, load])
 
@@ -104,15 +131,30 @@ export default function PracticeReview({ sessionId }: Props) {
     const key = Math.floor(now / WINDOW_SECONDS)
     for (const k of [key, key + 1]) {
       if (k < 0 || windows.current.has(k) || pending.current.has(k)) continue
+      // A window that failed is left alone for a while, not asked for every frame.
+      if (!mayFetch(failed.current.get(k), performance.now())) continue
+      const asked = generation.current
       pending.current.add(k)
       reviewApi
         .window(sessionId, k * WINDOW_SECONDS, (k + 1) * WINDOW_SECONDS)
         .then((w) => {
+          // Asked for before the windows were dropped: it describes the old data.
+          if (!isCurrent(asked, generation.current)) return
           windows.current.set(k, w)
+          failed.current.delete(k)
+          pending.current.delete(k)
+          setOverlayFailed(failed.current.size > 0)
           redrawPaused.current()
         })
-        .catch(() => undefined)
-        .finally(() => pending.current.delete(k))
+        .catch(() => {
+          if (!isCurrent(asked, generation.current)) return
+          const failure = failedAgain(failed.current.get(k), performance.now())
+          failed.current.set(k, failure)
+          pending.current.delete(k)
+          setOverlayFailed(true)
+          // A paused video presents no frame to retry on: look again when the wait is over.
+          window.setTimeout(() => redrawPaused.current(), failure.retryAt - performance.now() + 20)
+        })
     }
     const drew = drawFrame(ctx, current, windows.current.get(key) ?? null, now, fit, layersRef.current)
     canvas.dataset.skeleton = drew ? 'drawn' : 'none'
@@ -272,7 +314,7 @@ export default function PracticeReview({ sessionId }: Props) {
     setActionError(null)
     try {
       await call()
-      load()
+      load(true)
     } catch (e) {
       setActionError((e as Error).message)
     } finally {
@@ -296,7 +338,9 @@ export default function PracticeReview({ sessionId }: Props) {
     })
   }
 
-  if (error) {
+  // A failed load takes the page only when there is nothing loaded to keep
+  // showing; over a loaded session it is a notice, and the video stays put.
+  if (error && loadFailureView(doc !== null) === 'page') {
     return (
       <main className="wrap py-10">
         <a className="link text-[13px]" href="#/">
@@ -306,6 +350,16 @@ export default function PracticeReview({ sessionId }: Props) {
         <p className="mt-3 text-[14px]" style={{ color: 'var(--color-loss)' }} data-testid="review-error">
           {error}
         </p>
+        <button
+          className="btn btn-sm mt-4"
+          onClick={() => {
+            setError(null)
+            load()
+          }}
+          data-testid="review-retry"
+        >
+          Try again
+        </button>
       </main>
     )
   }
@@ -389,6 +443,20 @@ export default function PracticeReview({ sessionId }: Props) {
               aria-label="Skeleton, ball, hits and wall impacts drawn over the recording"
             />
           </div>
+          {error && (
+            <p className="mt-3 text-[13px]" style={{ color: 'var(--color-loss)' }} role="status" data-testid="review-refresh-error">
+              The session could not be refreshed ({error}). What is shown is the last copy loaded.{' '}
+              <button className="link" onClick={() => load()}>
+                Try again
+              </button>
+            </p>
+          )}
+          {overlayFailed && (
+            <p className="mt-3 text-[13px]" style={{ color: 'var(--color-loss)' }} role="status" data-testid="review-overlay-error">
+              Some overlay data could not be loaded, so the skeleton and ball are missing for part
+              of the recording. It is asked for again after a short wait.
+            </p>
+          )}
           {undecodable && (
             <p className="mt-3 text-[13px]" style={{ color: 'var(--color-loss)' }} data-testid="review-undecodable">
               This browser cannot show this recording&apos;s picture (iPhone video is often HEVC,
