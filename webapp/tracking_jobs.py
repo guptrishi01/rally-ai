@@ -466,6 +466,28 @@ class TrackingJobs:
                 return line
         return None
 
+    def _staged_elsewhere(self, json_filename: str) -> str | None:
+        """The file the latest launch says it staged, when that is not this job's name.
+
+        track_match.py prints "Staged: <path>" when it finishes. A run that
+        staged under another name (its name is allocated when it stages)
+        finished: it is neither interrupted nor worth resuming.
+        """
+        try:
+            with open(self.log_path(json_filename), "rb") as log:
+                log.seek(0, os.SEEK_END)
+                log.seek(max(0, log.tell() - _LOG_TAIL_BYTES))
+                tail = log.read().decode("utf-8", "replace")
+        except OSError:
+            return None
+        for line in reversed([line.strip() for line in tail.splitlines()]):
+            if line.startswith(_LAUNCH_MARKER):
+                return None
+            if line.startswith("Staged: "):
+                name = Path(line[len("Staged: "):].strip()).name
+                return None if name == json_filename else name
+        return None
+
     # ------------------------------------------------------------------
 
     def status(self, json_filename: str) -> dict | None:
@@ -505,6 +527,12 @@ class TrackingJobs:
         else:
             code = self._exit_code(record)
             error = self._last_error(json_filename)
+            elsewhere = self._staged_elsewhere(json_filename)
+            if elsewhere is not None and not error:
+                error = (
+                    f"The tracker staged this match as {elsewhere}, not under the name this "
+                    "job expected; open it from 'Staged, not yet loaded'."
+                )
             if code not in (None, 0) or error:
                 state = "failed"
                 error = error or f"The tracking process stopped with exit code {code}."
