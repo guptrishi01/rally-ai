@@ -408,3 +408,23 @@ def test_a_disk_that_fills_mid_upload_is_said_not_retried_for_ever(
     )
     slot = next(f for f in status["files"] if f["slot"] == "a.mov")
     assert slot["missing_ranges"] == [[1000, 1999]]
+
+
+def test_two_uploads_at_once_cannot_both_count_on_the_same_free_space(tmp_path, monkeypatch):
+    """Two phones (or two sessions) each 30 GB, 45 GB free: one fits, the
+    second does not - its first chunk must be refused then, not after
+    both have filled the disk part-way. A submission's outstanding bytes
+    are reserved for it until it is staged or dropped."""
+    store = SubmissionStore(tmp_path)
+    _free(monkeypatch, 45 * _GB)
+    first, _ = store.create({"kind": "practice", "date": "2026-12-18"}, "one")
+    second, _ = store.create({"kind": "practice", "date": "2026-12-18"}, "two")
+
+    store.write_chunk(first.submission_id, "a.mov", 0, 2, 30 * _GB, b"abc")
+    with pytest.raises(submissions_module.InsufficientSpace) as refused:
+        store.write_chunk(second.submission_id, "b.mov", 0, 2, 30 * _GB, b"abc")
+    assert "other uploads" in str(refused.value)
+
+    # Once the first is dropped, its reservation goes with it.
+    store.delete(first.submission_id)
+    store.write_chunk(second.submission_id, "b.mov", 0, 2, 30 * _GB, b"abc")

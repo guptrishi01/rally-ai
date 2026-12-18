@@ -923,6 +923,28 @@ class SubmissionStore:
 
     # --- disk space ----------------------------------------------------
 
+    @staticmethod
+    def _still_needed(submission: Submission, new_slot_bytes: int = 0) -> int:
+        """The disk space a submission will still take before it is staged.
+
+        Twice its declared files (staging copies them while the submission's
+        own copy still exists) - once for a wall-practice video, which is
+        moved into its session (webapp/practice.py adopt) - less the bytes
+        already received, which are already on disk.
+
+        Args:
+            submission: The submission.
+            new_slot_bytes: The declared size of a slot not yet on the record.
+
+        Returns:
+            Bytes, never below zero.
+        """
+        slots = submission.slots.values()
+        declared = new_slot_bytes + sum(state.total_bytes for state in slots)
+        already_here = sum(state.received_bytes for state in slots)
+        copies = 1 if submission.metadata.get("kind") == "practice" else 2
+        return max(0, copies * declared - already_here)
+
     def check_free_space(self, submission: Submission, new_slot_bytes: int = 0) -> None:
         """Refuses a submission the laptop's disk cannot stage.
 
@@ -933,7 +955,8 @@ class SubmissionStore:
         its session rather than copied and so needs its size once. Bytes
         already received are already on disk (no longer free), so they are
         taken off what is still needed - which is why the same rule gives
-        "the files once more, plus the margin" at /complete. The disk
+        "the files once more, plus the margin" at /complete. What every
+        other unstaged submission still needs is reserved on top. The disk
         measured is the one holding the submissions directory; the staging
         folders are assumed to share it.
 
@@ -946,13 +969,16 @@ class SubmissionStore:
             InsufficientSpace: If free space is below what is still needed,
                 with the two figures in gigabytes.
         """
-        slots = submission.slots.values()
-        declared = new_slot_bytes + sum(state.total_bytes for state in slots)
-        already_here = sum(state.received_bytes for state in slots)
-        # A wall-practice video is moved into its session, not copied
-        # (webapp/practice.py adopt), so it is on disk once at the peak.
-        copies = 1 if submission.metadata.get("kind") == "practice" else 2
-        needed = copies * declared + self.disk_margin_bytes - already_here
+        # Every other upload not yet staged has its outstanding bytes
+        # reserved too: two phones sending at once must not both count on
+        # the same free space and fill the disk half-way through.
+        reserved = sum(
+            self._still_needed(other)
+            for other in self.list()
+            if other.submission_id != submission.submission_id
+            and other.state != STATE_STAGED
+        )
+        needed = self._still_needed(submission, new_slot_bytes) + self.disk_margin_bytes + reserved
         where = self.root
         while not where.exists() and where.parent != where:
             where = where.parent
@@ -964,9 +990,15 @@ class SubmissionStore:
                 free,
                 needed,
             )
+            others = (
+                f" (of which {_gigabytes(reserved, up=True)} GB is kept for other uploads "
+                "not yet finished - drop any that is not coming under 'From your phone')"
+                if reserved
+                else ""
+            )
             raise InsufficientSpace(
-                f"The laptop needs about {_gigabytes(needed, up=True)} GB free; it has "
-                f"{_gigabytes(free, up=False)} GB. Free some space on the laptop and send "
+                f"The laptop needs about {_gigabytes(needed, up=True)} GB free{others}; it "
+                f"has {_gigabytes(free, up=False)} GB. Free some space on the laptop and send "
                 "again - nothing was written."
             )
 
