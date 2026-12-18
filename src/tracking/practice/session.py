@@ -366,6 +366,29 @@ def build_session(
     return session
 
 
+def session_text(session: Mapping) -> str:
+    """A session as JSON text: indented to read, the per-frame tracks on one line.
+
+    The tracks are tens of thousands of numbers for an hour; one per line
+    made the file several times larger and slower to parse on every status
+    poll, and nobody reads them by eye.
+
+    Args:
+        session: The session.
+
+    Returns:
+        The JSON text.
+    """
+    readable = {key: value for key, value in session.items() if key != "tracks"}
+    text = json.dumps(readable, indent=2)
+    if "tracks" not in session:
+        return text
+    tracks = json.dumps(session["tracks"], separators=(",", ":"))
+    if not readable:
+        return '{\n  "tracks": ' + tracks + "\n}"
+    return text[:-2] + ',\n  "tracks": ' + tracks + "\n}"
+
+
 def write_session(path: Path, session: dict) -> Path:
     """Writes a staged session atomically, creating its folder.
 
@@ -378,7 +401,7 @@ def write_session(path: Path, session: dict) -> Path:
     """
     path.parent.mkdir(parents=True, exist_ok=True)
     temporary = path.with_name(path.name + ".tmp")
-    temporary.write_text(json.dumps(session, indent=2), encoding="utf-8")
+    temporary.write_text(session_text(session), encoding="utf-8")
     os.replace(temporary, path)
     return path
 

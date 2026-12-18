@@ -339,6 +339,7 @@ def test_per_frame_tracks_are_written_compactly_and_read_back_whole(tmp_path):
     assert '\n  "summary": {\n    "hits": 3\n  }' in text
     bare = ps.write_session(tmp_path / "t.practice.json", {"kind": "practice_session"})
     assert ps.load_session(bare) == {"kind": "practice_session"}
+    assert json.loads(ps.session_text({"tracks": {"pts": [1, 2]}})) == {"tracks": {"pts": [1, 2]}}
 
 
 def test_bounce_context_states():
