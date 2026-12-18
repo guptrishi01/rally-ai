@@ -27,8 +27,7 @@ from urllib.parse import quote
 from flask import Blueprint, Flask, jsonify, request, send_file, send_from_directory
 from werkzeug.utils import secure_filename
 
-from ai.config import AICoachConfig
-from ai.journal import generate_journal_feedback
+from ai.journal import JournalFeedbackError, generate_journal_feedback
 from scripts.client import footage_backend, get_anthropic_client, get_footage_client
 from shot_map.embeddings import build_shot_embeddings
 from shot_map.landscape import (
@@ -559,6 +558,13 @@ def _track_argv(video: Path, fields: dict, pending_dir: Path) -> list[str]:
     return argv
 
 
+class _LazyClient:
+    """An Anthropic client built on first use, so a cached answer needs none."""
+
+    def __getattr__(self, name: str):
+        return getattr(get_anthropic_client(), name)
+
+
 def create_api_blueprint(
     pipeline: SwingVisionImportPipeline,
     import_config: ImportConfig,
@@ -775,10 +781,22 @@ def create_api_blueprint(
         finally:
             connection.close()
 
-        client = get_anthropic_client()
-        feedback = generate_journal_feedback(
-            stats, client, journal_text, config=AICoachConfig(), force=force
-        )
+        try:
+            # The client is built only if the reflection is not cached: a
+            # cached reply is shown without a key and without spending.
+            feedback = generate_journal_feedback(
+                stats,
+                _LazyClient(),
+                journal_text,
+                config=webapp_config.coach,
+                force=force,
+            )
+        except JournalFeedbackError as exc:
+            logger.warning("Journal reflection for match %d failed: %s", match_id, exc)
+            return jsonify({"error": "The reflection could not be made; try again."}), 502
+        except RuntimeError as exc:
+            # scripts.client: no ANTHROPIC_API_KEY. Said, not a 500.
+            return jsonify({"error": str(exc)}), 503
         return jsonify(asdict(feedback))
 
     def _match_footage(match_id: int):
@@ -2967,6 +2985,9 @@ def create_api_blueprint(
             pipeline.suggest(get_anthropic_client(), json_path)
         except ReviewClosedError as exc:
             return jsonify({"error": str(exc)}), 409
+        except RuntimeError as exc:
+            # scripts.client: no ANTHROPIC_API_KEY. Said, not a 500.
+            return jsonify({"error": str(exc)}), 503
         return pending_detail(json_filename)
 
     @api.post("/pending/<path:json_filename>/confirm-point")

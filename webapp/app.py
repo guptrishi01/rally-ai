@@ -29,7 +29,6 @@ sys.path.insert(0, str(_REPO_ROOT))
 from flask import Flask, jsonify, request, send_from_directory  # noqa: E402
 from werkzeug.exceptions import RequestEntityTooLarge  # noqa: E402
 
-from ai.config import AICoachConfig  # noqa: E402
 from ai.pipeline import cached_report  # noqa: E402
 from ai.records import CoachingReport  # noqa: E402
 from logging_config import configure_logging  # noqa: E402
@@ -50,7 +49,7 @@ _FRONTEND_DIST = _REPO_ROOT / "frontend" / "dist"
 _LOOPBACK = frozenset({"127.0.0.1", "::1", "localhost", None})
 
 
-def _load_cached_coaching_report(stats) -> CoachingReport | None:
+def _load_cached_coaching_report(stats, reports_dir: Path) -> CoachingReport | None:
     """Best-effort loads a match's AI coaching report from disk, if cached.
 
     Never constructs a client or calls the API - viewing a report must
@@ -60,11 +59,12 @@ def _load_cached_coaching_report(stats) -> CoachingReport | None:
 
     Args:
         stats: The match's derived stats.
+        reports_dir: Where cached reports live (WebAppConfig.coach).
 
     Returns:
         The cached CoachingReport, or None if there isn't one for it.
     """
-    return cached_report(AICoachConfig().reports_dir, stats)
+    return cached_report(reports_dir, stats)
 
 
 def create_app(
@@ -193,7 +193,7 @@ def create_app(
                 return "Match not found.", 404
         finally:
             connection.close()
-        coaching_report = _load_cached_coaching_report(stats)
+        coaching_report = _load_cached_coaching_report(stats, webapp_config.coach.reports_dir)
         return render_match_report(stats, coaching_report)
 
     @app.get("/")

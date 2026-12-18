@@ -34,6 +34,7 @@ import pytest
 from openpyxl import Workbook
 from werkzeug.serving import make_server
 
+from ai.config import AICoachConfig
 from swingvision_import.config import ImportConfig
 from tests.swingvision_import.conftest import add_settings_and_shots_sheets
 from webapp.app import create_app
@@ -363,6 +364,9 @@ def server(tmp_path: Path):
         uploads_dir=tmp_path / "uploads",
         media_dir=tmp_path / "media",
         submissions_dir=tmp_path / "submissions",
+        coach=AICoachConfig(
+            reports_dir=tmp_path / "ai_reports", journal_feedback_dir=tmp_path / "journal_feedback"
+        ),
     )
     app = create_app(imports, web)
     port = _free_port()

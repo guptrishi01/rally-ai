@@ -1041,16 +1041,14 @@ def test_an_unreadable_part_of_a_multi_part_upload_is_named_as_uploaded(
 
 
 def test_report_shows_no_tips_cached_for_another_match_with_the_same_id(
-    client, finalized_match_id, monkeypatch, tmp_path
+    client, finalized_match_id, webapp_config
 ):
     """Ids restart with a fresh database; a cached report from the old one
     must not appear on the new match's report as if it were about it."""
-    from ai.config import AICoachConfig
     from ai.records import CoachingItem, CoachingReport, SupportingStat
 
-    reports = tmp_path / "ai_reports"
-    reports.mkdir()
-    monkeypatch.setattr("webapp.app.AICoachConfig", lambda: AICoachConfig(reports_dir=reports))
+    reports = webapp_config.coach.reports_dir
+    reports.mkdir(parents=True)
     stale = CoachingReport(
         match_id=finalized_match_id,
         generated_at="2026-11-01T00:00:00+00:00",

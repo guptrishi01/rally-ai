@@ -619,12 +619,17 @@ def build(seed_dir: Path) -> tuple[ImportConfig, WebAppConfig]:
     Returns:
         The configs that point the app at it.
     """
+    from ai.config import AICoachConfig  # after main() put the repo on sys.path
+
     shutil.rmtree(seed_dir, ignore_errors=True)
     imports = ImportConfig(pending_dir=seed_dir / "pending", db_path=seed_dir / "rallyai.db")
     web = WebAppConfig(
         uploads_dir=seed_dir / "uploads",
         media_dir=seed_dir / "media",
         submissions_dir=seed_dir / "submissions",
+        coach=AICoachConfig(
+            reports_dir=seed_dir / "ai_reports", journal_feedback_dir=seed_dir / "journal_feedback"
+        ),
     )
     connection = get_connection(imports.db_path, imports.schema_path)
     try:
