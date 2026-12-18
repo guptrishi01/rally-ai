@@ -16,6 +16,7 @@ import TrackingJobs from '../components/TrackingJobs'
 import { TRACK_DETECTORS, TRACK_TIME_CAVEAT } from '../trackDetectors'
 import SetupCheck from '../components/SetupCheck'
 import PhoneCompanion from '../components/PhoneCompanion'
+import PracticeInbox from '../components/PracticeInbox'
 
 type Phase = 'idle' | 'uploading' | 'reviewing' | 'ready' | 'finalizing' | 'done'
 /** Where the shots come from: a SwingVision export, or the tracker reading the video. */
@@ -64,21 +65,21 @@ export default function Overview({ onMatchFinalized }: OverviewProps) {
   const [trackingKey, setTrackingKey] = useState(0)
   const [trackingNotice, setTrackingNotice] = useState<string | null>(null)
 
-  async function loadOverview() {
-    setLoadingOverview(true)
-    try {
-      setOverview(await api.overview())
-    } finally {
-      setLoadingOverview(false)
-    }
+  // The caller marks the overview as loading first (it starts out loading).
+  function loadOverview() {
+    return api
+      .overview()
+      .then((fresh) => setOverview(fresh))
+      .finally(() => setLoadingOverview(false))
   }
 
-  async function loadStaged() {
-    try {
-      setStaged(await api.pendingMatches())
-    } catch {
-      setStaged([]) // a listing failure shouldn't block the upload form
-    }
+  function loadStaged() {
+    return api
+      .pendingMatches()
+      .then((fresh) => setStaged(fresh))
+      .catch(() => {
+        setStaged([]) // a listing failure shouldn't block the upload form
+      })
   }
 
   useEffect(() => {
@@ -186,6 +187,7 @@ export default function Overview({ onMatchFinalized }: OverviewProps) {
       const { match_id } = await api.finalize(importResult.json_filename)
       setFinalizedMatchId(match_id)
       setPhase('done')
+      setLoadingOverview(true)
       loadOverview()
     } catch (err) {
       setFormError(err instanceof ApiError ? err.message : 'Failed to finalize this match.')
@@ -347,6 +349,8 @@ export default function Overview({ onMatchFinalized }: OverviewProps) {
       />
 
       <PhoneCompanion onReview={resumeReview} onStaged={loadStaged} />
+
+      <PracticeInbox />
 
       {staged.length > 0 && (
         <Reveal>

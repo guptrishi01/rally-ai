@@ -50,14 +50,17 @@ function Ball({ spin }: { spin: boolean }) {
  * tied to the real request, never to a fixed fake duration.
  */
 export default function TennisBallProgress({ status, label }: TennisBallProgressProps) {
-  const [percent, setPercent] = useState(4)
+  const [percent, setPercent] = useState(status === 'done' ? 100 : 4)
+  // A change of status restarts the track: back to the start for a new run,
+  // straight to the end once it is done.
+  const [shownStatus, setShownStatus] = useState(status)
+  if (status !== shownStatus) {
+    setShownStatus(status)
+    setPercent(status === 'done' ? 100 : 4)
+  }
 
   useEffect(() => {
-    if (status === 'done') {
-      setPercent(100)
-      return
-    }
-    setPercent(4)
+    if (status === 'done') return
     const id = window.setInterval(() => {
       setPercent((p) => (p >= 90 ? p : p + (90 - p) * 0.12))
     }, 180)

@@ -971,3 +971,80 @@ it is unmeasured on a phone); that a file picked from Photos reads the same
 bytes on a second pick after a reload (if iOS re-exports it differently,
 the whole-file check will say so by name rather than pass it); and that
 localStorage survives a long screen lock.
+
+## Wall practice from the phone (2026-12-17)
+
+The phone form now opens with a **Match | Practice** slider
+(`frontend/src/mobile/ModeToggle.tsx`: a two-radio `radiogroup`,
+`aria-checked`, arrow keys move it, the thumb slides under the chosen one)
+and one line under it saying what the mode means - Match: "Counts towards
+your statistics and the rest of the app."; Practice: "Just for a look: its
+numbers are shown for this session only and never count towards your
+statistics." The choice is remembered on the phone.
+
+Practice (`frontend/src/mobile/PracticeForm.tsx`) asks for the date (today by
+default), an optional note and **one** video - no opponent, result, score,
+export or consent tick (it films only the player; one line says so). It is
+sent through **the same** `/api/submissions` flow - same pairing token,
+per-device ownership, 8 MB chunks with `X-Chunk-SHA256`, whole-file
+SHA-256, resume after a reload/lock/Wi-Fi drop, same caps - with
+`metadata.kind = "practice"`, validated by `webapp/practice.py
+validate_practice_metadata` (date required and real, note at most 2000
+characters; anything else ignored) before anything is written.
+
+`/complete` for a practice submission (`PracticeRoutes.complete`,
+`webapp/practice_api.py`) runs the same checks as for a match (every byte,
+every SHA-256 declared and matching), then **moves** the verified video into
+`data/media/practice/<date>_wall_<first 8 of the submission id>/` - no match
+is staged, nothing goes to the pending folder or the database - writes
+`upload-manifest.json` beside it, and marks the submission staged with an
+empty `json_filename` and `staged_summary.practice_session`. A repeat
+answers the same. If the move cannot be a rename (another disk), the file is
+copied and hashed again against the phone's SHA-256 before the original goes.
+
+On the laptop, the companion inbox labels it *Wall practice* (`practice`,
+`practice_session` in `submission_view`), and the **Wall practice** panel on
+the Overview lists it from `GET /api/practice` with Start / Resume / Render
+skeleton overlay / Remove (`/api/practice/<id>/track|resume|render`,
+`DELETE /api/practice/<id>`). **Every `/api/practice` route is
+loopback-only** (`laptop_only`: 403 to a phone even with a paired token; 401
+to an unpaired one, from the app-wide gate). No path was added to
+`companion.is_public_path()`. Tracking and rendering are detached OS
+processes (`practice.ScriptLauncher`, same flags and environment as
+`tracking_jobs.SubprocessLauncher`), one heavy job at a time **across match
+tracking and practice** (`PracticeJobs.busy` <-> `TrackingJobs.other_work`),
+never relaunched by themselves. What the laptop shows and the checklist for
+a first real session are in [practice-sessions.md](practice-sessions.md),
+"From the phone".
+
+**Limits on the path, checked for a one-hour video (5-12 GB):** Flask's
+`MAX_CONTENT_LENGTH` (32 GiB) applies per request, i.e. per 8 MB chunk; the
+per-chunk cap is 64 MiB; the per-submission cap is the same 32 GiB on the
+declared total; sizes are Python ints and JavaScript numbers (exact to
+2^53). The phone reads the file with `file.slice(first, last + 1)` per chunk
+in a Web Worker (`hashing.ts readAndHash`) - never the whole file - and keeps
+the running SHA-256 state, saved after every chunk, so a reload resumes
+hashing too. The laptop needs twice the file's size plus 1 GB free when the
+first chunk arrives (the existing rule, which assumes staging copies; a
+practice video is moved, so the real peak is once the size).
+
+**Soak, 2026-12-17:** `python scripts/companion_soak.py --practice-http
+--size-gb 6` - the real app (`create_app`) behind a real werkzeug HTTP
+server on 127.0.0.1, a 6 GiB generated file sent as a practice submission
+in 8 MB chunks, one request dropped mid-body, then the server stopped and
+started again on a new port, the upload resumed from the server's own
+`next_offset` (byte 2,575,302,656, 40% in - the dropped chunk was not
+recorded). **Passed:** 6,442,450,944 bytes sent in 260.4 s including the
+drop and the restart (**23.6 MB/s**, loopback, one request per chunk);
+whole-file verification on the laptop 34.1 s; /complete 0.3 s (the file is
+moved, not copied); the kept video re-hashed in 31.5 s. Source, laptop
+(`server_sha256`) and kept file all SHA-256
+`07be71c14c0aabc6aff6afafea246c7cf1212fecce798b38cce9d04fc8d485c7`; no match
+staged; the session waits as *Ready to track*. Generating the file took
+152.5 s. The generated file and every uploaded copy were deleted afterwards.
+
+**What this does not prove:** a real iPhone's Safari (memory and speed with
+a multi-GB file from Photos, the Web Worker's WebAssembly hashing speed),
+what iOS does to the page when the screen locks, or a real Wi-Fi drop and
+roaming. Loopback has no Wi-Fi in it: the MB/s above is the laptop's own
+ceiling, not the phone's.

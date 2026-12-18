@@ -135,6 +135,27 @@ def _stride(value: str) -> int:
     return stride
 
 
+def _threads(value: str) -> int:
+    """argparse type for a CPU thread count: a whole number of at least 1.
+
+    Args:
+        value: The raw argument.
+
+    Returns:
+        The thread count.
+
+    Raises:
+        argparse.ArgumentTypeError: If it is not a whole number of at least 1.
+    """
+    try:
+        threads = int(value)
+    except ValueError as error:
+        raise argparse.ArgumentTypeError(f"{value!r} is not a whole number.") from error
+    if threads < 1:
+        raise argparse.ArgumentTypeError("a thread count must be at least 1.")
+    return threads
+
+
 def _rating(value: str) -> int:
     """argparse type for a 1-5 self-assessment rating.
 
@@ -400,6 +421,14 @@ def build_parser() -> argparse.ArgumentParser:
         "Default: 1.",
     )
     parser.add_argument(
+        "--cpu-threads", type=_threads, default=None,
+        help="The most CPU threads each model library may use: the learned ball model "
+        "(onnxruntime or torch) and the player and pose models (torch). Default: each "
+        "library's own choice, usually every core, which can make them compete. A speed "
+        "setting only - it is not a ball-detector option, and checkpoints tracked with "
+        "another value still resume.",
+    )
+    parser.add_argument(
         "--extend-backward", action="store_true",
         help="Offline: grow each ball path backward in time from its later motion. Off by "
         "default: on the held-out stretch it lost a far shot (docs/ball-model-training.md, 9).",
@@ -531,6 +560,11 @@ def build_pipeline(args: argparse.Namespace) -> TrackerPipeline:
     stages.stroke_classifier = stroke_classifier_from(args, config)
     if args.extend_backward:
         config = replace(config, ball=replace(config.ball, extend_backward=True))
+    threads = getattr(args, "cpu_threads", None)
+    if threads is not None:
+        config = replace(config, heatmap=replace(config.heatmap, threads=threads))
+        if not args.restage:
+            limit_torch(threads)
     detector = getattr(args, "ball_detector", None)
     defaulted = not ball_options_named(args)
     if detector == "classic" and any(
@@ -579,8 +613,25 @@ def build_pipeline(args: argparse.Namespace) -> TrackerPipeline:
                 f"Ball: the default detector ({name} with classic) could not be "
                 f"loaded, so the classic detector is used. {error}"
             )
-            config = replace(config, models=TrackerConfig().models, heatmap=HeatmapConfig())
+            config = replace(
+                config, models=TrackerConfig().models, heatmap=HeatmapConfig(threads=threads)
+            )
     return TrackerPipeline(config, imports, stages)
+
+
+def limit_torch(threads: int) -> None:
+    """Applies `--cpu-threads` to torch, saying so when torch is not installed.
+
+    Without torch the players are found by motion and no pose is read, so
+    there is nothing to limit there and the run carries on.
+
+    Args:
+        threads: The thread count asked for.
+    """
+    try:
+        models.limit_torch_threads(threads)
+    except models.BackendMissingError:
+        print("--cpu-threads: torch is not installed, so only the ball model is limited.")
 
 
 def stroke_classifier_from(args: argparse.Namespace, config: TrackerConfig):

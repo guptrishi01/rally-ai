@@ -71,23 +71,27 @@ export default function TrackingJobs({ refreshKey, onReview, onStaged }: Trackin
   const [detectors, setDetectors] = useState<Record<string, string>>({})
   const seenStaged = useRef<Set<string>>(new Set())
 
-  const load = useCallback(async () => {
-    try {
-      const fresh = await api.trackingJobs()
-      setJobs(fresh)
-      let newlyStaged = false
-      for (const job of fresh) {
-        if (job.state === 'staged' && !seenStaged.current.has(job.json_filename)) {
-          seenStaged.current.add(job.json_filename)
-          newlyStaged = true
-        }
-      }
-      if (newlyStaged) onStaged()
-    } catch {
-      // A failed poll is not worth interrupting anyone for; the next one
-      // will try again.
-    }
-  }, [onStaged])
+  const load = useCallback(
+    () =>
+      api
+        .trackingJobs()
+        .then((fresh) => {
+          setJobs(fresh)
+          let newlyStaged = false
+          for (const job of fresh) {
+            if (job.state === 'staged' && !seenStaged.current.has(job.json_filename)) {
+              seenStaged.current.add(job.json_filename)
+              newlyStaged = true
+            }
+          }
+          if (newlyStaged) onStaged()
+        })
+        .catch(() => {
+          // A failed poll is not worth interrupting anyone for; the next one
+          // will try again.
+        }),
+    [onStaged],
+  )
 
   useEffect(() => {
     load()

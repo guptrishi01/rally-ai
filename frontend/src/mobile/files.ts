@@ -17,7 +17,7 @@ const WINDOWS_DEVICES = new Set([
 export function secureFilename(name: string): string {
   let cleaned = name
     .normalize('NFKD')
-    .replace(/[^\x00-\x7f]/g, '')
+    .replace(/[\u0080-￿]/g, '')
     .replace(/[\\/]/g, ' ')
     .split(/\s+/)
     .filter(Boolean)

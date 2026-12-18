@@ -12,6 +12,9 @@ import {
 } from './client'
 import { randomKey, slotNames } from './files'
 import MatchForm, { type Metadata } from './MatchForm'
+import ModeToggle from './ModeToggle'
+import type { SendMode } from './sendMode'
+import PracticeForm from './PracticeForm'
 import * as storage from './storage'
 import {
   DEFAULT_CHUNK_BYTES,
@@ -91,6 +94,16 @@ function minutesAndSeconds(total: number): string {
   const minutes = Math.floor(whole / 60)
   const seconds = whole % 60
   return minutes > 0 ? `${minutes} min ${seconds} s` : `${seconds} s`
+}
+
+/** Whether an upload is a wall-practice session (sent with kind "practice"). */
+function isPractice(upload: { metadata: Record<string, string | number> }): boolean {
+  return upload.metadata.kind === 'practice'
+}
+
+/** How a submission is named in the phone's lists: the opponent, or "Wall practice". */
+function uploadTitle(metadata: Record<string, string | number>): string {
+  return metadata.kind === 'practice' ? 'Wall practice' : String(metadata.opponent ?? '')
 }
 
 function describe(error: unknown): string {
@@ -236,6 +249,12 @@ export default function MobileApp() {
   // shown again (another match, or after a refusal) starts from what is
   // current rather than from what the page loaded with.
   const [draft, setDraft] = useState<Record<string, string> | null>(initial.draft)
+  // Match or wall practice: the slider at the top of the form. Remembered,
+  // so a phone used at the wall every day opens on Practice.
+  const [mode, setMode] = useState<SendMode>(initial.mode === 'practice' ? 'practice' : 'match')
+  const [practiceDraft, setPracticeDraft] = useState<Record<string, string> | null>(
+    initial.practiceDraft,
+  )
   const [result, setResult] = useState<storage.StagedResult | null>(initial.lastResult)
   const [recent, setRecent] = useState<SubmissionView[]>([])
   const [unreachable, setUnreachable] = useState(false)
@@ -499,8 +518,13 @@ export default function MobileApp() {
             () => cancelled.current,
           )
           current = { ...current, submissionId: created.submission_id }
-          storage.save({ pending: current, draft: null })
-          setDraft(null)
+          if (isPractice(current)) {
+            storage.save({ pending: current, practiceDraft: null })
+            setPracticeDraft(null)
+          } else {
+            storage.save({ pending: current, draft: null })
+            setDraft(null)
+          }
           setPending(current)
         } catch (error) {
           if (error instanceof PhoneApiError && error.status === 400) {
@@ -554,8 +578,9 @@ export default function MobileApp() {
           throw error
         }
         const flags = flagCount(staged)
+        const practice = isPractice(current)
         const done: storage.StagedResult = {
-          opponent: String(current.metadata.opponent ?? ''),
+          opponent: practice ? 'Wall practice' : String(current.metadata.opponent ?? ''),
           date: String(current.metadata.date ?? ''),
           jsonFilename: staged.json_filename ?? '',
           // Unknown when the reply did not carry the flags (a retry that
@@ -574,6 +599,7 @@ export default function MobileApp() {
             bytes: f.bytes,
           })),
           tracking: Boolean(staged.tracking),
+          practice,
         }
         storage.clearHashes(id)
         storage.save({ pending: null, lastResult: done })
@@ -817,18 +843,41 @@ export default function MobileApp() {
             {result && (
               <p className="m-banner mb-7" role="status">
                 Last sent: {result.opponent} &middot; <span className="num">{result.date}</span>{' '}
-                &mdash; on the laptop, waiting for review.
+                &mdash;{' '}
+                {result.practice ? 'on the laptop, waiting for Start.' : 'on the laptop, waiting for review.'}
               </p>
             )}
-            <MatchForm
-              draft={draft}
-              error={formError}
-              onDraft={(typed) => {
-                storage.save({ draft: typed })
-                setDraft(typed)
-              }}
-              onSubmit={startNew}
-            />
+            <div className="mb-8">
+              <ModeToggle
+                mode={mode}
+                onChange={(next) => {
+                  storage.save({ mode: next })
+                  setFormError(null)
+                  setMode(next)
+                }}
+              />
+            </div>
+            {mode === 'practice' ? (
+              <PracticeForm
+                draft={practiceDraft}
+                error={formError}
+                onDraft={(typed) => {
+                  storage.save({ practiceDraft: typed })
+                  setPracticeDraft(typed)
+                }}
+                onSubmit={startNew}
+              />
+            ) : (
+              <MatchForm
+                draft={draft}
+                error={formError}
+                onDraft={(typed) => {
+                  storage.save({ draft: typed })
+                  setDraft(typed)
+                }}
+                onSubmit={startNew}
+              />
+            )}
             {recent.length > 0 && (
               <section className="mt-12 border-t border-[var(--color-line)] pt-5">
                 <p className="eyebrow">On the laptop</p>
@@ -836,7 +885,7 @@ export default function MobileApp() {
                   {recent.map((s) => (
                     <li key={s.submission_id} className="flex justify-between gap-3 text-[14px]">
                       <span className="min-w-0 truncate">
-                        {String(s.metadata.opponent ?? '')}{' '}
+                        {uploadTitle(s.metadata)}{' '}
                         <span className="num text-[12px] text-[var(--color-dim)]">
                           {String(s.metadata.date ?? '')}
                         </span>
@@ -993,7 +1042,9 @@ export default function MobileApp() {
                 {holdsFilesFor(pending) ? 'Upload paused' : 'Upload interrupted'}
               </p>
               <h1 className="m-title mt-2">
-                {String(pending.metadata.opponent ?? 'Your match')}
+                {isPractice(pending)
+                  ? 'Wall practice'
+                  : String(pending.metadata.opponent ?? 'Your match')}
               </h1>
               <p className="num mt-1 text-[13px] text-[var(--color-dim)]">
                 {String(pending.metadata.date ?? '')}
@@ -1088,7 +1139,11 @@ export default function MobileApp() {
           <section className="space-y-6" data-testid="upload-done">
             <div>
               <p className="eyebrow" style={{ color: 'var(--color-win)' }}>
-                {result.tracking ? 'On the laptop, ready to track' : 'Staged on the laptop'}
+                {result.practice
+                  ? 'On the laptop, ready to track'
+                  : result.tracking
+                    ? 'On the laptop, ready to track'
+                    : 'Staged on the laptop'}
               </p>
               <h1 className="m-title mt-2">
                 {result.opponent} &middot;{' '}
@@ -1097,7 +1152,14 @@ export default function MobileApp() {
                 </span>
               </h1>
             </div>
-            {result.tracking ? (
+            {result.practice ? (
+              <p className="text-[16px] leading-relaxed" data-testid="practice-on-laptop">
+                The practice video is on the laptop. Press Start under &ldquo;Wall
+                practice&rdquo; on its Overview to track it &mdash; a short first run (the first
+                few minutes) is quickest. It is just for a look and never counts towards your
+                statistics.
+              </p>
+            ) : result.tracking ? (
               <p className="text-[16px] leading-relaxed" data-testid="ready-to-track">
                 The video is on the laptop. Press Start under &ldquo;Tracking from video&rdquo;
                 on its Overview when it can be left to run &mdash; tracking takes hours, and the
@@ -1175,7 +1237,7 @@ export default function MobileApp() {
                 setScreen('form')
               }}
             >
-              Add another match
+              {result.practice ? 'Send something else' : 'Add another match'}
             </button>
           </section>
         )}

@@ -217,6 +217,11 @@ def submission_view(submission: Submission) -> dict[str, object]:
         and bool(submission.metadata.get("host_name"))
         and bool(submission.metadata.get("host_starts"))
     )
+    # A wall-practice video (kind "practice"): kept as a practice session on
+    # the laptop, never staged as a match (webapp/practice_api.py).
+    practice = submission.metadata.get("kind") == "practice"
+    if practice:
+        trackable = not submission.export_slots and len(submission.video_slots) == 1
     view["ready"] = (
         submission.state != STATE_STAGED
         and bool(submission.slots)
@@ -225,6 +230,8 @@ def submission_view(submission: Submission) -> dict[str, object]:
         and (bool(submission.export_slots) or trackable)
     )
     view["track_video"] = not submission.export_slots and bool(submission.video_slots)
+    view["practice"] = practice
+    view["practice_session"] = (submission.staged_summary or {}).get("practice_session")
     return view
 
 

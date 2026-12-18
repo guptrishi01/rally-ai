@@ -9,8 +9,8 @@ import {
   PointTrackingPanel,
   ShotProvenanceLine,
   StrokeCell,
-  traceFor,
 } from './TrackerProvenance'
+import { traceFor } from './traceFor'
 import {
   POINT_END_TYPES,
   WINNING_END_TYPES,

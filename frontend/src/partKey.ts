@@ -12,7 +12,7 @@
  *    so "Set 2", "set-2" and "set.2" all pair.
  */
 export function partKey(filename: string): string {
-  const ascii = filename.normalize('NFKD').replace(/[^\x00-\x7f]/g, '')
+  const ascii = filename.normalize('NFKD').replace(/[\u0080-￿]/g, '')
   const secure = ascii
     .replace(/[/\\]/g, ' ')
     .split(/\s+/)

@@ -701,6 +701,7 @@ def main(argv: list[str] | None = None) -> int:
         imports,
         web,
         tracking_launcher=NoLaunch(),
+        practice_launcher=NoLaunch(),
         benchmark_config=BENCHMARK,
         frame_reader=synthetic_frames,
     ).run(host="127.0.0.1", port=args.port, debug=False)

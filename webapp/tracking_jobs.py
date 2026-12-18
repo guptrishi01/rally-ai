@@ -332,11 +332,16 @@ class TrackingJobs:
             files and logs live in its `tracking_work` folder.
         launcher: Starts processes; `SubprocessLauncher` unless injected.
         clock: Wall-clock time, injectable for tests.
+        other_work: Says what other heavy job is running on the laptop (a
+            wall-practice tracking or rendering run, webapp/practice.py) as
+            a sentence, or None - so only one heavy job runs at a time
+            across match tracking and practice.
     """
 
     pending_dir: Path
     launcher: Launcher = field(default_factory=SubprocessLauncher)
     clock: Callable[[], float] = time.time
+    other_work: Callable[[], str | None] = lambda: None
     _processes: dict[str, Process] = field(default_factory=dict, init=False, repr=False)
     _changing: RLock = field(default_factory=RLock, init=False, repr=False)
 
@@ -542,6 +547,16 @@ class TrackingJobs:
         """
         return [status for status in self.list() if status["alive"]]
 
+    def _refuse_other_work(self) -> None:
+        """Refuses to start while another heavy job (practice) is running.
+
+        Raises:
+            TrackingJobConflict: With `other_work`'s sentence.
+        """
+        other = self.other_work()
+        if other:
+            raise TrackingJobConflict(other)
+
     def _launch(self, record: dict) -> None:
         """Starts (or restarts) the record's process and saves its pid."""
         json_filename = record["json_filename"]
@@ -591,6 +606,7 @@ class TrackingJobs:
                 "memory and every core it can get for hours, so one runs at a time - start "
                 "this one when that finishes."
             )
+        self._refuse_other_work()
         record = {
             "json_filename": json_filename,
             "argv": list(argv),
@@ -695,6 +711,7 @@ class TrackingJobs:
                 "memory and every core it can get for hours, so one runs at a time - start "
                 "this one when that finishes."
             )
+        self._refuse_other_work()
         record["argv"] = [*record["argv"], *extra_argv]
         record["launches"] = 1
         self._launch(record)
@@ -734,6 +751,7 @@ class TrackingJobs:
             raise TrackingJobConflict(
                 "Another match is being tracked right now; resume this one when it finishes."
             )
+        self._refuse_other_work()
         record["launches"] = int(record.get("launches", 1)) + 1
         self._launch(record)
         return self.status(json_filename)

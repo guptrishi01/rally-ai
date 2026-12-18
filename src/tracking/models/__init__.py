@@ -403,6 +403,29 @@ def _restore_opencv_threads(cv2: Any, before: int) -> None:
         logger.debug("Restored OpenCV threads to %d (the backend import set %d)", before, after)
 
 
+def limit_torch_threads(threads: int) -> None:
+    """Caps the CPU threads torch may use in this process.
+
+    The player and pose models (ultralytics, on torch) otherwise take every
+    core, and compete for them with the ball model's onnxruntime threads
+    and the video decoder. The cap is process-wide, so it is set once,
+    before any model runs. It is a speed setting only: it is not part of
+    any provenance name or checkpoint fingerprint.
+
+    Args:
+        threads: The most threads torch may use; at least 1.
+
+    Raises:
+        ValueError: If `threads` is below 1.
+        BackendMissingError: If torch is not installed.
+    """
+    if int(threads) < 1:
+        raise ValueError("torch needs at least one thread.")
+    torch = import_backend("torch")
+    torch.set_num_threads(int(threads))
+    logger.info("torch limited to %d CPU thread(s)", int(threads))
+
+
 def _load_yolo(spec: ModelSpec, config: ModelConfig) -> LoadedModel:
     """Loads one pinned Ultralytics model from the weights folder."""
     cv2, threads_before = _opencv_threads()

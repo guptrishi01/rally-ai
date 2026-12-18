@@ -665,3 +665,68 @@ def test_a_mismatch_is_not_retried_when_the_detector_was_named_or_forced(
         track_match.main([str(video), *BASE, "--date", "2026-01-01", *extra])
     assert caught.value.code == 2 and len(built) == 1
     assert "different fingerprint" in capsys.readouterr().err
+
+
+def test_cpu_threads_limit_the_ball_model_and_torch(monkeypatch):
+    from tracking import models
+
+    limited = []
+    monkeypatch.setattr(models, "limit_torch_threads", limited.append)
+    pipeline, asked = _learned_v2(monkeypatch, "--cpu-threads", "2")
+    assert asked == [("ball-heatmap-v2", 2)]
+    assert limited == [2]
+    assert pipeline.config.heatmap.threads == 2
+
+
+def test_cpu_threads_are_a_speed_setting_not_a_ball_option(monkeypatch):
+    from tracking import models
+
+    monkeypatch.setattr(models, "limit_torch_threads", lambda threads: None)
+    args = track_match.build_parser().parse_args(["v.mp4", *BASE, "--cpu-threads", "2"])
+    assert not track_match.ball_options_named(args)
+    plain, _ = _learned_v2(monkeypatch)
+    capped, _ = _learned_v2(monkeypatch, "--cpu-threads", "2")
+    assert plain.stages.ball_detector.detector_name == capped.stages.ball_detector.detector_name
+    assert repr(plain.config.models) == repr(capped.config.models)
+
+
+def test_cpu_threads_survive_the_fallback_to_classic(monkeypatch, capsys):
+    from tracking import models
+
+    def missing(config, threads):
+        raise models.WeightsMissingError("no weights here")
+
+    monkeypatch.delenv(models.ORT_PROVIDERS_ENV, raising=False)
+    monkeypatch.setattr(models, "load_ball_peaks", missing)
+    monkeypatch.setattr(models, "limit_torch_threads", lambda threads: None)
+    args = track_match.build_parser().parse_args(["v.mp4", *BASE, "--cpu-threads", "3"])
+    pipeline = track_match.build_pipeline(args)
+    assert "classic detector is used" in capsys.readouterr().out
+    assert pipeline.config.heatmap.threads == 3
+
+
+def test_cpu_threads_without_torch_say_so_and_carry_on(monkeypatch, capsys):
+    from tracking import models
+
+    def no_torch(threads):
+        raise models.BackendMissingError("torch is not installed")
+
+    monkeypatch.setattr(models, "limit_torch_threads", no_torch)
+    _learned_v2(monkeypatch, "--cpu-threads", "2")
+    assert "torch is not installed" in capsys.readouterr().out
+
+
+def test_a_restage_with_cpu_threads_loads_nothing(monkeypatch):
+    from tracking import models
+
+    monkeypatch.setattr(models, "limit_torch_threads", lambda threads: pytest.fail("torch"))
+    args = track_match.build_parser().parse_args(
+        ["v.mp4", *BASE, "--restage", "--cpu-threads", "2"]
+    )
+    track_match.build_pipeline(args)
+
+
+@pytest.mark.parametrize("threads", ["0", "-1", "two", "1.5"])
+def test_a_thread_count_that_is_not_a_positive_whole_number_is_refused(threads):
+    with pytest.raises(SystemExit):
+        track_match.build_parser().parse_args(["v.mp4", *BASE, "--cpu-threads", threads])

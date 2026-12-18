@@ -80,6 +80,13 @@ from .match_video import NO_VIDEO_UPLOADED, VIDEO_TYPES, tracked_video
 from .match_video import media_folder as _media_folder
 from .output_routes import register_output_routes
 from .pairing import PairingLocked, PairingStore
+from .practice import (
+    PracticeJobs,
+    ScriptLauncher,
+    is_practice_metadata,
+    validate_practice_metadata,
+)
+from .practice_api import PracticeRoutes, media_root
 from .submissions import (
     InsufficientSpace,
     IntegrityMismatch,
@@ -550,6 +557,7 @@ def create_api_blueprint(
     import_config: ImportConfig,
     webapp_config: WebAppConfig,
     tracking_launcher: Launcher | None = None,
+    practice_launcher=None,
 ) -> Blueprint:
     """Builds the /api Blueprint.
 
@@ -561,6 +569,9 @@ def create_api_blueprint(
         tracking_launcher: Starts tracking processes; the real subprocess
             launcher when omitted. Tests inject a fake, so no test ever
             starts a real tracking run.
+        practice_launcher: Starts wall-practice tracking and rendering
+            processes (webapp/practice.py); the real detached launcher when
+            omitted. Tests inject a fake.
 
     Returns:
         The configured Blueprint, ready for app.register_blueprint.
@@ -582,6 +593,21 @@ def create_api_blueprint(
         if tracking_launcher is not None
         else TrackingJobs(import_config.pending_dir)
     )
+    # Wall practice: its own sessions and processes, never a match. One heavy
+    # job at a time across both kinds of work (webapp/practice.py).
+    practice_jobs = PracticeJobs(
+        media_root(webapp_config.media_dir),
+        practice_launcher if practice_launcher is not None else ScriptLauncher(),
+        other_work=lambda: (
+            "A match is being tracked right now. One heavy job runs on the laptop at a "
+            "time - start this one when that finishes."
+            if tracking_jobs.running()
+            else None
+        ),
+    )
+    tracking_jobs.other_work = practice_jobs.busy
+    practice_routes = PracticeRoutes(practice_jobs, submissions)
+    practice_routes.register(api)
 
     def _connection():
         return get_connection(import_config.db_path, import_config.schema_path)
@@ -1183,6 +1209,8 @@ def create_api_blueprint(
                 "on its card under Tracking on the Overview.",
                 json_filename=staged.name,
             )
+        if start_now and practice_jobs.busy():
+            raise _TrackRefused(409, str(practice_jobs.busy()))
         if start_now and tracking_jobs.running():
             message = (
                 "This match is already being tracked."
@@ -1632,8 +1660,12 @@ def create_api_blueprint(
         """
         body = request.get_json(force=True, silent=True) or {}
         try:
-            metadata = validate_metadata(body.get("metadata", {}))
-            if _wants_tracking(metadata):
+            if is_practice_metadata(body.get("metadata")):
+                # A wall-practice video: a date and a note, never a match.
+                metadata = validate_practice_metadata(body.get("metadata"))
+            else:
+                metadata = validate_metadata(body.get("metadata", {}))
+            if not is_practice_metadata(metadata) and _wants_tracking(metadata):
                 # A video with no export: the tracker's answers are checked
                 # now, while the phone still holds the form, by the same
                 # validator as the dashboard's tracking form.
@@ -2010,6 +2042,9 @@ def create_api_blueprint(
 
     def _complete_submission(submission_id: str, submission: Submission):
         """complete_submission's body, run with that submission marked as staging."""
+        if is_practice_metadata(submission.metadata):
+            # Kept as a practice session for the laptop; no match is staged.
+            return practice_routes.complete(submission_id, submission)
         if submission.incomplete_slots:
             waiting = ", ".join(submission.incomplete_slots)
             return jsonify({"error": f"Still waiting on bytes for: {waiting}"}), 409

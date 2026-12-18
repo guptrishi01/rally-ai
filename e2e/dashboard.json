@@ -3283,6 +3283,244 @@
         ],
         "no_horizontal_scroll": true
       }
+    },
+    {
+      "name": "phone-mode-toggle",
+      "viewports": [
+        "phone"
+      ],
+      "goto": "/api/practice",
+      "settle": 600,
+      "expected_console": [
+        "the server responded with a status of 401 (UNAUTHORIZED)"
+      ],
+      "actions": [
+        {
+          "goto_eval": "async () => { try { localStorage.clear() } catch {} const r = await fetch('/api/companion/pairing', { method: 'POST' }); const j = await r.json(); try { localStorage.clear() } catch {} return '/mobile#code=' + j.code }"
+        },
+        {
+          "fill": [
+            "[data-testid='device-name']",
+            "e2e mode toggle"
+          ]
+        },
+        {
+          "click": "[data-testid='pair-button']"
+        },
+        {
+          "expect_text": "How did it go?"
+        },
+        {
+          "eval": "() => { const m = document.querySelector(\"[data-testid='mode-match']\"); const p = document.querySelector(\"[data-testid='mode-practice']\"); const line = document.querySelector(\"[data-testid='mode-meaning']\").textContent; if (m.getAttribute('role') !== 'radio' || m.getAttribute('aria-checked') !== 'true' || p.getAttribute('aria-checked') !== 'false') throw new Error('Match is not the one switched on'); if (document.querySelector(\"[data-testid='mode-toggle']\").getAttribute('role') !== 'radiogroup') throw new Error('no radiogroup'); if (line !== 'Counts towards your statistics and the rest of the app.') throw new Error('match line: ' + line) }"
+        },
+        {
+          "click": "[data-testid='mode-practice']"
+        },
+        {
+          "expect_text": "Send a practice session"
+        },
+        {
+          "eval": "() => { const m = document.querySelector(\"[data-testid='mode-match']\"); const p = document.querySelector(\"[data-testid='mode-practice']\"); const line = document.querySelector(\"[data-testid='mode-meaning']\").textContent; if (p.getAttribute('aria-checked') !== 'true' || m.getAttribute('aria-checked') !== 'false') throw new Error('Practice is not the one switched on'); if (document.querySelector(\"[data-testid='mode-toggle']\").dataset.mode !== 'practice') throw new Error('the indicator did not move'); const thumb = document.querySelector('.m-toggle-thumb').getBoundingClientRect(); const right = p.getBoundingClientRect(); if (Math.abs((thumb.left + thumb.width / 2) - (right.left + right.width / 2)) > 30) { window.__thumbPending = true } if (line !== 'Just for a look: its numbers are shown for this session only and never count towards your statistics.') throw new Error('practice line: ' + line); if (document.querySelector(\"[data-testid='consent']\")) throw new Error('the match consent tick is still shown') }"
+        },
+        {
+          "wait": 400
+        },
+        {
+          "eval": "() => { const thumb = document.querySelector('.m-toggle-thumb').getBoundingClientRect(); const right = document.querySelector(\"[data-testid='mode-practice']\").getBoundingClientRect(); if (Math.abs((thumb.left + thumb.width / 2) - (right.left + right.width / 2)) > 30) throw new Error('the slider indicator is not under Practice') }"
+        },
+        {
+          "press": [
+            "[data-testid='mode-practice']",
+            "ArrowLeft"
+          ]
+        },
+        {
+          "expect_text": "How did it go?"
+        },
+        {
+          "eval": "async () => { const p = await (await fetch('/api/practice')).json(); for (const s of p.sessions) { if (s.note === '__none__') await fetch('/api/practice/' + s.session_id, { method: 'DELETE' }) } const j = await (await fetch('/api/companion')).json(); for (const s of j.submissions) { if (s.metadata.kind === 'practice' && s.metadata.note === '__none__') await fetch('/api/companion/submissions/' + s.submission_id, { method: 'DELETE' }) } for (const d of j.devices) { if (d.name === 'e2e mode toggle') await fetch('/api/companion/devices/' + d.id, { method: 'DELETE' }) } }"
+        },
+        {
+          "eval": "() => { const k = 'rally-ai.phone.v1'; try { const v = JSON.parse(localStorage.getItem(k) || '{}'); v.mode = 'match'; localStorage.setItem(k, JSON.stringify(v)) } catch {} }"
+        }
+      ],
+      "assert": {
+        "selector_present": [
+          "[data-testid='mode-match'][aria-checked='true']",
+          "[data-testid='mode-practice'][aria-checked='false']"
+        ],
+        "text_present": [
+          "Counts towards your statistics and the rest of the app."
+        ],
+        "text_absent": [
+          "Just for a look: its numbers are shown for this session only and never count towards your statistics.",
+          "undefined",
+          "NaN",
+          "[object Object]"
+        ],
+        "no_horizontal_scroll": true
+      }
+    },
+    {
+      "name": "phone-practice-upload",
+      "viewports": [
+        "phone"
+      ],
+      "goto": "/api/practice",
+      "settle": 600,
+      "expected_console": [
+        "the server responded with a status of 401 (UNAUTHORIZED)"
+      ],
+      "actions": [
+        {
+          "eval": "async () => { const p = await (await fetch('/api/practice')).json(); for (const s of p.sessions) { if (s.note === 'e2e wall') await fetch('/api/practice/' + s.session_id, { method: 'DELETE' }) } const j = await (await fetch('/api/companion')).json(); for (const s of j.submissions) { if (s.metadata.kind === 'practice' && s.metadata.note === 'e2e wall') await fetch('/api/companion/submissions/' + s.submission_id, { method: 'DELETE' }) } for (const d of j.devices) { if (d.name === 'e2e practice') await fetch('/api/companion/devices/' + d.id, { method: 'DELETE' }) } }"
+        },
+        {
+          "goto_eval": "async () => { try { localStorage.clear() } catch {} sessionStorage.setItem('e2eMatches', JSON.stringify(await (await fetch('/api/matches')).json())); sessionStorage.setItem('e2eOverview', JSON.stringify(await (await fetch('/api/overview')).json())); const r = await fetch('/api/companion/pairing', { method: 'POST' }); const j = await r.json(); try { localStorage.clear() } catch {} return '/mobile?chunk=32768#code=' + j.code }"
+        },
+        {
+          "fill": [
+            "[data-testid='device-name']",
+            "e2e practice"
+          ]
+        },
+        {
+          "click": "[data-testid='pair-button']"
+        },
+        {
+          "expect_text": "How did it go?"
+        },
+        {
+          "click": "[data-testid='mode-practice']"
+        },
+        {
+          "expect_text": "Send a practice session"
+        },
+        {
+          "expect_text": "Only you should be in frame"
+        },
+        {
+          "fill": [
+            "[data-testid='practice-note']",
+            "e2e wall"
+          ]
+        },
+        {
+          "files": [
+            "[data-testid='practice-video-input']",
+            [
+              "e2e/output/seed/phone/match_clip.mp4"
+            ]
+          ]
+        },
+        {
+          "expect_text": "400 KB"
+        },
+        {
+          "click": "[data-testid='practice-upload-button']"
+        },
+        {
+          "expect_text": "Wall practice",
+          "timeout": 10000
+        },
+        {
+          "expect_text": "never counts towards your",
+          "timeout": 60000
+        },
+        {
+          "eval": "async () => { const p = await (await fetch('/api/practice')).json(); const s = p.sessions.find((x) => x.note === 'e2e wall'); if (!s) throw new Error('the practice video is not in the laptop practice inbox'); if (s.track.state !== 'ready') throw new Error('state ' + s.track.state); if (s.track.launches !== 0) throw new Error('the phone started tracking'); const matches = JSON.stringify(await (await fetch('/api/matches')).json()); const overview = JSON.stringify(await (await fetch('/api/overview')).json()); if (matches !== sessionStorage.getItem('e2eMatches')) throw new Error('a practice upload changed the match list'); if (overview !== sessionStorage.getItem('e2eOverview')) throw new Error('a practice upload changed the overview'); const pending = await (await fetch('/api/pending')).json(); if (JSON.stringify(pending).includes(s.session_id)) throw new Error('practice was staged as a match'); window.__practiceSession = s.session_id }"
+        },
+        {
+          "eval": "async () => { const p = await (await fetch('/api/practice')).json(); for (const s of p.sessions) { if (s.note === 'e2e wall') await fetch('/api/practice/' + s.session_id, { method: 'DELETE' }) } const j = await (await fetch('/api/companion')).json(); for (const s of j.submissions) { if (s.metadata.kind === 'practice' && s.metadata.note === 'e2e wall') await fetch('/api/companion/submissions/' + s.submission_id, { method: 'DELETE' }) } for (const d of j.devices) { if (d.name === 'e2e practice') await fetch('/api/companion/devices/' + d.id, { method: 'DELETE' }) } }"
+        },
+        {
+          "eval": "() => { const k = 'rally-ai.phone.v1'; try { const v = JSON.parse(localStorage.getItem(k) || '{}'); v.mode = 'match'; localStorage.setItem(k, JSON.stringify(v)) } catch {} }"
+        }
+      ],
+      "assert": {
+        "selector_present": [
+          "[data-testid='upload-done']",
+          "[data-testid='practice-on-laptop']",
+          "[data-testid='verified-files']"
+        ],
+        "eval_true": [
+          "typeof window.__practiceSession === 'string' && window.__practiceSession.includes('_wall_')"
+        ],
+        "text_present": [
+          "Wall practice",
+          "verified: "
+        ],
+        "text_absent": [
+          "Points flagged for review",
+          "Games and sets",
+          "undefined",
+          "NaN",
+          "[object Object]"
+        ],
+        "no_horizontal_scroll": true
+      }
+    },
+    {
+      "name": "dashboard-practice-inbox",
+      "engines": [
+        "chromium"
+      ],
+      "viewports": [
+        "desktop"
+      ],
+      "goto": "/",
+      "settle": 600,
+      "actions": [
+        {
+          "eval": "async () => { const p = await (await fetch('/api/practice')).json(); for (const s of p.sessions) { if (s.note === 'e2e wall desk') await fetch('/api/practice/' + s.session_id, { method: 'DELETE' }) } const j = await (await fetch('/api/companion')).json(); for (const s of j.submissions) { if (s.metadata.kind === 'practice' && s.metadata.note === 'e2e wall desk') await fetch('/api/companion/submissions/' + s.submission_id, { method: 'DELETE' }) } for (const d of j.devices) { if (d.name === 'e2e practice desk') await fetch('/api/companion/devices/' + d.id, { method: 'DELETE' }) } }"
+        },
+        {
+          "eval": "async () => { const code = (await (await fetch('/api/companion/pairing', { method: 'POST' })).json()).code; const token = (await (await fetch('/api/pair', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ code, device_name: 'e2e practice desk' }) })).json()).token; const auth = { Authorization: 'Bearer ' + token }; const s = await (await fetch('/api/submissions', { method: 'POST', headers: { ...auth, 'Content-Type': 'application/json' }, body: JSON.stringify({ idempotency_key: 'e2e-wall-' + Date.now(), metadata: { kind: 'practice', date: '2026-12-18', note: 'e2e wall desk' } }) })).json(); const bytes = new TextEncoder().encode('not really a practice video, but bytes all the same'); const put = await fetch('/api/submissions/' + s.submission_id + '/files/wall.mp4', { method: 'PUT', headers: { ...auth, 'Content-Range': 'bytes 0-' + (bytes.length - 1) + '/' + bytes.length }, body: bytes }); if (!put.ok) throw new Error('chunk ' + put.status); const hex = [...new Uint8Array(await crypto.subtle.digest('SHA-256', bytes))].map((b) => b.toString(16).padStart(2, '0')).join(''); await fetch('/api/submissions/' + s.submission_id + '/files/wall.mp4/sha256', { method: 'POST', headers: { ...auth, 'Content-Type': 'application/json' }, body: JSON.stringify({ sha256: hex }) }); const done = await fetch('/api/submissions/' + s.submission_id + '/complete', { method: 'POST', headers: auth }); if (!done.ok) throw new Error('complete ' + done.status + ' ' + await done.text()) }"
+        },
+        {
+          "reload": true
+        },
+        {
+          "wait_for": "[data-testid='practice-session']"
+        },
+        {
+          "expect_text": "e2e wall desk"
+        },
+        {
+          "expect_text": "READY TO TRACK"
+        },
+        {
+          "fill": [
+            "[data-testid='practice-minutes']",
+            "3"
+          ]
+        },
+        {
+          "click": "[data-testid='practice-start']"
+        },
+        {
+          "wait": 800
+        },
+        {
+          "eval": "async () => { const p = await (await fetch('/api/practice')).json(); const s = p.sessions.find((x) => x.note === 'e2e wall desk'); if (!s) throw new Error('session gone'); if (s.track.launches !== 1) throw new Error('launches ' + s.track.launches); if (s.track.options.minutes !== 3) throw new Error('minutes ' + JSON.stringify(s.track.options)); window.__practiceDesk = s.track.state }"
+        },
+        {
+          "eval": "async () => { const p = await (await fetch('/api/practice')).json(); for (const s of p.sessions) { if (s.note === 'e2e wall desk') await fetch('/api/practice/' + s.session_id, { method: 'DELETE' }) } const j = await (await fetch('/api/companion')).json(); for (const s of j.submissions) { if (s.metadata.kind === 'practice' && s.metadata.note === 'e2e wall desk') await fetch('/api/companion/submissions/' + s.submission_id, { method: 'DELETE' }) } for (const d of j.devices) { if (d.name === 'e2e practice desk') await fetch('/api/companion/devices/' + d.id, { method: 'DELETE' }) } }"
+        }
+      ],
+      "assert": {
+        "eval_true": [
+          "typeof window.__practiceDesk === 'string'"
+        ],
+        "text_absent": [
+          "km/h",
+          "mph",
+          "undefined",
+          "NaN",
+          "[object Object]"
+        ],
+        "no_horizontal_scroll": true
+      }
     }
   ]
 }

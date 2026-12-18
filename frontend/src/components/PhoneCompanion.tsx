@@ -88,23 +88,29 @@ export default function PhoneCompanion({ onReview, onStaged }: PhoneCompanionPro
     onStagedRef.current = onStaged
   }, [onStaged])
 
-  const load = useCallback(async () => {
-    try {
-      const fresh = await companionApi.inbox()
-      setInbox(fresh)
-      const staged = fresh.submissions.filter((s) => s.state === 'staged').map((s) => s.submission_id)
-      // The first load only learns what was already staged; a submission
-      // that becomes staged afterwards is news the staged list should hear.
-      if (seenStaged.current === null) {
-        seenStaged.current = new Set(staged)
-      } else if (staged.some((id) => !seenStaged.current!.has(id))) {
-        staged.forEach((id) => seenStaged.current!.add(id))
-        onStagedRef.current()
-      }
-    } catch {
-      // A failed poll is not worth interrupting anyone for; the next one tries again.
-    }
-  }, [])
+  const load = useCallback(
+    () =>
+      companionApi
+        .inbox()
+        .then((fresh) => {
+          setInbox(fresh)
+          const staged = fresh.submissions
+            .filter((s) => s.state === 'staged')
+            .map((s) => s.submission_id)
+          // The first load only learns what was already staged; a submission
+          // that becomes staged afterwards is news the staged list should hear.
+          if (seenStaged.current === null) {
+            seenStaged.current = new Set(staged)
+          } else if (staged.some((id) => !seenStaged.current!.has(id))) {
+            staged.forEach((id) => seenStaged.current!.add(id))
+            onStagedRef.current()
+          }
+        })
+        .catch(() => {
+          // A failed poll is not worth interrupting anyone for; the next one tries again.
+        }),
+    [],
+  )
 
   useEffect(() => {
     load()
@@ -314,8 +320,10 @@ export default function PhoneCompanion({ onReview, onStaged }: PhoneCompanionPro
               const label = stateLabel(item)
               const pct =
                 item.bytes_total > 0 ? Math.round((item.bytes_received / item.bytes_total) * 100) : 0
-              const opponent = String(item.metadata.opponent ?? 'Match')
-              const result = item.metadata.result === 'W' ? 'Won' : 'Lost'
+              // A wall-practice upload is never a match: no opponent, no result.
+              const practice = item.metadata.kind === 'practice'
+              const opponent = practice ? 'Wall practice' : String(item.metadata.opponent ?? 'Match')
+              const result = practice ? 'practice' : item.metadata.result === 'W' ? 'Won' : 'Lost'
               return (
                 <li
                   key={item.submission_id}
@@ -435,7 +443,9 @@ export default function PhoneCompanion({ onReview, onStaged }: PhoneCompanionPro
                           ? 'Staging…'
                           : item.state === 'failed'
                             ? 'Try staging again'
-                            : item.track_video
+                            : practice
+                              ? 'Keep as practice'
+                              : item.track_video
                               ? 'Send to tracking'
                               : 'Stage now'}
                       </button>

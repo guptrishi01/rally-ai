@@ -355,3 +355,46 @@ def test_strokes_unknown_without_a_box(tmp_path, video):
     assert data["hits"] == []
     assert data["stats"]["strokes"][UNKNOWN] == 0
     assert data["unclassified"]["count"] > 0
+
+
+def test_the_session_keeps_per_frame_tracks_for_overlays(tmp_path, video):
+    session = Session("FBFB")
+    pipeline = pp.PracticePipeline(PracticeConfig(output_dir=tmp_path / "out"), _stages(session))
+    data = json.loads(pipeline.run(video).read_text())
+    tracks = data["tracks"]
+    assert tracks["frame_size"] == [WIDTH, 360]
+    player, ball = tracks["player"], tracks["ball"]
+    assert player["source"] == "fake-person" and len(player["pts"]) > 10
+    assert len(player["pts"]) == len(player["box"]) == len(player["confidence"])
+    assert len(ball["pts"]) == len(ball["xy"]) == len(ball["measured"]) > 10
+    assert any(ball["measured"])
+    assert all(isinstance(seen, bool) for seen in ball["measured"])
+    # Nothing in it is a speed or a world position.
+    assert not {"speed", "velocity", "court_xy"} & set(ball)
+    # The player's track reads back exactly, interpolating as the run did.
+    track = ps.player_from_tracks(tracks)
+    assert track.max_interpolation_seconds == player["max_interpolation_seconds"]
+    middle = (player["pts"][0] + player["pts"][1]) / 2
+    found = track.at(middle)
+    assert found is not None and found.provenance is Provenance.INTERPOLATED
+    assert track.at(player["pts"][0]).box == tuple(player["box"][0])
+
+
+def test_a_session_built_without_tracks_has_no_tracks_key():
+    events = SessionEvents(hits=(), walls=(), bounces=(), unclassified=())
+    data = ps.build_session(
+        video={},
+        events=events,
+        strokes={},
+        bounce_status={},
+        positions={},
+        ground={"plane": None},
+        ball_quality={},
+        player_quality={},
+        audio={},
+        models_used={},
+        notes=[],
+        max_hit_gap=2.0,
+        unclassified_kept=5,
+    )
+    assert "tracks" not in data

@@ -56,15 +56,19 @@ export default function GamesReviewStep({
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState<string | null>(null)
 
-  const load = useCallback(async () => {
-    try {
-      const fresh = await api.games(jsonFilename)
-      setReview(fresh)
-      onChanged(fresh.open, fresh.not_played)
-    } catch (err) {
-      setError(err instanceof Error ? err.message : 'Failed to load the games.')
-    }
-  }, [jsonFilename, onChanged])
+  const load = useCallback(
+    () =>
+      api
+        .games(jsonFilename)
+        .then((fresh) => {
+          setReview(fresh)
+          onChanged(fresh.open, fresh.not_played)
+        })
+        .catch((err) => {
+          setError(err instanceof Error ? err.message : 'Failed to load the games.')
+        }),
+    [jsonFilename, onChanged],
+  )
 
   useEffect(() => {
     void load()

@@ -557,11 +557,20 @@ export default function PointReplay3D({ jsonFilename, sourcePointNumber, version
   const [frame, setFrame] = useState<FrameImage | null>(null)
   const [frameError, setFrameError] = useState<string | null>(null)
   const [frameStep, setFrameStep] = useState(0)
+  // Another point (or a corrected one): drop the old replay while it loads.
+  const [shownPoint, setShownPoint] = useState({ jsonFilename, sourcePointNumber, version })
+  if (
+    jsonFilename !== shownPoint.jsonFilename ||
+    sourcePointNumber !== shownPoint.sourcePointNumber ||
+    version !== shownPoint.version
+  ) {
+    setShownPoint({ jsonFilename, sourcePointNumber, version })
+    setReplay(null)
+    setError(null)
+  }
 
   useEffect(() => {
     let live = true
-    setReplay(null)
-    setError(null)
     api
       .pointReplay(jsonFilename, sourcePointNumber)
       .then((body) => {
@@ -580,10 +589,20 @@ export default function PointReplay3D({ jsonFilename, sourcePointNumber, version
   const shotTime = typeof shot?.time?.value === 'number' ? shot.time.value : null
 
   // The footage, synced: while it is open, the frame follows the chosen shot.
+  // A new frame request clears the last one's error.
+  const [frameRequest, setFrameRequest] = useState({ footageOn, shotTime, frameStep, jsonFilename })
+  if (
+    footageOn !== frameRequest.footageOn ||
+    !Object.is(shotTime, frameRequest.shotTime) ||
+    frameStep !== frameRequest.frameStep ||
+    jsonFilename !== frameRequest.jsonFilename
+  ) {
+    setFrameRequest({ footageOn, shotTime, frameStep, jsonFilename })
+    if (footageOn && shotTime !== null) setFrameError(null)
+  }
   useEffect(() => {
     if (!footageOn || shotTime === null) return
     let live = true
-    setFrameError(null)
     fetchFrame(jsonFilename, shotTime, frameStep, 960)
       .then((next) => {
         if (!live) {

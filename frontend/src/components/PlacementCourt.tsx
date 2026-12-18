@@ -150,11 +150,16 @@ export default function PlacementCourt({ matchId }: { matchId: number }) {
   const [who, setWho] = useState<Who>('me')
   const [kind, setKind] = useState<Kind>('all')
   const [hover, setHover] = useState<Bounce | null>(null)
+  // Another match: drop the last one's placement (or error) while it loads.
+  const [shownMatch, setShownMatch] = useState(matchId)
+  if (matchId !== shownMatch) {
+    setShownMatch(matchId)
+    setPlacement(null)
+    setError(null)
+  }
 
   useEffect(() => {
     let live = true
-    setPlacement(null)
-    setError(null)
     api
       .placement(matchId)
       .then((p) => live && setPlacement(p))

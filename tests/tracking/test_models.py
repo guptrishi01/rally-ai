@@ -793,3 +793,17 @@ def test_a_provider_this_build_lacks_is_an_error_not_a_silent_cpu_run(monkeypatc
     with pytest.raises(models.BackendMissingError, match="CUDAExecutionProvider"):
         models.load_ball_peaks(ModelConfig(ball_model=name, weights_dir=tmp_path))
     assert opened == []
+
+
+def test_torch_threads_can_be_capped(monkeypatch):
+    threads = []
+    torch = types.SimpleNamespace(set_num_threads=threads.append)
+    monkeypatch.setattr(models, "import_backend", lambda name: torch)
+    models.limit_torch_threads(2)
+    assert threads == [2]
+
+
+def test_a_torch_thread_cap_below_one_is_refused(monkeypatch):
+    monkeypatch.setattr(models, "import_backend", lambda name: pytest.fail("imported"))
+    with pytest.raises(ValueError):
+        models.limit_torch_threads(0)

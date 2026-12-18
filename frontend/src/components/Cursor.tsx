@@ -13,7 +13,12 @@ const INTERACTIVE = 'a, button, input, select, textarea, label, [data-cursor="gr
  * cursor to decorate and the listeners would just cost battery.
  */
 export default function Cursor() {
-  const [enabled, setEnabled] = useState(false)
+  // Read once, on mount: a fine pointer, and no request for reduced motion.
+  const [enabled] = useState(
+    () =>
+      window.matchMedia('(pointer: fine)').matches &&
+      !window.matchMedia('(prefers-reduced-motion: reduce)').matches,
+  )
   const [hot, setHot] = useState(false)
   const [pressed, setPressed] = useState(false)
 
@@ -23,10 +28,7 @@ export default function Cursor() {
   const ringY = useSpring(y, { stiffness: 320, damping: 28, mass: 0.5 })
 
   useEffect(() => {
-    const fine = window.matchMedia('(pointer: fine)')
-    const reduced = window.matchMedia('(prefers-reduced-motion: reduce)')
-    if (!fine.matches || reduced.matches) return
-    setEnabled(true)
+    if (!enabled) return
 
     function onMove(event: MouseEvent) {
       x.set(event.clientX)
@@ -45,7 +47,7 @@ export default function Cursor() {
       window.removeEventListener('mousedown', onDown)
       window.removeEventListener('mouseup', onUp)
     }
-  }, [x, y])
+  }, [enabled, x, y])
 
   if (!enabled) return null
 

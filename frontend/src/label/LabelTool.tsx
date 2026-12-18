@@ -142,17 +142,17 @@ function useFrame(file: string, t: number | null) {
   const [error, setError] = useState<string | null>(null)
   const current = useRef<FrameImage | null>(null)
   const go = useCallback(
-    async (at: number, step = 0) => {
-      try {
-        const next = await fetchFrame(file, at, step, 1280)
-        if (current.current) URL.revokeObjectURL(current.current.url)
-        current.current = next
-        setFrame(next)
-        setError(null)
-      } catch (err) {
-        setError(err instanceof Error ? err.message : 'Could not decode the frame.')
-      }
-    },
+    (at: number, step = 0) =>
+      fetchFrame(file, at, step, 1280)
+        .then((next) => {
+          if (current.current) URL.revokeObjectURL(current.current.url)
+          current.current = next
+          setFrame(next)
+          setError(null)
+        })
+        .catch((err) => {
+          setError(err instanceof Error ? err.message : 'Could not decode the frame.')
+        }),
     [file],
   )
   useEffect(() => {
@@ -182,6 +182,12 @@ const TIERS: [VisibilityTier, string, string][] = [
   ['absent', 'No ball', 'N'],
 ]
 
+/** Where a sample's saved label put the ball, if it saw one. */
+function placeOf(sample: LabelSample | undefined): { x: number; y: number } | null {
+  const label = sample?.label
+  return label?.visibility === 'visible' && label.x != null ? { x: label.x, y: label.y! } : null
+}
+
 function BallPanel({
   file,
   samples,
@@ -198,18 +204,19 @@ function BallPanel({
   const [index, setIndex] = useState(firstOpen)
   const sample = samples[index]
   const { frame, error, go } = useFrame(file, sample?.pts ?? null)
-  const [place, setPlace] = useState<{ x: number; y: number } | null>(null)
-  const [uncertain, setUncertain] = useState(false)
-  const [tier, setTier] = useState<VisibilityTier>('visible')
+  const [place, setPlace] = useState(() => placeOf(sample))
+  const [uncertain, setUncertain] = useState(() => !!sample?.label?.uncertain)
+  const [tier, setTier] = useState<VisibilityTier>(() => sample?.label?.visibility_tier ?? 'visible')
   const [busy, setBusy] = useState(false)
   const [message, setMessage] = useState<string | null>(null)
-
-  useEffect(() => {
-    const label = sample?.label
-    setPlace(label?.visibility === 'visible' && label.x != null ? { x: label.x, y: label.y! } : null)
-    setUncertain(!!label?.uncertain)
-    setTier(label?.visibility_tier ?? 'visible')
-  }, [sample])
+  // Another sample (or the same one reloaded): start from its saved label.
+  const [shownSample, setShownSample] = useState(sample)
+  if (sample !== shownSample) {
+    setShownSample(sample)
+    setPlace(placeOf(sample))
+    setUncertain(!!sample?.label?.uncertain)
+    setTier(sample?.label?.visibility_tier ?? 'visible')
+  }
 
   const prefill = sample?.prefill.ball
   const onTrackerFrame = frame && prefill && Math.abs(frame.pts - prefill.pts) < 0.004
@@ -403,23 +410,32 @@ function WindowPanel({
   const firstOpen = Math.max(0, samples.findIndex((s) => !s.label))
   const [index, setIndex] = useState(firstOpen)
   const sample = samples[index]
-  const [events, setEvents] = useState<EventLabel[]>([])
-  const [point, setPoint] = useState<PointLabel>({ real: true })
+  const [events, setEvents] = useState<EventLabel[]>(() => (sample ? eventsFor(sample) : []))
+  const [point, setPoint] = useState<PointLabel>(() => (sample ? pointFor(sample) : { real: true }))
   const [current, setCurrent] = useState(0)
-  const [complete, setComplete] = useState(true)
+  const [complete, setComplete] = useState(() => sample?.label?.window?.complete ?? true)
   const [busy, setBusy] = useState(false)
   const [message, setMessage] = useState<string | null>(null)
   const start = sample?.start ?? null
   const { frame, error, go } = useFrame(file, start)
 
+  // Another window (or the same one reloaded, or another match): start from
+  // its saved labels, else the tracker's.
+  const [shown, setShown] = useState({ sample, file })
+  if (sample !== shown.sample || file !== shown.file) {
+    setShown({ sample, file })
+    if (sample) {
+      setEvents(eventsFor(sample))
+      setPoint(pointFor(sample))
+      setCurrent(0)
+      setComplete(sample.label?.window?.complete ?? true)
+    }
+  }
+  // ...and show the frame of its first event.
   useEffect(() => {
     if (!sample) return
-    const next = eventsFor(sample)
-    setEvents(next)
-    setPoint(pointFor(sample))
-    setCurrent(0)
-    setComplete(sample.label?.window?.complete ?? true)
-    if (next[0]) go(next[0].pts)
+    const first = eventsFor(sample)[0]
+    if (first) go(first.pts)
   }, [sample, go])
 
   const event = events[current]
@@ -642,13 +658,14 @@ export default function LabelTool({ file }: { file: string | null }) {
   const [name, setName] = useState(reviewerName())
   const [error, setError] = useState<string | null>(null)
 
-  const refresh = useCallback(async () => {
-    if (!file) return
-    try {
-      setState(await api.labelState(file))
-    } catch (err) {
-      setError(err instanceof Error ? err.message : 'Could not load the labels.')
-    }
+  const refresh = useCallback((): Promise<void> => {
+    if (!file) return Promise.resolve()
+    return api
+      .labelState(file)
+      .then((fresh) => setState(fresh))
+      .catch((err) => {
+        setError(err instanceof Error ? err.message : 'Could not load the labels.')
+      })
   }, [file])
 
   useEffect(() => {

@@ -297,6 +297,226 @@ def soak(size: int, chunk: int, seed: int, workdir: Path, stage: bool) -> dict:
     return stats
 
 
+class _Server:
+    """The real web app behind a real HTTP socket on 127.0.0.1, in a thread.
+
+    The same app `python webapp/app.py` runs (create_app), served by
+    werkzeug's threaded server as `app.run` does - so chunks cross a real
+    TCP connection, Content-Length and all.
+    """
+
+    def __init__(self, app) -> None:
+        import threading
+
+        from werkzeug.serving import make_server
+
+        self.server = make_server("127.0.0.1", 0, app, threaded=True)
+        self.port = self.server.server_port
+        self.thread = threading.Thread(target=self.server.serve_forever, daemon=True)
+        self.thread.start()
+
+    def stop(self) -> None:
+        self.server.shutdown()
+        self.server.server_close()
+        self.thread.join(timeout=10)
+
+
+class _HttpPhone:
+    """The phone's side of the protocol over real HTTP (http.client)."""
+
+    def __init__(self, port: int, token: str | None = None) -> None:
+        self.port = port
+        self.token = token
+
+    def call(self, method: str, path: str, body: bytes | None = None,
+             headers: dict | None = None, json_body=None) -> tuple[int, object]:
+        import http.client
+
+        headers = dict(headers or {})
+        if self.token:
+            headers["Authorization"] = f"Bearer {self.token}"
+        if json_body is not None:
+            body = json.dumps(json_body).encode("utf-8")
+            headers["Content-Type"] = "application/json"
+        connection = http.client.HTTPConnection("127.0.0.1", self.port, timeout=300)
+        try:
+            connection.request(method, path, body=body, headers=headers)
+            response = connection.getresponse()
+            raw = response.read()
+        finally:
+            connection.close()
+        try:
+            return response.status, json.loads(raw or b"null")
+        except ValueError:
+            return response.status, raw.decode("utf-8", "replace")
+
+    def slot(self, sid: str, slot: str) -> dict:
+        status, listed = self.call("GET", "/api/submissions")
+        _check(status == 200, f"listing answered {status}")
+        [submission] = [s for s in listed if s["submission_id"] == sid]
+        return next((f for f in submission["files"] if f["slot"] == slot), {})
+
+    def put(self, sid: str, slot: str, data: bytes, start: int, total: int) -> tuple[int, object]:
+        return self.call(
+            "PUT",
+            f"/api/submissions/{sid}/files/{slot}",
+            body=data,
+            headers={
+                "Content-Range": f"bytes {start}-{start + len(data) - 1}/{total}",
+                "X-Chunk-SHA256": _sha(data),
+            },
+        )
+
+    def cut_off(self, sid: str, slot: str, data: bytes, start: int, total: int) -> None:
+        """Sends a chunk's headers and a third of its body, then drops the line."""
+        import socket
+
+        head = (
+            f"PUT /api/submissions/{sid}/files/{slot} HTTP/1.1\r\n"
+            f"Host: 127.0.0.1:{self.port}\r\n"
+            f"Authorization: Bearer {self.token}\r\n"
+            f"Content-Range: bytes {start}-{start + len(data) - 1}/{total}\r\n"
+            f"X-Chunk-SHA256: {_sha(data)}\r\n"
+            f"Content-Length: {len(data)}\r\n\r\n"
+        ).encode("ascii")
+        with socket.create_connection(("127.0.0.1", self.port), timeout=30) as sock:
+            sock.sendall(head + data[: len(data) // 3])
+
+
+def soak_practice_http(size: int, chunk: int, seed: int, workdir: Path) -> dict:
+    """A wall-practice video sent as the phone sends it, over real HTTP.
+
+    Pairs, creates a practice submission (kind "practice"), sends the
+    file in order in `chunk`-byte pieces with per-chunk SHA-256, and part
+    way through: one request whose connection drops mid-body, then the
+    laptop's server stopped and started again (a new app over the same
+    folders, a new port - as if the Wi-Fi dropped and the laptop
+    restarted). The phone then asks the server where to carry on and
+    finishes, declares the whole-file SHA-256, and calls /complete. Checks
+    that the practice session's video on the laptop hashes to the source,
+    that the manifest's phone and laptop digests agree, and that no match
+    was staged.
+
+    Returns:
+        Counters and timings, including MB/s for the upload.
+
+    Raises:
+        SoakFailure: When a check fails.
+    """
+    import logging
+
+    logging.getLogger("werkzeug").setLevel(logging.WARNING)
+    stats: dict[str, object] = {"size_bytes": size, "chunk_bytes": chunk}
+    source = workdir / "practice-source.mov"
+    started = time.perf_counter()
+    source_sha = write_source(source, size, seed)
+    stats["source_sha256"] = source_sha
+    stats["write_source_s"] = round(time.perf_counter() - started, 1)
+
+    import_config = ImportConfig(pending_dir=workdir / "pending", db_path=workdir / "rallyai.db")
+    webapp_config = WebAppConfig(
+        uploads_dir=workdir / "uploads",
+        media_dir=workdir / "media",
+        submissions_dir=workdir / "submissions",
+    )
+    server = _Server(create_app(import_config, webapp_config))
+    try:
+        laptop = _HttpPhone(server.port)
+        status, minted = laptop.call("POST", "/api/companion/pairing")
+        _check(status == 200, f"pairing code answered {status}")
+        status, paired = _HttpPhone(server.port).call(
+            "POST", "/api/pair", json_body={"code": minted["code"], "device_name": "soak"}
+        )
+        _check(status == 200, f"pair answered {status}")
+        phone = _HttpPhone(server.port, paired["token"])
+        status, created = phone.call(
+            "POST",
+            "/api/submissions",
+            json_body={
+                "idempotency_key": f"practice-soak-{seed}",
+                "metadata": {"kind": "practice", "date": "2026-12-18", "note": "soak"},
+            },
+        )
+        _check(status == 201, f"create answered {status}: {created}")
+        sid = created["submission_id"]
+        slot = "wall-practice.mov"
+        whole = hashlib.sha256()
+        sent_bytes = 0
+        interrupt_at = (size // chunk) * 2 // 5 * chunk  # about 40% in
+
+        upload_started = time.perf_counter()
+        offset = 0
+        interrupted = False
+        with open(source, "rb") as handle:
+            while offset < size:
+                handle.seek(offset)
+                data = handle.read(min(chunk, size - offset))
+                if not interrupted and offset >= interrupt_at:
+                    interrupted = True
+                    phone.cut_off(sid, slot, data, offset, size)
+                    time.sleep(1.0)  # let the server notice the dropped line
+                    held = phone.slot(sid, slot)
+                    _check(held["next_offset"] == offset,
+                           f"a cut-off chunk moved next_offset to {held['next_offset']}")
+                    stats["cut_off_requests"] = 1
+                    pause_started = time.perf_counter()
+                    server.stop()
+                    server = _Server(create_app(import_config, webapp_config))
+                    phone = _HttpPhone(server.port, phone.token)
+                    stats["server_restarts"] = 1
+                    stats["restart_pause_s"] = round(time.perf_counter() - pause_started, 1)
+                    # Resume from what the server says it holds, as the phone does.
+                    resume_from = phone.slot(sid, slot)["next_offset"]
+                    _check(resume_from == offset, f"resume offset {resume_from} != {offset}")
+                    stats["resumed_at_byte"] = resume_from
+                status, body = phone.put(sid, slot, data, offset, size)
+                _check(status == 200, f"chunk at {offset} answered {status}: {body}")
+                whole.update(data)
+                sent_bytes += len(data)
+                offset += len(data)
+        upload_s = time.perf_counter() - upload_started
+        stats["upload_s"] = round(upload_s, 1)
+        stats["upload_mb_per_s"] = round(sent_bytes / _MB / upload_s, 1)
+        stats["bytes_sent"] = sent_bytes
+        _check(whole.hexdigest() == source_sha, "the phone's running hash differs from the source")
+
+        verify_started = time.perf_counter()
+        status, declared = phone.call(
+            "POST", f"/api/submissions/{sid}/files/{slot}/sha256",
+            json_body={"sha256": source_sha},
+        )
+        _check(status == 200 and declared["verified"], f"whole-file verify: {status} {declared}")
+        stats["laptop_sha256"] = declared["server_sha256"]
+        stats["verify_s"] = round(time.perf_counter() - verify_started, 1)
+
+        complete_started = time.perf_counter()
+        status, completed = phone.call("POST", f"/api/submissions/{sid}/complete")
+        _check(status == 200, f"/complete answered {status}: {completed}")
+        session_id = completed["practice"]["session_id"]
+        stats["complete_s"] = round(time.perf_counter() - complete_started, 1)
+        kept = webapp_config.media_dir / "practice" / session_id / slot
+        rehash_started = time.perf_counter()
+        kept_sha = _file_sha(kept)
+        stats["kept_rehash_s"] = round(time.perf_counter() - rehash_started, 1)
+        _check(kept_sha == source_sha, "the kept practice video differs from the source")
+        stats["kept_sha256"] = kept_sha
+        manifest = completed["manifest"]["files"][0]
+        _check(
+            manifest["phone_sha256"] == manifest["server_sha256"] == source_sha,
+            "manifest digests disagree",
+        )
+        # The laptop's own browser, on the restarted server's port.
+        status, listed = _HttpPhone(server.port).call("GET", "/api/practice")
+        _check(status == 200 and listed["sessions"][0]["track"]["state"] == "ready",
+               "the session is not waiting to be tracked")
+        _check(not list((workdir / "pending").glob("*.json")), "a match was staged")
+        stats["practice_session"] = session_id
+        stats["received_how"] = listed["sessions"][0]["received_how"]
+    finally:
+        server.stop()
+    return stats
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     size = parser.add_mutually_exclusive_group()
@@ -307,6 +527,11 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--workdir", type=Path, help="where to put the files (temp by default)")
     parser.add_argument("--keep", action="store_true", help="keep the workdir afterwards")
     parser.add_argument("--no-stage", action="store_true", help="stop after verification")
+    parser.add_argument(
+        "--practice-http",
+        action="store_true",
+        help="send a wall-practice video over a real HTTP socket, interrupted and resumed",
+    )
     args = parser.parse_args(argv)
 
     size_bytes = int((args.size_gb * 1024 if args.size_gb else args.size_mb) * _MB)
@@ -318,8 +543,15 @@ def main(argv: list[str] | None = None) -> int:
         return 2
     print(f"Soak: {size_bytes:,} bytes in {chunk_bytes:,}-byte chunks, seed {args.seed}")
     print(f"Working in {workdir}")
+    free = shutil.disk_usage(workdir).free
+    if free < 3 * size_bytes:
+        print(f"Not enough disk: {free:,} bytes free, need 3x the size.", file=sys.stderr)
+        return 2
     try:
-        stats = soak(size_bytes, chunk_bytes, args.seed, workdir, stage=not args.no_stage)
+        if args.practice_http:
+            stats = soak_practice_http(size_bytes, chunk_bytes, args.seed, workdir)
+        else:
+            stats = soak(size_bytes, chunk_bytes, args.seed, workdir, stage=not args.no_stage)
     except SoakFailure as exc:
         print(f"FAILED: {exc}", file=sys.stderr)
         return 1

@@ -16,13 +16,16 @@ export default function HighlightsPanel({ matchId }: { matchId: number }) {
   const [overlay, setOverlay] = useState(false)
   const [error, setError] = useState<string | null>(null)
 
-  const load = useCallback(async () => {
-    try {
-      setStatus(await api.highlights(matchId))
-    } catch (err) {
-      setError(err instanceof ApiError ? err.message : 'Could not load highlights.')
-    }
-  }, [matchId])
+  const load = useCallback(
+    () =>
+      api
+        .highlights(matchId)
+        .then((fresh) => setStatus(fresh))
+        .catch((err) => {
+          setError(err instanceof ApiError ? err.message : 'Could not load highlights.')
+        }),
+    [matchId],
+  )
 
   useEffect(() => {
     void load()

@@ -79,6 +79,7 @@ def create_app(
     benchmark_config=None,
     frame_reader=None,
     view_builder=None,
+    practice_launcher=None,
 ) -> Flask:
     """Builds the Flask app.
 
@@ -95,6 +96,9 @@ def create_app(
             correction UI; tests inject one so no video is read.
         view_builder: record -> `tracking.benchmark.TrackerView`; tests
             inject one so no checkpoints are read.
+        practice_launcher: Starts wall-practice tracking and rendering
+            processes; the real detached launcher when omitted. Tests
+            inject a fake.
 
     Returns:
         A configured, ready-to-run Flask app.
@@ -155,7 +159,9 @@ def create_app(
         return jsonify({"error": "This device isn't paired. Pair it with a code first."}), 401
 
     app.register_blueprint(
-        create_api_blueprint(pipeline, import_config, webapp_config, tracking_launcher),
+        create_api_blueprint(
+            pipeline, import_config, webapp_config, tracking_launcher, practice_launcher
+        ),
         url_prefix="/api",
     )
     from tracking.benchmark import BenchmarkConfig
