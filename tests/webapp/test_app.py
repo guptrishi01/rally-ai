@@ -1073,3 +1073,50 @@ def test_report_shows_no_tips_cached_for_another_match_with_the_same_id(
 
     assert response.status_code == 200
     assert b"ZZ stale" not in response.data
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        [],
+        {"pros": ["a list"], "cons": None, "notes": None},
+        {"pros": {"x": 1}, "cons": None, "notes": None},
+        {"pros": 5, "cons": None, "notes": None},
+    ],
+)
+def test_journal_update_refuses_what_is_not_text(client, finalized_match_id, body):
+    response = client.put(f"/api/matches/{finalized_match_id}/journal", json=body)
+
+    assert response.status_code == 400
+    assert "error" in response.get_json()
+
+
+def test_journal_text_is_escaped_in_the_standalone_report(client, finalized_match_id):
+    script = "<script>alert('x')</script>"
+    client.put(
+        f"/api/matches/{finalized_match_id}/journal",
+        json={"pros": script, "cons": script, "notes": script},
+    )
+
+    page = client.get(f"/report/{finalized_match_id}").data
+
+    assert b"<script>alert" not in page
+    assert b"&lt;script&gt;alert" in page
+
+
+def test_journal_update_keeps_a_field_it_was_not_sent(client, finalized_match_id):
+    client.put(
+        f"/api/matches/{finalized_match_id}/journal",
+        json={"pros": "Served well", "cons": "Footwork", "notes": "Windy"},
+    )
+
+    body = client.put(
+        f"/api/matches/{finalized_match_id}/journal", json={"notes": "Very windy"}
+    ).get_json()
+
+    assessment = body["self_assessment"]
+    assert (assessment["pros"], assessment["cons"], assessment["notes"]) == (
+        "Served well",
+        "Footwork",
+        "Very windy",
+    )
