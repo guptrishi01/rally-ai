@@ -435,6 +435,7 @@ class SwingVisionImportPipeline:
             notes.extend(games_review.summary_notes(record))
         else:
             notes.extend(quality_check.check_score_against_sets_sheet(record.sets, raw_sets))
+        notes.extend(quality_check.check_result_against_sets_sheet(record.result, raw_sets))
         notes.extend(quality_check.check_serve_order(record.sets, first_server_by_set))
         notes.extend(quality_check.check_tracked_identity(settings, tracked_identity))
         notes.extend(

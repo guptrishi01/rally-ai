@@ -2280,3 +2280,12 @@ def test_not_in_footage_stores_no_winner_from_the_sheet():
     SwingVisionImportPipeline._apply_not_in_footage(point, "absent")
 
     assert point.footage_check["point_won"] is None
+
+
+def test_ingest_notes_a_result_the_sets_sheet_contradicts(synthetic_non_pro_xlsx, import_config):
+    pipeline = SwingVisionImportPipeline(import_config)
+    json_path = pipeline.ingest(
+        synthetic_non_pro_xlsx, date="2026-08-06", opponent="Alex", result="L"
+    )
+    notes = load_pending(json_path).import_notes
+    assert any("entered as L" in note and "6-4" in note for note in notes)
