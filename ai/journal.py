@@ -29,6 +29,7 @@ from stats.models import MatchStats
 from .client import AnthropicClientLike, extract_text, strip_markdown_fence
 from .config import AICoachConfig
 from .context import build_context
+from .pipeline import stats_fingerprint
 from .prompts import journal_feedback_prompt
 
 logger = logging.getLogger(__name__)
@@ -46,6 +47,9 @@ class JournalFeedback:
             cached alongside the response so a later edit to the journal
             entry can be detected as stale (see generate_journal_feedback).
         feedback: The reflection text.
+        stats_fingerprint: The match stats it was made from
+            (`ai.pipeline.stats_fingerprint`); None for a legacy cache,
+            which is regenerated rather than trusted.
     """
 
     match_id: int
@@ -53,6 +57,7 @@ class JournalFeedback:
     model: str
     journal_text: str
     feedback: str
+    stats_fingerprint: str | None = None
 
     def to_dict(self) -> dict:
         """Converts this feedback to a plain, JSON-serializable dict."""
@@ -119,7 +124,10 @@ def generate_journal_feedback(
     path = _report_path(config, stats.match_id)
     if path.exists() and not force:
         cached = JournalFeedback.from_dict(json.loads(path.read_text(encoding="utf-8")))
-        if cached.journal_text == journal_text:
+        if (
+            cached.journal_text == journal_text
+            and cached.stats_fingerprint == stats_fingerprint(stats)
+        ):
             logger.info(
                 "Journal feedback for match_id=%d already exists; skipping", stats.match_id
             )
@@ -151,6 +159,7 @@ def generate_journal_feedback(
         model=config.model,
         journal_text=journal_text,
         feedback=feedback_text,
+        stats_fingerprint=stats_fingerprint(stats),
     )
     config.journal_feedback_dir.mkdir(parents=True, exist_ok=True)
     path.write_text(json.dumps(feedback.to_dict(), indent=2), encoding="utf-8")
