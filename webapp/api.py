@@ -611,6 +611,10 @@ def create_api_blueprint(
         ),
     )
     tracking_jobs.other_work = practice_jobs.busy
+    # One lock for both stores: each asks the other whether it is busy, and a
+    # launch is only recorded once its process has started, so two stores
+    # with locks of their own could each see the other idle and both start.
+    practice_jobs._changing = tracking_jobs._changing
     practice_routes = PracticeRoutes(practice_jobs, submissions)
     practice_routes.register(api)
 
