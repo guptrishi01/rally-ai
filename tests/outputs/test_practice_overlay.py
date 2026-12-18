@@ -415,6 +415,66 @@ def test_no_frames_in_a_stretch_aborts_the_encoder(tmp_path, session, no_ffmpeg)
     assert [p.name for p in (tmp_path / "out").iterdir()] == []
 
 
+def test_a_join_that_fails_part_way_leaves_no_overlay_and_no_manifest(
+    tmp_path, session, no_ffmpeg, monkeypatch
+):
+    """The web app takes an overlay plus a fresh manifest as a finished render, so a
+    half-written video must never sit under the output's own name."""
+
+    def broken(parts, out, codec, runner=None):
+        out.write_bytes(b"half an mp4")
+        raise media.MediaError("ffmpeg was stopped")
+
+    monkeypatch.setattr(media, "concat", broken)
+    with pytest.raises(media.MediaError):
+        _render(tmp_path, session)
+    assert sorted(p.name for p in (tmp_path / "out").iterdir()) == []
+
+
+def test_the_overlay_appears_whole_and_its_manifest_last(tmp_path, session, no_ffmpeg, monkeypatch):
+    seen = {}
+
+    def join(parts, out, codec, runner=None):
+        seen["joined_to"] = out
+        out.write_bytes(b"joined")
+
+    monkeypatch.setattr(media, "concat", join)
+    _render(tmp_path, session)
+    out = tmp_path / "out" / "overlay.mp4"
+    assert seen["joined_to"] != out  # joined under another name, then moved into place
+    assert sorted(p.name for p in out.parent.iterdir()) == ["overlay.json", "overlay.mp4"]
+    assert out.read_bytes() == b"joined"
+    assert out.with_suffix(".json").stat().st_mtime_ns >= out.stat().st_mtime_ns
+
+
+@pytest.mark.parametrize(
+    "calibration",
+    [
+        None,
+        {"mode": "none", "plane": None, "attempts": []},
+        {"mode": "court_auto", "plane": {"mode": "court_auto"}, "attempts": []},
+        {"mode": "floor_marks", "plane": {"mode": "floor_marks"}, "attempts": []},
+    ],
+)
+def test_the_manifest_states_positions_as_the_session_card_does(
+    tmp_path, session, no_ffmpeg, calibration
+):
+    from tracking.practice.positions import positions_statement
+    from webapp.practice import session_summary
+
+    session = dict(session, calibration=calibration)
+    manifest = _render(tmp_path, session)
+    assert manifest["positions"] == session_summary(session)["positions"]
+    assert manifest["positions"] == positions_statement(session)
+    said = " ".join(manifest["notes"])
+    assert "drawn on the picture" in said
+    if calibration and calibration["plane"]:
+        assert "Positions are image space" not in said
+        assert manifest["positions"] in said
+    else:
+        assert "image space" in said
+
+
 def test_a_portrait_recording_matches_its_rotated_session(tmp_path, session, no_ffmpeg):
     session["video"].update(width=360, height=640)
     assert po.check_video(session, INFO) == []

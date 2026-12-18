@@ -154,8 +154,10 @@ Review stays on the laptop.
 ## Tracking overnight
 
 - It runs as its own process; the Overview card shows the stage, chunks done,
-  minutes of video done, speed and time left (time left appears after the first
-  chunk, which is 150 s of video).
+  minutes of video done, speed and tracking time left (it appears after the first
+  chunk, which is 150 s of video). It counts tracking only: assembling the points
+  afterwards takes up to ~15 minutes more on a full match (the landing fits), and
+  shows "unknown" time left while it runs.
 - **Which detector (chosen at Start, or on the fallback form):**
   - **Default** (learned ball model with the classic one): the screen says "about
     7-12 hours for a 90-minute match". Measured 282-468 s per minute of video on a

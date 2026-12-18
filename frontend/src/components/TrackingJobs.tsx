@@ -39,7 +39,11 @@ function clock(seconds: number | null | undefined): string {
 
 /** A staged job whose match has been finalized: nothing left to review. */
 function isLoaded(job: TrackingJob): boolean {
-  return job.state === 'staged' && job.loaded_match_id !== null && job.loaded_match_id !== undefined
+  return (
+    (job.state === 'staged' || job.state === 'staged_elsewhere') &&
+    job.loaded_match_id !== null &&
+    job.loaded_match_id !== undefined
+  )
 }
 
 function stateLabel(job: TrackingJob): { text: string; color: string } {
@@ -50,6 +54,7 @@ function stateLabel(job: TrackingJob): { text: string; color: string } {
     case 'running':
       return { text: 'Tracking', color: 'var(--color-accent-deep)' }
     case 'staged':
+    case 'staged_elsewhere':
       return { text: 'Ready to review', color: 'var(--color-win)' }
     case 'failed':
       return { text: 'Stopped with an error', color: 'var(--color-loss)' }
@@ -235,8 +240,11 @@ export default function TrackingJobs({ refreshKey, onReview, onStaged }: Trackin
                       </dd>
                     </div>
                     <div>
-                      <dt className="eyebrow">Time left</dt>
+                      <dt className="eyebrow">Tracking left</dt>
                       <dd className="num mt-1">{clock(p.eta_seconds)}</dd>
+                      <dd className="mt-1 text-[11px] text-[var(--color-dim)]">
+                        then assembling the points, up to ~15 min more
+                      </dd>
                     </div>
                     <div>
                       <dt className="eyebrow">Speed</dt>
@@ -266,6 +274,12 @@ export default function TrackingJobs({ refreshKey, onReview, onStaged }: Trackin
                   {job.error}
                 </p>
               )}
+              {job.state === 'staged_elsewhere' && (
+                <p className="mt-3 text-[13px] text-[var(--color-dim)]">
+                  Finished, and staged as <span className="num">{job.staged_as}</span> rather than
+                  under this job&rsquo;s own name. Review it from there; there is nothing to resume.
+                </p>
+              )}
               {job.state === 'interrupted' && (
                 <p className="mt-3 text-[13px] text-[var(--color-dim)]">
                   The tracking process is no longer running and did not finish. Resume carries
@@ -286,6 +300,11 @@ export default function TrackingJobs({ refreshKey, onReview, onStaged }: Trackin
                 )}
                 {job.state === 'staged' && !isLoaded(job) && (
                   <button className="btn btn-sm" onClick={() => onReview(job.json_filename)}>
+                    Review the points
+                  </button>
+                )}
+                {job.state === 'staged_elsewhere' && job.staged_as && !isLoaded(job) && (
+                  <button className="btn btn-sm" onClick={() => onReview(job.staged_as!)}>
                     Review the points
                   </button>
                 )}

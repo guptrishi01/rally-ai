@@ -455,10 +455,18 @@ def _verify(path: Path, spec: ModelSpec) -> None:
     """Raises `WeightsChecksumError` unless the file is the pinned one."""
     found = weights_checksum(path)
     if found != spec.sha256:
+        # Only the Ultralytics models are fetched by their backend; every
+        # other pinned file is copied in by hand and never downloaded.
+        fix = (
+            "Delete the file to download it again"
+            if spec.backend == "ultralytics"
+            else "The file is damaged or another version: copy the pinned file there again "
+            "(it is never downloaded automatically)"
+        )
         raise WeightsChecksumError(
             f"{path.name}: checksum {found[:12]}... is not the pinned "
-            f"{str(spec.sha256)[:12]}... for {spec.name} ({spec.release}). Delete the file to "
-            "download it again, or turn off ModelConfig.verify_checksum."
+            f"{str(spec.sha256)[:12]}... for {spec.name} ({spec.release}). {fix}, or turn "
+            "off ModelConfig.verify_checksum."
         )
 
 

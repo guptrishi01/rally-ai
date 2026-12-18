@@ -44,6 +44,7 @@ sys.path.insert(0, str(_REPO_ROOT))
 
 from logging_config import configure_logging  # noqa: E402
 from tracking import video as video_stage  # noqa: E402
+from tracking.awake import awake_while  # noqa: E402
 from tracking.pipeline import ManualKeypoints  # noqa: E402
 from tracking.practice import truth as truth_stage  # noqa: E402
 from tracking.practice.config import PracticeConfig  # noqa: E402
@@ -54,6 +55,7 @@ from tracking.practice.pipeline import (  # noqa: E402
     PracticeProgress,
     PracticeStages,
 )
+from tracking.practice.positions import positions_statement  # noqa: E402
 from tracking.practice.session import load_session  # noqa: E402
 
 
@@ -135,6 +137,7 @@ def summary_lines(session: dict) -> list[str]:
             f"Tempo: median {tempo['median']:.2f}s between hits (IQR {tempo['iqr']:.2f}s, "
             f"n={tempo['n']})"
         )
+    lines.append(f"Positions: {positions_statement(session)}")
     if "position_m" in stats:
         position = stats["position_m"]
         lines.append(
@@ -150,6 +153,7 @@ def summary_lines(session: dict) -> list[str]:
     return lines
 
 
+@awake_while
 def main(argv: list[str] | None = None) -> int:
     """Parses the arguments, tracks and stages the session, and reports.
 

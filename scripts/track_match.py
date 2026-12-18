@@ -61,6 +61,7 @@ from tracking import models, rules  # noqa: E402
 from tracking import timing as timing_stage  # noqa: E402
 from tracking import video as video_stage  # noqa: E402
 from tracking.assemble import MatchSetup, TrackingBlock  # noqa: E402
+from tracking.awake import awake_while  # noqa: E402
 from tracking.ball import (  # noqa: E402
     HeatmapBallDetector,
     HeatmapV2Detector,
@@ -742,6 +743,7 @@ def _match_date(args: argparse.Namespace) -> str:
     return found
 
 
+@awake_while
 def main(argv: list[str] | None = None) -> int:
     """Parses the arguments, tracks and stages the match, and reports.
 
@@ -833,8 +835,10 @@ def main(argv: list[str] | None = None) -> int:
         models.ModelError,
     ) as error:
         # ModelError covers missing or mismatched weights (WeightsMissingError,
-        # WeightsChecksumError): something the user fixes, not a crash.
-        parser.exit(2, f"error: {error}\n")
+        # WeightsChecksumError): something the user fixes, not a crash. Lines
+        # already printed (a fallback, say) go out first, so a log reads in order.
+        sys.stdout.flush()
+        parser.exit(2,f"error: {error}\n")
     timing = getattr(used[-1], "last_timing", None) if used else None
     if timing:
         # Per-stage totals; chunk_NNNN_timing.json and timing_summary.json in the work

@@ -52,9 +52,16 @@ from typing import Protocol
 from werkzeug.utils import secure_filename
 
 from swingvision_import.review import retry_while_busy
+from tracking.practice.positions import positions_statement
 
 from .integrity import sha256_file
-from .tracking_jobs import Process, pid_alive, process_started, tracker_env
+from .tracking_jobs import (
+    Process,
+    pid_alive,
+    process_started,
+    tracker_env,
+    windows_job_flags,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -76,6 +83,8 @@ MAX_RALLIES = 50
 _SAME_PROCESS_SECONDS = 2.0
 _LOG_TAIL_BYTES = 8192
 _LAUNCH_MARKER = "=== rally-ai: practice launch"
+# A session folder being removed is renamed to this prefix first (never a session id).
+_TRASH_PREFIX = ".removing-"
 _PROGRESS_LINE = re.compile(r"^\[(?P<stage>[A-Za-z_-]+) (?P<pct>\d{1,3})%\]\s?(?P<message>.*)$")
 _SESSION_ID = re.compile(r"^[0-9]{4}-[0-9]{2}-[0-9]{2}_wall_[0-9a-f]{8}$")
 # Any key naming a speed is dropped from what the laptop is shown.
@@ -212,9 +221,9 @@ def session_summary(session: dict) -> dict:
         "hit_to_wall_seconds": stats.get("hit_to_wall_seconds"),
         "position_m": stats.get("position_m"),
         "calibrated": calibration.get("plane") is not None,
-        "positions": (
-            "metres on the floor" if calibration.get("plane") is not None else "image space"
-        ),
+        # One statement, shared with the overlay's manifest, naming the
+        # calibration that placed the positions (or "image space").
+        "positions": positions_statement(session),
         "range_seconds": video.get("range"),
         "video_duration": video.get("duration"),
         "ball_rally_coverage": (session.get("ball") or {}).get("rally_coverage"),
@@ -270,9 +279,7 @@ class ScriptLauncher:
         log_path.parent.mkdir(parents=True, exist_ok=True)
         options: dict = {}
         if sys.platform == "win32":  # pragma: no cover - platform branch
-            options["creationflags"] = (
-                subprocess.CREATE_NEW_PROCESS_GROUP | subprocess.DETACHED_PROCESS
-            )
+            options["creationflags"] = windows_job_flags()
         else:  # pragma: no cover - platform branch
             options["start_new_session"] = True
         with open(log_path, "ab") as log:
@@ -330,6 +337,9 @@ class PracticeJobs:
         default_factory=dict, init=False, repr=False
     )
     _changing: RLock = field(default_factory=RLock, init=False, repr=False)
+    _summaries: dict[str, tuple[tuple, dict]] = field(
+        default_factory=dict, init=False, repr=False
+    )
 
     # --- paths ------------------------------------------------------------
 
@@ -532,11 +542,23 @@ class PracticeJobs:
         found = sorted(folder.glob(f"*{SESSION_SUFFIX}"), key=lambda p: p.stat().st_mtime)
         return found[-1] if found else None
 
+    def manifest_path(self, session_id: str) -> Path:
+        """The renderer's manifest, written beside the overlay with a .json suffix."""
+        return self.overlay_path(session_id).with_suffix(".json")
+
     def _outcome(self, session_id: str, kind: str) -> Path | None:
+        """The file whose presence means a job finished, if it is there.
+
+        A render's is its manifest, not the overlay: scripts/render_practice.py
+        writes the manifest last, after the video is complete and checked, so
+        an overlay with no manifest as new as the job is a render that was
+        stopped part-way (the machine slept, the process was killed) and is
+        never offered for playing.
+        """
         if kind == "track":
             return self.session_file(session_id)
-        overlay = self.overlay_path(session_id)
-        return overlay if overlay.is_file() else None
+        overlay, manifest = self.overlay_path(session_id), self.manifest_path(session_id)
+        return manifest if overlay.is_file() and manifest.is_file() else None
 
     def _job_view(self, session_id: str, kind: str, job: dict | None) -> dict:
         """One job's state: none / ready / running / done / failed / interrupted."""
@@ -544,7 +566,10 @@ class PracticeJobs:
             outcome = self._outcome(session_id, kind)
             # A finished outcome with no job (the record was lost) still counts.
             state = "done" if outcome is not None else ("ready" if kind == "track" else "none")
-            return {"state": state, "progress": None, "error": None, "launches": 0}
+            error = None
+            if state == "done" and kind == "render":
+                state, error = self._render_check(session_id, outcome)
+            return {"state": state, "progress": None, "error": error, "launches": 0}
         alive = self._alive(session_id, kind, job)
         lines = self._log_since_launch(session_id, kind)
         code = self._exit_code(session_id, kind, job)
@@ -564,15 +589,72 @@ class PracticeJobs:
                 error = error or f"The process stopped with exit code {code}."
             else:
                 state = "interrupted"
+        if kind == "render" and not alive:
+            if self._superseded(session_id, float(job.get("started_at") or 0)):
+                # Drawn from (or started on) an earlier tracking of this video:
+                # nothing rendered belongs to the numbers now shown.
+                state, error = "none", None
+            elif state == "done":
+                state, error = self._render_check(session_id, outcome)
         return {
             "state": state,
-            "progress": self._progress(lines) if state != "done" else None,
+            "progress": self._progress(lines) if state not in ("done", "none") else None,
             "error": error,
             "launches": int(job.get("launches", 1)),
             "started_at": job.get("started_at"),
             "options": job.get("options") or {},
             "alive": alive,
         }
+
+    def _summary(self, path: Path | None) -> dict:
+        """A tracked session's summary, parsed once per version of the file.
+
+        A tracked hour is ~11 MB of JSON (its per-frame tracks) and the
+        laptop polls every few seconds, so the summary is kept keyed on the
+        file's path, modification time and size, and the file is parsed
+        again only when one of them changes.
+
+        Raises:
+            ValueError: If there is no file or it is not a staged session.
+            OSError: If it cannot be read.
+        """
+        if path is None:
+            raise ValueError("not a staged practice session")
+        stat = path.stat()
+        key = (str(path), stat.st_mtime_ns, stat.st_size)
+        cached = self._summaries.get(str(path))
+        if cached is not None and cached[0] == key:
+            return cached[1]
+        data = json.loads(path.read_text(encoding="utf-8"))
+        if not isinstance(data, dict) or data.get("kind") != "practice_session":
+            raise ValueError("not a staged practice session")
+        summary = session_summary(data)
+        self._summaries[str(path)] = (key, summary)
+        return summary
+
+    def _superseded(self, session_id: str, since: float) -> bool:
+        """Whether the session was tracked again after `since` (a render's start)."""
+        tracked = self.session_file(session_id)
+        return tracked is not None and tracked.stat().st_mtime > since
+
+    def _render_check(self, session_id: str, manifest: Path | None) -> tuple[str, str | None]:
+        """A finished render's state from its manifest: done, unless it is stale or damaged.
+
+        Read from the files, so a restarted server (which has no exit code)
+        answers as the one that started the render did: an overlay drawn
+        from an earlier tracking is "none" (render it again), and one whose
+        manifest lists decode errors (render_practice.py exits 1 for it)
+        is "failed", never Rendered.
+        """
+        if manifest is None:
+            return "none", None
+        if self._superseded(session_id, manifest.stat().st_mtime):
+            return "none", None
+        errors = (self._overlay_manifest(session_id) or {}).get("decode_errors")
+        if errors:
+            shown = "; ".join(str(e) for e in list(errors)[:3])
+            return "failed", f"The overlay was written but does not decode cleanly: {shown}"
+        return "done", None
 
     def status(self, session_id: str) -> dict | None:
         """Describes one practice session for the laptop.
@@ -614,12 +696,8 @@ class PracticeJobs:
             "overlay_manifest": None,
         }
         if track["state"] == "done":
-            path = self.session_file(session_id)
             try:
-                data = json.loads(path.read_text(encoding="utf-8")) if path else None
-                if not isinstance(data, dict) or data.get("kind") != "practice_session":
-                    raise ValueError("not a staged practice session")
-                view["summary"] = session_summary(data)
+                view["summary"] = self._summary(self.session_file(session_id))
             except (OSError, ValueError) as exc:
                 view["summary_error"] = f"The tracked session could not be read ({exc})."
         if render["state"] == "done":
@@ -634,15 +712,11 @@ class PracticeJobs:
         scripts/render_practice.py writes it as the output's name with a
         .json suffix (skeleton-overlay.mp4 -> skeleton-overlay.json).
         """
-        overlay = self.overlay_path(session_id)
-        for candidate in (overlay.with_suffix(".json"),):
-            try:
-                data = json.loads(candidate.read_text(encoding="utf-8"))
-            except (OSError, ValueError):
-                continue
-            if isinstance(data, dict):
-                return _without_speeds(data)
-        return None
+        try:
+            data = json.loads(self.manifest_path(session_id).read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return None
+        return _without_speeds(data) if isinstance(data, dict) else None
 
     def list(self) -> list[dict]:
         """Every received practice session, newest first."""
@@ -853,6 +927,14 @@ class PracticeJobs:
         self._launch(item, "render", job)
         return self.status(session_id)
 
+    def _sweep(self) -> None:
+        """Deletes sessions moved aside for removal; one still locked waits for the next."""
+        for leftover in self.root.glob(f"{_TRASH_PREFIX}*"):
+            try:
+                shutil.rmtree(leftover)
+            except OSError as exc:
+                logger.warning("Could not finish removing %s yet: %s", leftover.name, exc)
+
     @_one_change_at_a_time
     def remove(self, session_id: str) -> bool:
         """Deletes a practice session from the laptop: video, results and all.
@@ -865,7 +947,7 @@ class PracticeJobs:
 
         Raises:
             PracticeConflict: If one of its processes is still running - the
-                server never kills a run.
+                server never kills a run - or one of its files is held open.
         """
         item = self._read(session_id)
         if item is None:
@@ -873,7 +955,19 @@ class PracticeJobs:
         for kind, job in (item.get("jobs") or {}).items():
             if isinstance(job, dict) and self._alive(session_id, kind, job):
                 raise PracticeConflict("It is still running - wait for it to finish.")
-        shutil.rmtree(self.folder(session_id))
+        # Moved aside whole first, then deleted: on Windows a file held open
+        # (the video playing, antivirus) refuses the move, so nothing goes
+        # until everything can; a deletion stopped after the move leaves
+        # only a folder no list shows, swept on the next removal.
+        trash = self.root / f"{_TRASH_PREFIX}{session_id}"
+        try:
+            os.replace(self.folder(session_id), trash)
+        except OSError as exc:
+            raise PracticeConflict(
+                "A file in this session is open (is its video playing, or open in another "
+                f"program?) - close it and try again. Nothing was removed. ({exc.strerror})"
+            ) from exc
+        self._sweep()
         for kind in JOB_KINDS:
             self._processes.pop((session_id, kind), None)
         logger.info("Removed practice session %s", session_id)

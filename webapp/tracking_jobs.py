@@ -127,6 +127,35 @@ def clean_journal(journal: dict | None) -> dict[str, str]:
     return kept
 
 
+
+class BodyError(ValueError):
+    """A request body that is present but is not a JSON object."""
+
+
+def json_object_body(request) -> dict:
+    """A job route's optional JSON body, as a dict.
+
+    No body at all is {} (every field is optional). A body that is not a
+    JSON object - a list, a string, a number, null or broken JSON - is
+    refused rather than read as {}: reading it as {} started a job with
+    default settings nobody asked for, and calling `.get` on it was a 500.
+
+    Args:
+        request: The Flask request.
+
+    Returns:
+        The body.
+
+    Raises:
+        BodyError: When a body was sent and it is not a JSON object.
+    """
+    if not request.get_data(cache=True):
+        return {}
+    body = request.get_json(force=True, silent=True)
+    if not isinstance(body, dict):
+        raise BodyError("The request body must be a JSON object.")
+    return body
+
 class TrackingJobError(Exception):
     """A request about a tracking job that cannot be honoured as asked."""
 
@@ -249,6 +278,23 @@ def process_started(pid: int) -> float | None:
         return None
 
 
+def windows_job_flags() -> int:  # pragma: no cover - exercised on Windows only
+    """The Windows creation flags a detached tracking or practice job is started with.
+
+    A new process group keeps the server's Ctrl+C (and its console closing)
+    away from the job, so it outlives the server. CREATE_NO_WINDOW, not
+    DETACHED_PROCESS: a process with no console at all makes every console
+    program it starts - ffmpeg, for each decode - open a new, visible
+    terminal window (seen on a real web-launched run; closing one kills the
+    decode). With CREATE_NO_WINDOW the job has a hidden console, which its
+    children share.
+
+    Returns:
+        The flags for `subprocess.Popen(creationflags=...)`.
+    """
+    return subprocess.CREATE_NEW_PROCESS_GROUP | subprocess.CREATE_NO_WINDOW
+
+
 class SubprocessLauncher:
     """Starts `scripts/track_match.py` as a detached child process.
 
@@ -271,9 +317,7 @@ class SubprocessLauncher:
         log_path.parent.mkdir(parents=True, exist_ok=True)
         options: dict = {}
         if sys.platform == "win32":  # pragma: no cover - platform branch
-            options["creationflags"] = (
-                subprocess.CREATE_NEW_PROCESS_GROUP | subprocess.DETACHED_PROCESS
-            )
+            options["creationflags"] = windows_job_flags()
         else:  # pragma: no cover - platform branch
             options["start_new_session"] = True
         with open(log_path, "ab") as log:
@@ -344,6 +388,9 @@ class TrackingJobs:
     other_work: Callable[[], str | None] = lambda: None
     _processes: dict[str, Process] = field(default_factory=dict, init=False, repr=False)
     _changing: RLock = field(default_factory=RLock, init=False, repr=False)
+    _loaded_ids: dict[str, tuple[tuple[int, int], int | None]] = field(
+        default_factory=dict, init=False, repr=False
+    )
 
     @property
     def work_dir(self) -> Path:
@@ -451,6 +498,30 @@ class TrackingJobs:
                 return line
         return None
 
+    def _staged_elsewhere(self, json_filename: str) -> str | None:
+        """The file the latest launch says it staged, when that is not this job's name.
+
+        track_match.py prints "Staged: <path>" when it finishes. A run that
+        staged under another name (its name is allocated when it stages)
+        finished: it is neither interrupted nor worth resuming.
+        """
+        try:
+            with open(self.log_path(json_filename), "rb") as log:
+                log.seek(0, os.SEEK_END)
+                log.seek(max(0, log.tell() - _LOG_TAIL_BYTES))
+                tail = log.read().decode("utf-8", "replace")
+        except OSError:
+            return None
+        for line in reversed([line.strip() for line in tail.splitlines()]):
+            if line.startswith(_LAUNCH_MARKER):
+                return None
+            if line.startswith("Staged: "):
+                name = Path(line[len("Staged: "):].strip()).name
+                if name == json_filename or not (self.pending_dir / name).is_file():
+                    return None
+                return name
+        return None
+
     # ------------------------------------------------------------------
 
     def status(self, json_filename: str) -> dict | None:
@@ -464,6 +535,8 @@ class TrackingJobs:
             (date, opponent, video, started_at, launches) plus `state`:
             "ready" (prepared, never started - waiting for Start on the
             laptop), "running", "staged" (the staged file is there - review it),
+            "staged_elsewhere" (finished, but the tracker staged it under
+            another name, given in `staged_as` - review that file),
             "failed" (the process exited with an error, shown in
             `error`) or "interrupted" (the process is gone without
             staging or an error - the server or machine restarted; resume
@@ -481,12 +554,17 @@ class TrackingJobs:
         progress = self._progress(json_filename)
         staged = (self.pending_dir / json_filename).exists()
         error = None
+        staged_as = None
         if staged and (not alive or (progress or {}).get("stage") in ("staged", "skipped")):
             state = "staged"
         elif alive:
             state = "running"
         elif not record.get("launches", 1):
             state = "ready"
+        elif (elsewhere := self._staged_elsewhere(json_filename)) is not None:
+            # Finished, under the name the tracker allocated when it staged:
+            # nothing to resume - review that file.
+            state, staged_as = "staged_elsewhere", elsewhere
         else:
             code = self._exit_code(record)
             error = self._last_error(json_filename)
@@ -507,7 +585,12 @@ class TrackingJobs:
             "alive": alive,
             "error": error,
             "progress": progress,
-            "loaded_match_id": self._loaded_match_id(json_filename) if staged else None,
+            "staged_as": staged_as,
+            "loaded_match_id": (
+                self._loaded_match_id(staged_as or json_filename)
+                if staged or staged_as
+                else None
+            ),
         }
 
     def _loaded_match_id(self, json_filename: str) -> int | None:
@@ -517,12 +600,22 @@ class TrackingJobs:
         never imports the import pipeline. An unreadable file, or one not
         yet finalized, gives None.
         """
+        path = self.pending_dir / json_filename
         try:
-            record = json.loads((self.pending_dir / json_filename).read_text(encoding="utf-8"))
+            stat = path.stat()
+            key = (stat.st_mtime_ns, stat.st_size)
+            cached = self._loaded_ids.get(json_filename)
+            if cached is not None and cached[0] == key:
+                return cached[1]
+            record = json.loads(path.read_text(encoding="utf-8"))
         except (OSError, ValueError):
             return None
         value = record.get("loaded_match_id") if isinstance(record, dict) else None
-        return value if isinstance(value, int) and not isinstance(value, bool) else None
+        found = value if isinstance(value, int) and not isinstance(value, bool) else None
+        # A staged whole match is megabytes of JSON and the job list is
+        # polled every few seconds: parsed again only when the file changes.
+        self._loaded_ids[json_filename] = (key, found)
+        return found
 
     def list(self) -> list[dict]:
         """Describes every job, most recently started first.
@@ -747,6 +840,10 @@ class TrackingJobs:
             raise TrackingJobConflict("This match is still being tracked.")
         if current["state"] == "staged":
             raise TrackingJobConflict("This match is already staged - review it instead.")
+        if current["state"] == "staged_elsewhere":
+            raise TrackingJobConflict(
+                f"This match is already staged, as {current['staged_as']} - review it instead."
+            )
         if self.running():
             raise TrackingJobConflict(
                 "Another match is being tracked right now; resume this one when it finishes."

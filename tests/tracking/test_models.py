@@ -807,3 +807,26 @@ def test_a_torch_thread_cap_below_one_is_refused(monkeypatch):
     monkeypatch.setattr(models, "import_backend", lambda name: pytest.fail("imported"))
     with pytest.raises(ValueError):
         models.limit_torch_threads(0)
+
+
+@pytest.mark.parametrize(
+    ("backend", "says", "never"),
+    [
+        ("ultralytics", "download it again", None),
+        ("onnxruntime", "copy the pinned", "download it again"),
+        ("torch", "copy the pinned", "download it again"),
+    ],
+)
+def test_a_checksum_mismatch_gives_advice_that_can_work(tmp_path, backend, says, never):
+    """Only the Ultralytics models are ever downloaded; a damaged first-party ball
+    model told to 'delete the file to download it again' would just be missing."""
+    from tracking.models import ModelSpec, WeightsChecksumError, _verify
+
+    path = tmp_path / "w.bin"
+    path.write_bytes(b"not the pinned weights")
+    spec = ModelSpec("m", "ball_heatmap", backend, "w.bin", "r1", "first-party", "0" * 64)
+    with pytest.raises(WeightsChecksumError) as error:
+        _verify(path, spec)
+    assert says in str(error.value)
+    if never:
+        assert never not in str(error.value)

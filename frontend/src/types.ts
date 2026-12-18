@@ -666,7 +666,10 @@ export interface TrackingJob {
   /** 0 for a job prepared from the phone and not yet started. */
   launches: number
   /** 'ready': sent from the phone, waiting for Start on the laptop. */
-  state: 'ready' | 'running' | 'staged' | 'failed' | 'interrupted'
+  /** 'staged_elsewhere': finished, but staged under the name in `staged_as`. */
+  state: 'ready' | 'running' | 'staged' | 'staged_elsewhere' | 'failed' | 'interrupted'
+  /** The file the tracker actually staged the match as, when not `json_filename`. */
+  staged_as?: string | null
   alive: boolean
   error: string | null
   progress: TrackingProgress | null

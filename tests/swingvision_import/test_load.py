@@ -191,3 +191,19 @@ def test_a_match_tiebreak_counted_in_points_is_not_taken_for_a_long_set(tmp_path
 
     finalize_and_load(connection, record)
     assert connection.execute("SELECT COUNT(*) FROM match").fetchone()[0] == 1
+
+
+def test_a_tracked_match_with_no_points_is_not_loaded(tmp_path):
+    """The tracker read nothing from the video (seen on a rotated clip: the
+    court calibrated, no rally found, 0 points staged). Loading it stored an
+    empty match row with a result, as if a match had been read."""
+    from swingvision_import.load import EmptyTrackedMatchError
+
+    connection = _connection(tmp_path)
+    record = MatchRecord(
+        date="2026-08-21", opponent="Alex", result="L", sets=[], tracking={"video": "m.mov"}
+    )
+    with pytest.raises(EmptyTrackedMatchError, match="no points") as raised:
+        finalize_and_load(connection, record)
+    assert raised.value.flags and "track" in raised.value.flags[0]
+    assert connection.execute("SELECT COUNT(*) FROM match").fetchone()[0] == 0

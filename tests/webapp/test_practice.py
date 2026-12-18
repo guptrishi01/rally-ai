@@ -473,6 +473,24 @@ def test_a_finished_run_shows_the_sessions_own_numbers_and_never_a_speed(
     assert "speed" not in json.dumps(summary).lower().replace("ball speed: not measured", "")
 
 
+@pytest.mark.parametrize(
+    ("calibration", "expected"),
+    [
+        ({"mode": "none", "plane": None}, "image space"),
+        ({"mode": "floor_marks", "plane": {"mode": "floor_marks"}},
+         "metres on the floor, from your floor marks"),
+        ({"mode": "court_auto", "plane": {"mode": "court_auto"}},
+         "metres on the court, from automatic court calibration"),
+    ],
+)
+def test_the_card_says_what_the_positions_are_in_and_from_what(calibration, expected):
+    """The card and the overlay manifest share one statement
+    (tracking.practice.positions); an automatic court fit is named as such."""
+    summary = session_summary({"stats": {}, "calibration": calibration})
+    assert summary["positions"] == expected
+    assert summary["calibrated"] is (calibration["plane"] is not None)
+
+
 def test_session_summary_drops_any_speed_key():
     summary = session_summary(
         {"stats": {"hits": 1, "hits_per_rally": {}, "speed_ms": 3}, "ball": {"speed": 1}}
@@ -566,6 +584,51 @@ def test_practice_waits_while_a_match_is_tracked(client, token, practice_launche
     assert refused.status_code == 409
     assert "match is being tracked" in refused.get_json()["error"]
     assert practice_launcher.launches == []
+
+
+def test_practice_and_match_tracking_cannot_both_start_at_once(
+    import_config, webapp_config, client, token, practice_launcher, match_launcher, app
+):
+    """Critic T9: each store asked the other while holding only its own lock, so a
+    match started while a practice launch was under way saw nothing running."""
+    import threading
+
+    _practice(client, token)
+    session_id = _only_session(client)["session_id"]
+    entered, release = threading.Event(), threading.Event()
+    plain_launch = practice_launcher.launch
+
+    def slow_launch(argv, log_path):
+        entered.set()
+        release.wait(5)
+        return plain_launch(argv, log_path)
+
+    practice_launcher.launch = slow_launch
+    answers = {}
+
+    def start_practice():
+        with app.test_client() as other:
+            answers["practice"] = other.post(
+                f"/api/practice/{session_id}/track", json={}
+            ).status_code
+
+    def start_match():
+        with app.test_client() as other:
+            answers["match"] = other.post(
+                "/api/track", data=_track_form(), content_type="multipart/form-data"
+            ).status_code
+
+    practice = threading.Thread(target=start_practice)
+    practice.start()
+    assert entered.wait(5)
+    match = threading.Thread(target=start_match)
+    match.start()
+    match.join(0.5)
+    release.set()
+    practice.join(5)
+    match.join(5)
+    assert answers == {"practice": 202, "match": 409}
+    assert match_launcher.launches == []
 
 
 def test_the_tracking_store_asks_other_work_before_every_start(import_config):
@@ -664,6 +727,90 @@ def test_bad_render_options_are_refused(client, token, practice_launcher, body):
     assert len(practice_launcher.launches) == 1
 
 
+def test_a_render_that_died_before_its_manifest_is_not_shown_as_done(
+    client, token, practice_launcher, webapp_config, import_config
+):
+    """A render killed mid-way (machine slept, server restarted) leaves no manifest.
+
+    The overlay file alone is not proof of a finished render: the renderer
+    writes the manifest last, so an overlay without a manifest at least as
+    new as the job is a render that stopped, never one to play.
+    """
+    session_id = _tracked(client, token, practice_launcher)
+    client.post(f"/api/practice/{session_id}/render", json={"mode": "longest"})
+    folder = webapp_config.media_dir / "practice" / session_id
+    (folder / OVERLAY_NAME).write_bytes(b"half an mp4")
+    restarted = PracticeJobs(webapp_config.media_dir / "practice", FakeLauncher())
+    status = restarted.status(session_id)
+    assert status["render"]["state"] == "interrupted"
+    assert status["overlay_url"] is None
+
+
+def test_an_old_manifest_does_not_vouch_for_a_new_render(
+    client, token, practice_launcher, webapp_config
+):
+    session_id = _tracked(client, token, practice_launcher)
+    folder = webapp_config.media_dir / "practice" / session_id
+    manifest = folder / "skeleton-overlay.json"
+    manifest.write_text(json.dumps({"frames": 1}), encoding="utf-8")
+    old = time.time() - 3600
+    os.utime(manifest, (old, old))
+    client.post(f"/api/practice/{session_id}/render", json={"mode": "longest"})
+    (folder / OVERLAY_NAME).write_bytes(b"half an mp4")
+    restarted = PracticeJobs(webapp_config.media_dir / "practice", FakeLauncher())
+    assert restarted.status(session_id)["render"]["state"] == "interrupted"
+
+
+def _rendered(client, token, practice_launcher, webapp_config, manifest=None) -> str:
+    session_id = _tracked(client, token, practice_launcher)
+    client.post(f"/api/practice/{session_id}/render", json={"mode": "longest"})
+    folder = webapp_config.media_dir / "practice" / session_id
+    (folder / OVERLAY_NAME).write_bytes(b"mp4")
+    (folder / "skeleton-overlay.json").write_text(
+        json.dumps(manifest or {"decode_errors": []}), encoding="utf-8"
+    )
+    return session_id
+
+
+def test_after_track_again_the_old_overlay_is_not_shown_as_rendered(
+    client, token, practice_launcher, webapp_config
+):
+    """Critic T4: the overlay drawn from the previous tracking must not sit,
+    marked Rendered, under the new tracking's numbers."""
+    session_id = _rendered(client, token, practice_launcher, webapp_config)
+    practice_launcher.processes[1].returncode = 0
+    assert _only_session(client)["render"]["state"] == "done"
+
+    client.post(f"/api/practice/{session_id}/track", json={"hand": "left"})
+    later = time.time() + 5
+    path = _write_session(webapp_config.media_dir / "practice", session_id)
+    os.utime(path, (later, later))
+    practice_launcher.processes[2].returncode = 0
+    session = _only_session(client)
+    assert session["track"]["state"] == "done"
+    assert session["render"]["state"] == "none"
+    assert session["overlay_url"] is None and session["overlay_manifest"] is None
+
+
+def test_a_render_with_decode_errors_stays_failed_after_a_restart(
+    client, token, practice_launcher, webapp_config
+):
+    """Critic T8: render_practice.py exits 1 with the overlay and manifest written
+    when the output does not decode cleanly; a restarted server must not call
+    that Rendered."""
+    session_id = _rendered(
+        client, token, practice_launcher, webapp_config,
+        manifest={"decode_errors": ["frame 12: corrupt"]},
+    )
+    practice_launcher.processes[1].returncode = 1
+    assert _only_session(client)["render"]["state"] == "failed"
+    restarted = PracticeJobs(webapp_config.media_dir / "practice", FakeLauncher())
+    status = restarted.status(session_id)
+    assert status["render"]["state"] == "failed"
+    assert "frame 12: corrupt" in status["render"]["error"]
+    assert status["overlay_url"] is None
+
+
 def test_a_failed_render_says_why_in_one_sentence(client, token, practice_launcher):
     session_id = _tracked(client, token, practice_launcher)
     client.post(f"/api/practice/{session_id}/render", json={"mode": "longest"})
@@ -692,6 +839,57 @@ def test_remove_refuses_while_running_then_deletes_everything(
     assert client.delete(f"/api/practice/{session_id}").status_code == 404
 
 
+def test_a_session_with_a_file_held_open_is_not_half_removed(
+    client, token, practice_launcher, webapp_config, monkeypatch
+):
+    """Critic T5: on Windows a file held open (the video playing, antivirus)
+    stops a delete part-way. Nothing may go until everything can, and the
+    answer says why - never a 500 with item.json gone and the rest orphaned."""
+    import shutil
+
+    _practice(client, token)
+    session_id = _only_session(client)["session_id"]
+    folder = webapp_config.media_dir / "practice" / session_id
+
+    def held_open(src, dst):
+        raise PermissionError(13, "The process cannot access the file", str(src))
+
+    def half(path, *args, **kwargs):
+        (Path(path) / "item.json").unlink()
+        raise PermissionError(13, "in use", str(path))
+
+    monkeypatch.setattr(os, "replace", held_open)
+    monkeypatch.setattr(os, "rename", held_open)
+    monkeypatch.setattr(shutil, "rmtree", half)
+    response = client.delete(f"/api/practice/{session_id}")
+    assert response.status_code == 409
+    assert "open" in response.get_json()["error"]
+    assert (folder / "item.json").exists()
+    assert _only_session(client)["session_id"] == session_id
+
+
+def test_a_removed_session_whose_leftovers_are_locked_is_gone_and_swept_later(
+    client, token, practice_launcher, webapp_config, monkeypatch
+):
+    import shutil
+
+    _practice(client, token, key="one")
+    _practice(client, token, key="two", slot="other.mov")
+    first, second = (s["session_id"] for s in client.get("/api/practice").get_json()["sessions"])
+    real_rmtree = shutil.rmtree
+
+    def locked(path, *args, **kwargs):
+        raise PermissionError(13, "in use", str(path))
+
+    monkeypatch.setattr(shutil, "rmtree", locked)
+    assert client.delete(f"/api/practice/{first}").status_code == 200
+    ids = [s["session_id"] for s in client.get("/api/practice").get_json()["sessions"]]
+    assert ids == [second]
+    monkeypatch.setattr(shutil, "rmtree", real_rmtree)
+    assert client.delete(f"/api/practice/{second}").status_code == 200
+    assert list((webapp_config.media_dir / "practice").iterdir()) == []
+
+
 def test_a_lost_job_record_with_a_session_on_disk_still_shows_done(webapp_config):
     jobs = PracticeJobs(webapp_config.media_dir / "practice", FakeLauncher())
     session_id = "2026-12-18_wall_0123abcd"
@@ -705,6 +903,40 @@ def test_a_lost_job_record_with_a_session_on_disk_still_shows_done(webapp_config
     status = jobs.status(session_id)
     assert status["track"]["state"] == "done"
     assert status["summary"]["hits"] == 212
+
+
+def test_polling_does_not_re_read_unchanged_session_files(webapp_config, monkeypatch):
+    """Critic T2: a tracked hour is ~11 MB of JSON; the laptop polls every few
+    seconds. An unchanged session file is read once, not on every poll."""
+    jobs = PracticeJobs(webapp_config.media_dir / "practice", FakeLauncher())
+    paths = []
+    for session_id in ("2026-12-18_wall_0123abcd", "2026-12-18_wall_4567cdef"):
+        folder = jobs.folder(session_id)
+        folder.mkdir(parents=True)
+        (folder / "item.json").write_text(
+            json.dumps({"session_id": session_id, "video": "wall.mov", "jobs": {}}),
+            encoding="utf-8",
+        )
+        paths.append(_write_session(jobs.root, session_id))
+    reads = []
+    real = Path.read_text
+
+    def counting(self, *args, **kwargs):
+        if self.name.endswith(".practice.json"):
+            reads.append(self.name)
+        return real(self, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "read_text", counting)
+    first = jobs.list()
+    assert len(reads) == 2 and all(s["summary"]["hits"] == 212 for s in first)
+    reads.clear()
+    assert jobs.list() == first
+    assert reads == []
+    session = json.loads(real(paths[0], encoding="utf-8"))
+    session["stats"]["hits"] = 7
+    paths[0].write_text(json.dumps(session) + " ", encoding="utf-8")
+    hits = sorted(s["summary"]["hits"] for s in jobs.list())
+    assert hits == [7, 212] and len(reads) == 1
 
 
 def test_adopt_copies_and_rehashes_when_a_move_fails(tmp_path, monkeypatch):
@@ -770,5 +1002,23 @@ def test_the_real_launcher_runs_the_script_detached(tmp_path, monkeypatch):
     assert seen["options"]["env"]["PYTHONUNBUFFERED"] == "1"
     if os.name == "nt":
         flags = seen["options"]["creationflags"]
-        assert flags & subprocess.DETACHED_PROCESS
+        # Detached by its own hidden console and process group, not DETACHED_PROCESS
+        # (which made every ffmpeg child open a visible window).
+        assert flags & subprocess.CREATE_NO_WINDOW and flags & subprocess.CREATE_NEW_PROCESS_GROUP
     assert time.time() > 0
+
+
+@pytest.mark.parametrize("raw", ["[1, 2]", '"all"', "3", "null", "{not json"])
+@pytest.mark.parametrize("action", ["track", "resume", "render"])
+def test_a_practice_job_body_that_is_not_an_object_is_a_plain_400(
+    client, token, practice_launcher, raw, action
+):
+    """Not a 500, and not silently read as {} - which started a default job."""
+    _practice(client, token)
+    session_id = _only_session(client)["session_id"]
+    refused = client.post(
+        f"/api/practice/{session_id}/{action}", data=raw, content_type="application/json"
+    )
+    assert refused.status_code == 400
+    assert "JSON object" in refused.get_json()["error"]
+    assert practice_launcher.launches == []

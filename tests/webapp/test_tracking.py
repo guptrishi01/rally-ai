@@ -302,6 +302,39 @@ def test_a_finished_run_is_staged_and_listed_for_review(client, launcher, import
     assert status["loaded_match_id"] is None
 
 
+def test_polling_the_job_list_does_not_re_read_an_unchanged_staged_match(
+    client, launcher, import_config, webapp_config, monkeypatch
+):
+    """A staged whole match is ~10-15 MB of JSON and Overview polls the job list
+    every 5-15 s, for every staged job kept; each poll parsed it twice (the
+    loaded id and the journal carry). Unchanged, it is read once."""
+    assert _start(client, pros="Served well").status_code == 202
+    launcher.processes[0].returncode = 0
+    video = webapp_config.media_dir / "2026-08-21_Alex" / "Match_Day.MP4"
+    save_pending(_tracked_record(str(video)), import_config.pending_dir)
+    first = client.get("/api/tracking").get_json()
+    assert first[0]["state"] == "staged"
+    # The first look carries the journal into the staged file (a write); the
+    # next one reads the file as it now is. From then on nothing changes.
+    assert client.get("/api/tracking").get_json() == first
+    assert json.loads((import_config.pending_dir / STAGED).read_text("utf-8"))["pros"]
+    reads = []
+    real = Path.read_text
+
+    def counting(self, *args, **kwargs):
+        if self.name == STAGED:
+            reads.append(self.name)
+        return real(self, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "read_text", counting)
+    assert client.get("/api/tracking").get_json() == first
+    assert reads == []
+    record = json.loads(real(import_config.pending_dir / STAGED, encoding="utf-8"))
+    record["loaded_match_id"] = 3
+    (import_config.pending_dir / STAGED).write_text(json.dumps(record), encoding="utf-8")
+    assert client.get("/api/tracking").get_json()[0]["loaded_match_id"] == 3
+
+
 def test_a_staged_job_says_when_its_match_is_already_loaded(client, launcher, import_config,
                                                             webapp_config):
     _start(client)
@@ -355,6 +388,50 @@ def test_a_traceback_names_the_exception(client, launcher, import_config):
         handle.write("Traceback (most recent call last):\n  File x\nMemoryError: out\n")
     launcher.processes[0].returncode = 1
     assert client.get(f"/api/tracking/{STAGED}").get_json()["error"] == "MemoryError: out"
+
+
+@pytest.mark.parametrize("restarted", [False, True])
+def test_a_run_that_staged_under_another_name_is_finished_and_points_there(
+    client, launcher, import_config, webapp_config, restarted
+):
+    """The tracker allocates its staged name when it stages. A finished run that
+    staged under another name is finished: its own state names the file, it is
+    not 'failed' (which offers Resume - a re-stage of hours of checkpoints into
+    yet another copy), resume refuses it, and the journal typed with the video
+    reaches the file it actually staged as. (Critic T20.)"""
+    assert _start(client, pros="Served well").status_code == 202
+    log = import_config.pending_dir / "tracking_work" / "2026-08-21_Alex.log"
+    elsewhere = import_config.pending_dir / "2026-08-21_Alex_2.json"
+    video = webapp_config.media_dir / "2026-08-21_Alex" / "Match_Day.MP4"
+    record = _tracked_record(str(video))
+    record.pending_name = elsewhere.name
+    save_pending(record, import_config.pending_dir)
+    with open(log, "a", encoding="utf-8") as handle:
+        handle.write(f"[staged] Staged {elsewhere}.\nStaged: {elsewhere}\n")
+    launcher.processes[0].returncode = 0
+    reader = client
+    if restarted:
+        reader = create_app(import_config, webapp_config, tracking_launcher=launcher).test_client()
+    status = reader.get(f"/api/tracking/{STAGED}").get_json()
+    assert status["state"] == "staged_elsewhere"
+    assert status["staged_as"] == elsewhere.name
+    assert status["error"] is None
+    assert reader.post(f"/api/tracking/{STAGED}/resume").status_code == 409
+    assert len(launcher.launches) == 1
+    assert json.loads(elsewhere.read_text("utf-8"))["pros"] == "Served well"
+    assert not (import_config.pending_dir / STAGED).exists()
+
+
+def test_a_staged_as_line_for_a_file_that_is_gone_is_not_trusted(
+    client, launcher, import_config
+):
+    _start(client)
+    log = import_config.pending_dir / "tracking_work" / "2026-08-21_Alex.log"
+    with open(log, "a", encoding="utf-8") as handle:
+        handle.write(f"Staged: {import_config.pending_dir / '2026-08-21_Alex_2.json'}\n")
+    launcher.processes[0].returncode = 0
+    status = client.get(f"/api/tracking/{STAGED}").get_json()
+    assert status["state"] == "interrupted" and status["staged_as"] is None
 
 
 def test_after_a_server_restart_a_dead_run_waits_for_resume(
@@ -442,6 +519,33 @@ def test_the_subprocess_launcher_runs_the_cli_detached(tmp_path, monkeypatch):
     assert seen["options"]["stdin"] is subprocess.DEVNULL
     assert "creationflags" in seen["options"] or seen["options"].get("start_new_session")
     assert SubprocessLauncher().is_alive(os.getpid())
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows console flags")
+@pytest.mark.parametrize("which", ["match", "practice"])
+def test_a_launched_job_and_its_ffmpeg_children_open_no_console_window(
+    tmp_path, monkeypatch, which
+):
+    """Measured on a real web-launched run: a DETACHED_PROCESS tracker has no
+    console, so every ffmpeg it starts got a new, visible terminal window
+    (closing one kills the decode). CREATE_NO_WINDOW gives the job a hidden
+    console its children share; a new process group keeps the server's Ctrl+C
+    away from it, so it still outlives the server."""
+    from webapp.practice import ScriptLauncher
+
+    seen = {}
+
+    def fake_popen(command, **options):
+        seen["options"] = options
+        return FakeProcess(1)
+
+    monkeypatch.setattr(subprocess, "Popen", fake_popen)
+    launcher = SubprocessLauncher() if which == "match" else ScriptLauncher()
+    launcher.launch(["v.mp4"], tmp_path / "x.log")
+    flags = seen["options"]["creationflags"]
+    assert flags & subprocess.CREATE_NO_WINDOW
+    assert flags & subprocess.CREATE_NEW_PROCESS_GROUP
+    assert not flags & subprocess.DETACHED_PROCESS
 
 
 def test_the_tracker_runs_with_quiet_threads_unless_told_otherwise(tmp_path, monkeypatch):
@@ -864,3 +968,15 @@ def test_resume_and_dismiss_answer_only_the_laptop(client, launcher, phone_token
     assert client.get(f"/api/tracking/{STAGED}").status_code == 200
     # The laptop itself still can.
     assert client.post(f"/api/tracking/{STAGED}/resume").status_code == 202
+
+
+def test_finalizing_a_tracked_match_with_no_points_is_refused_plainly(client, import_config):
+    record = _tracked_record("Match_Day.MP4")
+    record.sets = []
+    save_pending(record, import_config.pending_dir)
+    response = client.post(f"/api/pending/{STAGED}/finalize")
+    assert response.status_code == 409
+    assert "tracker read no points" in response.get_json()["error"]
+    assert not import_config.db_path.exists() or "loaded_match_id\": 1" not in (
+        import_config.pending_dir / STAGED
+    ).read_text("utf-8")
