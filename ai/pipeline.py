@@ -17,7 +17,7 @@ from pathlib import Path
 
 from stats.models import MatchStats
 from stats.queries import match_stats
-from swingvision_import.review import find_pending_path, load_pending
+from swingvision_import.review import load_pending, pending_path_for_match
 
 from .client import AnthropicClientLike
 from .config import AICoachConfig
@@ -46,7 +46,7 @@ def _lookup_shot_pattern_summary(
     Returns:
         The summary dict, or None if unavailable for any reason.
     """
-    path = find_pending_path(stats.date, stats.opponent, pending_dir)
+    path = pending_path_for_match(stats.match_id, stats.date, stats.opponent, pending_dir)
     if path is None:
         return None
     try:

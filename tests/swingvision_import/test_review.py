@@ -705,3 +705,12 @@ def test_a_file_staged_before_loaded_match_id_is_still_found_by_name(tmp_path: P
 
     assert pending_path_for_match(5, "2026-09-01", "Sam", tmp_path) == legacy
     assert pending_path_for_match(5, "2026-09-02", "Sam", tmp_path) is None
+
+
+def test_an_unreadable_staged_file_is_still_found_by_name(tmp_path: Path):
+    from swingvision_import.review import pending_path_for_match
+
+    broken = tmp_path / "2026-09-01_Sam.json"
+    broken.write_text("{not json", encoding="utf-8")
+
+    assert pending_path_for_match(1, "2026-09-01", "Sam", tmp_path) == broken

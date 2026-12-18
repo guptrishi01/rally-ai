@@ -32,7 +32,7 @@ from flask import Blueprint, Response, jsonify, request
 from outputs import highlights, match_view, raw_export
 from swingvision_import.config import ImportConfig
 from swingvision_import.db import get_connection
-from swingvision_import.review import find_loaded_pending, find_pending_path, load_pending
+from swingvision_import.review import find_loaded_pending, load_pending, pending_path_for_match
 
 from .config import WebAppConfig
 from .jobs import JobRegistry
@@ -128,12 +128,12 @@ def register_output_routes(
             connection.close()
         if row is None:
             return None, None, None, "Match not found."
-        # The staged file that became this row first: a second match against
-        # the same opponent that day is "<date>_<opponent>_2.json", and the
-        # name lookup below would hand it the first match's record.
+        # Found by the row's id (a second match against the same opponent
+        # that day is "<date>_<opponent>-2.json"; the name would hand it the
+        # first match's record), by name only for a file staged before that.
         record = find_loaded_pending(match_id, import_config.pending_dir)
         if record is None:
-            path = find_pending_path(row[0], row[1], import_config.pending_dir)
+            path = pending_path_for_match(match_id, row[0], row[1], import_config.pending_dir)
             if path is None:
                 folder = webapp_config.media_dir / match_slug(row[0], row[1]) / "highlights"
                 return None, None, folder, "Its staged match (with the tracking) is not on disk."

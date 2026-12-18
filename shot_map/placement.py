@@ -39,7 +39,7 @@ from swingvision_import.config import ImportConfig
 from swingvision_import.parse import SwingVisionParser
 from swingvision_import.raw import RawShotRow
 from swingvision_import.records import MatchRecord
-from swingvision_import.review import find_pending_path, load_pending
+from swingvision_import.review import load_pending, pending_path_for_match
 
 COURT_LENGTH = 23.77
 NET_Y = COURT_LENGTH / 2
@@ -267,7 +267,7 @@ def match_placement(
         connection.close()
     if row is None:
         return None
-    path = find_pending_path(row[0], row[1], pending_dir)
+    path = pending_path_for_match(match_id, row[0], row[1], pending_dir)
     try:
         record = load_pending(path) if path is not None else None
     except (OSError, ValueError):

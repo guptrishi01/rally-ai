@@ -33,7 +33,7 @@ from swingvision_import.config import ImportConfig
 from swingvision_import.parse import SwingVisionParser
 from swingvision_import.raw import RawShotRow
 from swingvision_import.records import MatchRecord
-from swingvision_import.review import find_pending_path, load_pending
+from swingvision_import.review import load_pending, pending_path_for_match
 
 # Real confirmed value vocabularies - see raw.py's RawShotRow docstring.
 _SHOT_TYPES = (
@@ -265,7 +265,7 @@ def build_shot_embeddings(
             if row is None:
                 continue
             date, opponent = row
-            pending_path = find_pending_path(date, opponent, pending_dir)
+            pending_path = pending_path_for_match(match_id, date, opponent, pending_dir)
             if pending_path is None:
                 continue
 

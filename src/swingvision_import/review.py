@@ -290,10 +290,9 @@ def point_key(set_number: int, point) -> tuple[int, int, int]:
 def find_pending_path(date: str, opponent: str, pending_dir: Path) -> Path | None:
     """Locates a match's pending JSON by the same naming save_pending uses.
 
-    Used by ai/pipeline.py to look up a match's original staged data (for
-    its optional shot_pattern_summary) using only the date/opponent already
-    stored in the `match` table — no schema change needed to link SQL rows
-    back to their staging JSON.
+    The name of the first match staged for a date and opponent; a second
+    one that day is suffixed. For a finalized `match` row use
+    pending_path_for_match, which finds the row's own file by its id.
 
     Args:
         date: The match's date, as stored on the `match` row.
@@ -425,6 +424,44 @@ def find_loaded_pending(match_id: int, pending_dir: Path) -> MatchRecord | None:
         if record.loaded_match_id == match_id:
             return record
     return None
+
+
+def pending_path_for_match(
+    match_id: int, date: str, opponent: str, pending_dir: Path
+) -> Path | None:
+    """Locates the staged file a finalized `match` row was loaded from.
+
+    Two matches against one opponent on one day are staged as
+    `<date>_<opponent>.json` and `<date>_<opponent>-2.json`, so the name
+    alone (find_pending_path) finds the first for both. The file's own
+    loaded_match_id decides instead; only a file staged before that field
+    existed is still found by name, and never one another row claims.
+
+    Args:
+        match_id: The match row's id.
+        date: Its date, as stored on the row.
+        opponent: Its opponent, as stored on the row.
+        pending_dir: Where staged matches live.
+
+    Returns:
+        The path, or None when no staged file belongs to this row.
+    """
+    if pending_dir.is_dir():
+        for path in sorted(pending_dir.glob("*.json")):
+            try:
+                record = load_pending(path)
+            except (OSError, ValueError):
+                continue
+            if record.loaded_match_id == match_id:
+                return path
+    path = find_pending_path(date, opponent, pending_dir)
+    if path is None:
+        return None
+    try:
+        claimed = load_pending(path).loaded_match_id
+    except (OSError, ValueError):
+        return path  # unreadable: the caller reports it as it always has
+    return path if claimed is None else None
 
 
 def claimed_match_ids(pending_dir: Path, *, excluding: str | None = None) -> set[int]:
