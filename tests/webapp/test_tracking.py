@@ -391,15 +391,21 @@ def test_a_traceback_names_the_exception(client, launcher, import_config):
 
 
 @pytest.mark.parametrize("restarted", [False, True])
-def test_a_run_that_staged_under_another_name_is_not_called_interrupted(
+def test_a_run_that_staged_under_another_name_is_finished_and_points_there(
     client, launcher, import_config, webapp_config, restarted
 ):
-    """The tracker allocates its staged name when it stages. If that is not the
-    name the job is keyed on, the job must say where the match went - not sit
-    as "interrupted", inviting a resume that tracks nothing new."""
-    _start(client)
+    """The tracker allocates its staged name when it stages. A finished run that
+    staged under another name is finished: its own state names the file, it is
+    not 'failed' (which offers Resume - a re-stage of hours of checkpoints into
+    yet another copy), resume refuses it, and the journal typed with the video
+    reaches the file it actually staged as. (Critic T20.)"""
+    assert _start(client, pros="Served well").status_code == 202
     log = import_config.pending_dir / "tracking_work" / "2026-08-21_Alex.log"
     elsewhere = import_config.pending_dir / "2026-08-21_Alex_2.json"
+    video = webapp_config.media_dir / "2026-08-21_Alex" / "Match_Day.MP4"
+    record = _tracked_record(str(video))
+    record.pending_name = elsewhere.name
+    save_pending(record, import_config.pending_dir)
     with open(log, "a", encoding="utf-8") as handle:
         handle.write(f"[staged] Staged {elsewhere}.\nStaged: {elsewhere}\n")
     launcher.processes[0].returncode = 0
@@ -407,8 +413,25 @@ def test_a_run_that_staged_under_another_name_is_not_called_interrupted(
     if restarted:
         reader = create_app(import_config, webapp_config, tracking_launcher=launcher).test_client()
     status = reader.get(f"/api/tracking/{STAGED}").get_json()
-    assert status["state"] == "failed"
-    assert "2026-08-21_Alex_2.json" in status["error"]
+    assert status["state"] == "staged_elsewhere"
+    assert status["staged_as"] == elsewhere.name
+    assert status["error"] is None
+    assert reader.post(f"/api/tracking/{STAGED}/resume").status_code == 409
+    assert len(launcher.launches) == 1
+    assert json.loads(elsewhere.read_text("utf-8"))["pros"] == "Served well"
+    assert not (import_config.pending_dir / STAGED).exists()
+
+
+def test_a_staged_as_line_for_a_file_that_is_gone_is_not_trusted(
+    client, launcher, import_config
+):
+    _start(client)
+    log = import_config.pending_dir / "tracking_work" / "2026-08-21_Alex.log"
+    with open(log, "a", encoding="utf-8") as handle:
+        handle.write(f"Staged: {import_config.pending_dir / '2026-08-21_Alex_2.json'}\n")
+    launcher.processes[0].returncode = 0
+    status = client.get(f"/api/tracking/{STAGED}").get_json()
+    assert status["state"] == "interrupted" and status["staged_as"] is None
 
 
 def test_after_a_server_restart_a_dead_run_waits_for_resume(
