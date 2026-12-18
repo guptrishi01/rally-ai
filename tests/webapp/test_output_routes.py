@@ -118,3 +118,15 @@ def test_highlights_start_a_job_and_list_renders(
     assert render["url"].startswith("/media/2026-08-21_Opponent/highlights/")
     assert render["duration_seconds"] == 4.0
     assert client.get(render["url"]).data == b"reel"
+
+
+def test_an_unknown_export_format_is_refused_not_answered_as_json(
+    client, staged, finalized_match_id
+):
+    for url in (
+        f"/api/pending/{staged.name}/export?format=xml",
+        f"/api/matches/{finalized_match_id}/export?format=CSV2",
+    ):
+        response = client.get(url)
+        assert response.status_code == 400, url
+        assert "json or csv" in response.get_json()["error"]
