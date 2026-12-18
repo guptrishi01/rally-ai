@@ -162,7 +162,11 @@ def test_ingest_populates_import_notes_with_quality_check_and_gap_findings(
     record = load_pending(json_path)
 
     notes = " | ".join(record.import_notes)
-    assert "had no shot data" in notes  # point 2 is a gap
+    gap_note = next(n for n in record.import_notes if "no shots" in n)  # point 2 is empty
+    # States what the sheet shows and that the cause is not recorded -
+    # never a guessed cause.
+    assert "cause is not recorded" in gap_note
+    assert "likely" not in gap_note and "recording gap" not in gap_note
     assert "reversed" in notes  # serve-order mismatch
     assert "Someone Else" in notes  # identity mismatch
     # Reconstructed games vs the Sets-sheet summary (the Games & sets step).
