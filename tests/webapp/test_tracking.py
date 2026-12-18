@@ -357,6 +357,27 @@ def test_a_traceback_names_the_exception(client, launcher, import_config):
     assert client.get(f"/api/tracking/{STAGED}").get_json()["error"] == "MemoryError: out"
 
 
+@pytest.mark.parametrize("restarted", [False, True])
+def test_a_run_that_staged_under_another_name_is_not_called_interrupted(
+    client, launcher, import_config, webapp_config, restarted
+):
+    """The tracker allocates its staged name when it stages. If that is not the
+    name the job is keyed on, the job must say where the match went - not sit
+    as "interrupted", inviting a resume that tracks nothing new."""
+    _start(client)
+    log = import_config.pending_dir / "tracking_work" / "2026-08-21_Alex.log"
+    elsewhere = import_config.pending_dir / "2026-08-21_Alex_2.json"
+    with open(log, "a", encoding="utf-8") as handle:
+        handle.write(f"[staged] Staged {elsewhere}.\nStaged: {elsewhere}\n")
+    launcher.processes[0].returncode = 0
+    reader = client
+    if restarted:
+        reader = create_app(import_config, webapp_config, tracking_launcher=launcher).test_client()
+    status = reader.get(f"/api/tracking/{STAGED}").get_json()
+    assert status["state"] == "failed"
+    assert "2026-08-21_Alex_2.json" in status["error"]
+
+
 def test_after_a_server_restart_a_dead_run_waits_for_resume(
     client, launcher, import_config, webapp_config
 ):
