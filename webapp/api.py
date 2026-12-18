@@ -910,7 +910,10 @@ def create_api_blueprint(
             match,
             provisional,
         )
-        if key not in landscape_cache:
+        # Read once into a local: another request may clear the cache
+        # between a membership check and a second lookup (a KeyError, a 500).
+        cached = landscape_cache.get(key)
+        if cached is None:
             config = LandscapeConfig()
             found = collect(
                 import_config.pending_dir,
@@ -920,12 +923,13 @@ def create_api_blueprint(
             )
             if match is not None and match not in {m.key for m in found.matches}:
                 return jsonify({"error": "No staged match with that key."}), 404
-            if len(landscape_cache) >= 16:
-                landscape_cache.clear()
-            landscape_cache[key] = build_landscape(
+            cached = build_landscape(
                 found, config, side=side, match=match, include_unconfirmed=provisional
             ).to_dict()
-        return jsonify(landscape_cache[key])
+            if len(landscape_cache) >= 16:
+                landscape_cache.clear()
+            landscape_cache[key] = cached
+        return jsonify(cached)
 
     @api.get("/matches/<int:match_id>/placement")
     def placement(match_id: int):
