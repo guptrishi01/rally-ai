@@ -335,6 +335,9 @@ class PracticeJobs:
         default_factory=dict, init=False, repr=False
     )
     _changing: RLock = field(default_factory=RLock, init=False, repr=False)
+    _summaries: dict[str, tuple[tuple, dict]] = field(
+        default_factory=dict, init=False, repr=False
+    )
 
     # --- paths ------------------------------------------------------------
 
@@ -601,6 +604,32 @@ class PracticeJobs:
             "alive": alive,
         }
 
+    def _summary(self, path: Path | None) -> dict:
+        """A tracked session's summary, parsed once per version of the file.
+
+        A tracked hour is ~11 MB of JSON (its per-frame tracks) and the
+        laptop polls every few seconds, so the summary is kept keyed on the
+        file's path, modification time and size, and the file is parsed
+        again only when one of them changes.
+
+        Raises:
+            ValueError: If there is no file or it is not a staged session.
+            OSError: If it cannot be read.
+        """
+        if path is None:
+            raise ValueError("not a staged practice session")
+        stat = path.stat()
+        key = (str(path), stat.st_mtime_ns, stat.st_size)
+        cached = self._summaries.get(str(path))
+        if cached is not None and cached[0] == key:
+            return cached[1]
+        data = json.loads(path.read_text(encoding="utf-8"))
+        if not isinstance(data, dict) or data.get("kind") != "practice_session":
+            raise ValueError("not a staged practice session")
+        summary = session_summary(data)
+        self._summaries[str(path)] = (key, summary)
+        return summary
+
     def _superseded(self, session_id: str, since: float) -> bool:
         """Whether the session was tracked again after `since` (a render's start)."""
         tracked = self.session_file(session_id)
@@ -665,12 +694,8 @@ class PracticeJobs:
             "overlay_manifest": None,
         }
         if track["state"] == "done":
-            path = self.session_file(session_id)
             try:
-                data = json.loads(path.read_text(encoding="utf-8")) if path else None
-                if not isinstance(data, dict) or data.get("kind") != "practice_session":
-                    raise ValueError("not a staged practice session")
-                view["summary"] = session_summary(data)
+                view["summary"] = self._summary(self.session_file(session_id))
             except (OSError, ValueError) as exc:
                 view["summary_error"] = f"The tracked session could not be read ({exc})."
         if render["state"] == "done":
