@@ -117,3 +117,34 @@ def test_generate_journal_feedback_raises_when_the_api_call_itself_fails(
 
     with pytest.raises(JournalFeedbackError):
         generate_journal_feedback(sample_match_stats, client, "Served big today", config=config)
+
+
+def test_feedback_cached_for_another_match_with_the_same_id_is_not_reused(
+    tmp_path, sample_match_stats
+):
+    """A fresh database restarts ids: the same (even empty) journal text on a
+    different match 1 must not get the old match 1's reflection."""
+    import dataclasses
+
+    client = _FakeJournalClient()
+    config = AICoachConfig(journal_feedback_dir=tmp_path / "journal_feedback")
+    generate_journal_feedback(sample_match_stats, client, "", config=config)
+    other = dataclasses.replace(sample_match_stats, date="2027-01-09", opponent="Jordan")
+
+    generate_journal_feedback(other, client, "", config=config)
+
+    assert len(client.messages.calls) == 2
+
+
+def test_feedback_cached_before_fingerprints_is_regenerated(tmp_path, sample_match_stats):
+    client = _FakeJournalClient()
+    config = AICoachConfig(journal_feedback_dir=tmp_path / "journal_feedback")
+    generate_journal_feedback(sample_match_stats, client, "x", config=config)
+    path = tmp_path / "journal_feedback" / f"{sample_match_stats.match_id}.json"
+    legacy = json.loads(path.read_text(encoding="utf-8"))
+    legacy.pop("stats_fingerprint", None)
+    path.write_text(json.dumps(legacy), encoding="utf-8")
+
+    generate_journal_feedback(sample_match_stats, client, "x", config=config)
+
+    assert len(client.messages.calls) == 2
