@@ -745,7 +745,7 @@ def soak_http(kind: str, size: int, chunk: int, seed: int, workdir: Path, port: 
             kept = webapp_config.media_dir / "practice" / session_id / slot
             staged = list((workdir / "pending").glob("*.json"))
             _check(not staged, "a practice video staged a match")
-            status, listed = laptop.call("GET", "/api/practice")
+            status, listed = _HttpPhone(server.port).call("GET", "/api/practice")
             _check(status == 200 and len(listed["sessions"]) == 1, "not one practice session")
             _check(listed["sessions"][0]["track"]["state"] == "ready", "not waiting for Start")
         else:
