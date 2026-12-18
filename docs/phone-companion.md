@@ -636,7 +636,14 @@ into `frontend/dist/mobile/` (`npm run build` does both):
   been typed is kept as a draft across reloads.
 - Picks the SwingVision export from Files and the video from the camera
   roll. A consent checkbox ("the other player agreed to being recorded")
-  must be ticked before *Upload* is enabled.
+  must be ticked before *Upload* is enabled. The tick travels in the
+  submission's metadata (`recording_consent`, submission record only - no
+  schema change) and **the laptop checks it**: `/complete` and *Stage now*
+  answer 409 `consent: "missing"` without it, in words saying to tick the box
+  on the phone. An upload already sent by an older phone page is not
+  stranded: the phone shows the box with *Confirm*, which posts
+  `POST /api/submissions/<id>/consent` (the owning phone only; a yes only;
+  not once staged) and completes - nothing is sent again.
 - Uploads in 8 MB chunks. Before sending, it asks the server which byte
   ranges are missing and sends only those - so a dropped chunk, a phone that
   slept, and a page the browser discarded all resume the same way. Network
@@ -991,7 +998,9 @@ statistics." The choice is remembered on the phone.
 
 Practice (`frontend/src/mobile/PracticeForm.tsx`) asks for the date (today by
 default), an optional note and **one** video - no opponent, result, score,
-export or consent tick (it films only the player; one line says so). It is
+export (it films only the player; one line says so), and a tick that only
+the player is in the video or anyone else filmed agreed - checked by the
+laptop as for a match (above). It is
 sent through **the same** `/api/submissions` flow - same pairing token,
 per-device ownership, 8 MB chunks with `X-Chunk-SHA256`, whole-file
 SHA-256, resume after a reload/lock/Wi-Fi drop, same caps - with

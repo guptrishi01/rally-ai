@@ -235,8 +235,10 @@ chooses which; under it one line says what that means:
   and never count towards your statistics."
 
 Practice asks only for the date (today by default), an optional note and the
-video. No opponent, result, score or export, and no recording-consent tick -
-instead one line says only you should be in frame.
+video. No opponent, result, score or export. One line says only you should be
+in frame, and a tick says so (or that anyone else filmed agreed); the laptop
+refuses to keep the video without it and the phone then asks for the tick -
+nothing is sent again.
 
 **On the laptop** (`webapp/practice.py`, `webapp/practice_api.py`,
 `frontend/src/components/PracticeInbox.tsx` on the Overview, under the phone

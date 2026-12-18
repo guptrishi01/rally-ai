@@ -276,6 +276,10 @@ export default function MobileApp() {
   // The laptop could not read the export at all: sending it again would
   // fail the same way, so only starting over with another file is offered.
   const [exportRefused, setExportRefused] = useState(false)
+  // The laptop refused /complete for want of the recording-consent tick (an
+  // upload sent by an older phone page): ask for it here, send nothing again.
+  const [consentLate, setConsentLate] = useState(false)
+  const [consentTicked, setConsentTicked] = useState(false)
   // A discard waiting for the laptop's answer: Start over / Discard are
   // held back so a second tap does not send a second DELETE.
   const [discarding, setDiscarding] = useState(false)
@@ -505,6 +509,7 @@ export default function MobileApp() {
     setSendError(null)
     setFailedSlot(null)
     setExportRefused(false)
+    setConsentLate(false)
     setWaiting(false)
     // While sending, the waiting banner is the one that speaks for the network.
     setUnreachable(false)
@@ -575,6 +580,7 @@ export default function MobileApp() {
             error instanceof PhoneApiError &&
             error.status === 409 &&
             !isAlreadyStaging(error) &&
+            error.body?.consent !== 'missing' &&
             attempt < 2
           ) {
             continue
@@ -631,6 +637,10 @@ export default function MobileApp() {
         error.body?.export === 'unreadable'
       ) {
         setExportRefused(true)
+      }
+      if (error instanceof PhoneApiError && error.body?.consent === 'missing') {
+        setConsentTicked(false)
+        setConsentLate(true)
       }
       setSendError(describe(error))
     } finally {
@@ -711,6 +721,24 @@ export default function MobileApp() {
       return
     }
     send(pending, matched)
+  }
+
+  /** Gives the laptop the consent tick for this upload, then stages it (nothing is re-sent). */
+  async function confirmConsent() {
+    if (!token || !pending?.submissionId || !consentTicked) return
+    try {
+      await phoneApi.consent(token, pending.submissionId)
+    } catch (error) {
+      setSendError(describe(error))
+      return
+    }
+    const confirmed = {
+      ...pending,
+      metadata: { ...pending.metadata, recording_consent: 'yes' },
+    }
+    storage.save({ pending: confirmed })
+    setPending(confirmed)
+    send(confirmed, jobs)
   }
 
   /** Drops the file that failed verification on the laptop and sends it again from zero. */
@@ -999,7 +1027,31 @@ export default function MobileApp() {
                 >
                   {sendError}
                 </p>
-                {exportRefused ? (
+                {consentLate ? (
+                  <div className="space-y-4" data-testid="consent-late">
+                    <label className="m-consent">
+                      <input
+                        type="checkbox"
+                        checked={consentTicked}
+                        onChange={(e) => setConsentTicked(e.target.checked)}
+                      />
+                      <span>
+                        {pending && isPractice(pending)
+                          ? 'Only I am in the video, or anyone else filmed agreed to being recorded.'
+                          : 'The other player agreed to being recorded.'}
+                      </span>
+                    </label>
+                    <button
+                      type="button"
+                      className="btn w-full"
+                      data-testid="consent-confirm"
+                      disabled={!consentTicked}
+                      onClick={confirmConsent}
+                    >
+                      Confirm
+                    </button>
+                  </div>
+                ) : exportRefused ? (
                   <>
                     <p className="text-[14px] leading-relaxed" data-testid="export-refused">
                       Sending it again won&rsquo;t help. Start over and pick the match&rsquo;s
@@ -1079,7 +1131,7 @@ export default function MobileApp() {
                 {holdsFilesFor(pending) ? 'Upload paused' : 'Upload interrupted'}
               </p>
               <h1 className="m-title mt-2">
-                {isPractice(pending)
+                {pending && isPractice(pending)
                   ? 'Wall practice'
                   : String(pending.metadata.opponent ?? 'Your match')}
               </h1>

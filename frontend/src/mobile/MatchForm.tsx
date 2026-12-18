@@ -152,7 +152,8 @@ export default function MatchForm({ draft, error, onDraft, onSubmit }: MatchForm
       setProblem('Confirm the other player agreed to being recorded.')
       return
     }
-    onSubmit(metadata, exports, videos)
+    // The laptop checks this too (webapp/submissions.py consent_refusal).
+    onSubmit({ ...metadata, recording_consent: 'yes' }, exports, videos)
   }
 
   const shown = problem ?? error
