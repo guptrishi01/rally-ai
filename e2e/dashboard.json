@@ -361,34 +361,37 @@
       "settle": 1200,
       "actions": [
         {
+          "wait_for": "[data-testid='resume-2026-09-02_Sam.json']"
+        },
+        {
           "click": "[data-testid='resume-2026-09-02_Sam.json']"
         },
         {
-          "wait": 900
+          "wait_for": "[data-testid='toggle-shot-corrections']"
         },
         {
           "click": "[data-testid='toggle-shot-corrections']"
         },
         {
-          "wait": 900
+          "wait_for": "[data-testid='shot-corrections']"
         },
         {
           "click": "[data-testid='shot-corrections'] button:has-text('Add a shot the tracker missed')"
         },
         {
-          "wait": 300
+          "wait_for": "[data-testid='add-shot']"
         },
         {
           "click": "[data-testid='shot-corrections'] button:has-text('correction')"
         },
         {
-          "wait": 1200
+          "wait_gone": "[data-testid='add-shot']"
         },
         {
           "click": "[data-testid='shot-corrections'] tbody button:has-text('frame')"
         },
         {
-          "wait": 1500
+          "wait_for": "[data-testid='frame-preview'] img"
         }
       ],
       "assert": {
