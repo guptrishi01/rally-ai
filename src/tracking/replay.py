@@ -54,7 +54,7 @@ import logging
 import os
 import pickle
 from collections.abc import Callable, Mapping, Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any
 
@@ -66,7 +66,8 @@ from .ball import BallCandidate, BallTrack, FrameCandidates, link_candidates
 from .config import TrackerConfig
 from .events import AudioOnsets, BounceEvent, EventTrack, HitEvent, NetEvent
 from .players import EndSwap, PlayerObservation, PlayerTracks
-from .stitch import ChunkResult, ChunkWindow
+from .stitch import _SEGMENT_STRIDE as SEGMENT_STRIDE
+from .stitch import ChunkResult, ChunkWindow, CompactBallTrack
 
 logger = logging.getLogger(__name__)
 
@@ -440,6 +441,152 @@ def candidates_path(work_dir: Path, index: int) -> Path:
     return Path(work_dir) / f"chunk_{index:04d}_candidates.npz"
 
 
+@dataclass(frozen=True)
+class LinkedChunk:
+    """One chunk with its ball linked again - everything the event rules take.
+
+    Linking is most of a replay's time (over a minute a chunk on a real
+    recording, against seconds for the event rules), and it depends only
+    on `ball` and `players` settings. Event-setting experiments link each
+    chunk once (`link_chunk`) and run the rules on it as often as they
+    like (`replay_linked`).
+
+    Attributes:
+        checkpoint: The chunk's checkpoint.
+        settings: The settings the chunk was tracked under, as
+            `settings_reprs` text (from the sidecar).
+        ball: The linked ball track (whole read window).
+        players: The labelled player tracks.
+        calibration: The calibration the chunk used.
+        audio: The onsets the event rules are given, or None.
+        audio_source: "cached", "reread" or "none".
+        notes: Anything the reader should know (e.g. stale audio).
+    """
+
+    checkpoint: ChunkResult
+    settings: dict
+    ball: BallTrack
+    players: PlayerTracks
+    calibration: Any
+    audio: AudioOnsets | None
+    audio_source: str
+    notes: tuple[str, ...] = ()
+
+
+def link_chunk(
+    work_dir: Path,
+    index: int,
+    config: TrackerConfig | None = None,
+    *,
+    audio: AudioOnsets | None | str = "cached",
+) -> LinkedChunk:
+    """Re-links one tracked chunk's saved ball candidates.
+
+    Args:
+        work_dir: The run's work folder (checkpoints, manifest, sidecars).
+        index: The chunk.
+        config: Supplies `ball` and `players` (and the audio settings the
+            cached onsets are checked against); the current defaults when
+            omitted.
+        audio: "cached" to use the sidecar's onsets; otherwise the onsets
+            to use instead (None for none).
+
+    Returns:
+        The linked chunk.
+
+    Raises:
+        SidecarError: When the sidecar or checkpoint is missing or
+            unreadable.
+        SidecarMismatchError: When the sidecar is not this run's.
+    """
+    from .pipeline import CheckpointStore  # the pipeline imports this module
+
+    config = config or TrackerConfig()
+    store = CheckpointStore(Path(work_dir))
+    checkpoint = store.load_chunk(index)
+    if checkpoint is None:
+        raise SidecarError(f"Chunk {index} has no readable checkpoint in {work_dir}.")
+    sidecar = load_sidecar(store.candidates_path(index))
+    check_sidecar(sidecar, checkpoint, store.read_manifest())
+    calibration = checkpoint.calibration or store.load_calibration()
+    if calibration is None:
+        raise SidecarError(f"No calibration for chunk {index} in {work_dir}.")
+    notes = []
+    if isinstance(audio, str):
+        heard, how = sidecar.audio, ("none" if sidecar.audio is None else "cached")
+        if heard is not None and sidecar.meta.get("audio_settings") != audio_settings(config):
+            notes.append(
+                "The audio onsets are the ones found at tracking time, under other audio "
+                "settings than now; pass fresh onsets (--reread-audio VIDEO) to use the new ones."
+            )
+    else:
+        heard, how = audio, ("none" if audio is None else "reread")
+    local = sidecar.players.label(config)
+    ball = link_candidates(
+        sidecar.frames,
+        calibration.image_size,
+        calibration,
+        local,
+        config.ball,
+        source=sidecar.meta.get("ball_source", "unknown"),
+        scene=checkpoint.scene,
+    )
+    return LinkedChunk(
+        checkpoint=checkpoint,
+        settings=dict(sidecar.meta.get("settings", {})),
+        ball=ball,
+        players=local,
+        calibration=calibration,
+        audio=heard,
+        audio_source=how,
+        notes=tuple(notes),
+    )
+
+
+def replay_linked(
+    linked: LinkedChunk,
+    config: TrackerConfig | None = None,
+    *,
+    event_detector: Callable[..., EventTrack] | None = None,
+) -> ReplayResult:
+    """Runs the event rules on an already linked chunk.
+
+    The ball was linked under the settings `link_chunk` was given; only
+    `config.events` and the stitch margin are read here, and `changed`
+    compares the whole of `config` with the settings the chunk was
+    tracked under - pass the one the chunk was linked with, varying only
+    its events.
+
+    Args:
+        linked: From `link_chunk`.
+        config: The settings; the current defaults when omitted.
+        event_detector: Stands in for `events.detect_events` (tests).
+
+    Returns:
+        The replay's events and the checkpoint to compare them with.
+    """
+    config = config or TrackerConfig()
+    now = settings_reprs(config)
+    changed = tuple(name for name in now if linked.settings.get(name) != now[name])
+    detector = event_detector or events_stage.detect_events
+    found = detector(linked.ball, linked.players, linked.calibration, linked.audio, config.events)
+    checkpoint = linked.checkpoint
+    window = checkpoint.window
+    margin = config.pipeline.stitch_margin_seconds
+    return ReplayResult(
+        window=window,
+        hits=tuple(h for h in found.hits if window.keeps(h.pts, margin)),
+        bounces=tuple(b for b in found.bounces if window.keeps(b.pts, margin)),
+        nets=tuple(n for n in found.nets if window.keeps(n.pts, margin)),
+        ball=found.ball,
+        events=found,
+        checkpoint=checkpoint,
+        changed=changed,
+        audio=linked.audio_source,
+        notes=linked.notes,
+    )
+
+
 def replay_chunk(
     work_dir: Path,
     index: int,
@@ -467,56 +614,47 @@ def replay_chunk(
             unreadable.
         SidecarMismatchError: When the sidecar is not this run's.
     """
-    from .pipeline import CheckpointStore  # the pipeline imports this module
-
     config = config or TrackerConfig()
-    store = CheckpointStore(Path(work_dir))
-    checkpoint = store.load_chunk(index)
-    if checkpoint is None:
-        raise SidecarError(f"Chunk {index} has no readable checkpoint in {work_dir}.")
-    sidecar = load_sidecar(store.candidates_path(index))
-    check_sidecar(sidecar, checkpoint, store.read_manifest())
-    calibration = checkpoint.calibration or store.load_calibration()
-    if calibration is None:
-        raise SidecarError(f"No calibration for chunk {index} in {work_dir}.")
-    now = settings_reprs(config)
-    then = sidecar.meta.get("settings", {})
-    changed = tuple(name for name in now if then.get(name) != now[name])
-    notes = []
-    if isinstance(audio, str):
-        heard, how = sidecar.audio, ("none" if sidecar.audio is None else "cached")
-        if heard is not None and sidecar.meta.get("audio_settings") != audio_settings(config):
-            notes.append(
-                "The audio onsets are the ones found at tracking time, under other audio "
-                "settings than now; pass fresh onsets (--reread-audio VIDEO) to use the new ones."
-            )
-    else:
-        heard, how = audio, ("none" if audio is None else "reread")
-    local = sidecar.players.label(config)
-    ball = link_candidates(
-        sidecar.frames,
-        calibration.image_size,
-        calibration,
-        local,
-        config.ball,
-        source=sidecar.meta.get("ball_source", "unknown"),
-        scene=checkpoint.scene,
-    )
-    detector = event_detector or events_stage.detect_events
-    found = detector(ball, local, calibration, heard, config.events)
+    linked = link_chunk(work_dir, index, config, audio=audio)
+    return replay_linked(linked, config, event_detector=event_detector)
+
+
+def replayed_checkpoint(result: ReplayResult) -> ChunkResult:
+    """The chunk's checkpoint with the replay's events in place of its own.
+
+    Everything the event stage decides is replaced - hits, bounces, nets,
+    the ball track the events read (as the chunk keeps it) and the
+    discarded kinks; everything decided before it (players, calibration,
+    drift, timing) and the poses are kept. Poses were estimated only
+    around the hits tracking found, so a hit the replay adds has none and
+    its stroke is named without a pose when the match is staged.
+
+    For experiments: write it into a *copy* of the work folder and re-stage
+    from that copy, never over the run's own checkpoints.
+
+    Args:
+        result: From `replay_chunk` or `replay_linked`.
+
+    Returns:
+        The replaced checkpoint.
+    """
+    checkpoint, found = result.checkpoint, result.events
     window = checkpoint.window
-    margin = config.pipeline.stitch_margin_seconds
-    return ReplayResult(
-        window=window,
-        hits=tuple(h for h in found.hits if window.keeps(h.pts, margin)),
-        bounces=tuple(b for b in found.bounces if window.keeps(b.pts, margin)),
-        nets=tuple(n for n in found.nets if window.keeps(n.pts, margin)),
-        ball=found.ball,
-        events=found,
-        checkpoint=checkpoint,
-        changed=changed,
-        audio=how,
-        notes=tuple(notes),
+    discards = tuple(d for d in found.discards if window.owns(d.pts))
+    return replace(
+        checkpoint,
+        hits=result.hits,
+        bounces=result.bounces,
+        nets=result.nets,
+        ball=CompactBallTrack.from_track(
+            found.ball, keep=window.owns, segment_offset=window.index * SEGMENT_STRIDE
+        ),
+        discarded_kinks=(
+            len(discards)
+            if found.discards and len(found.discards) == found.discarded_kinks
+            else found.discarded_kinks
+        ),
+        discards=discards,
     )
 
 
