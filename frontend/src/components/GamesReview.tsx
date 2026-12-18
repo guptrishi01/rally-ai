@@ -90,9 +90,20 @@ export default function GamesReviewStep({
 
   if (!review) {
     return error ? (
-      <p className="mt-6 text-[14px]" style={{ color: 'var(--color-loss)' }}>
-        {error}
-      </p>
+      <div className="mt-6 flex flex-wrap items-center gap-4 text-[14px]" role="alert">
+        <span style={{ color: 'var(--color-loss)' }}>Could not load the games. {error}</span>
+        <button
+          type="button"
+          className="btn btn-ghost btn-sm"
+          data-testid="games-load-retry"
+          onClick={() => {
+            setError(null)
+            void load()
+          }}
+        >
+          Try again
+        </button>
+      </div>
     ) : (
       <p className="mt-6 text-[14px] text-[var(--color-dim)]">Loading the games…</p>
     )
