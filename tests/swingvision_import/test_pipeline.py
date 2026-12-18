@@ -2326,3 +2326,28 @@ def test_every_review_write_is_refused_once_the_match_is_loaded(synthetic_xlsx, 
     with pytest.raises(ReviewClosedError):
         pipeline._merge_points(json_path, {(1, 1, 1): lambda p: None})
     assert json_path.read_bytes() == before
+
+
+def test_no_paid_run_starts_on_a_loaded_match(synthetic_non_pro_xlsx, import_config):
+    """suggest, resolve and the footage check refuse before any call is made."""
+    from swingvision_import.review import ReviewClosedError
+
+    class Untouchable:
+        def __getattr__(self, name):
+            raise AssertionError(f"the client was used ({name})")
+
+    pipeline = SwingVisionImportPipeline(import_config)
+    json_path = pipeline.ingest(
+        synthetic_non_pro_xlsx, date="2026-08-06", opponent="Alex", result="W"
+    )
+    record = load_pending(json_path)
+    record.loaded_match_id = 4
+    record.sets[0].points[0].review_answer = "a clean winner"
+    save_pending(record, json_path.parent)
+
+    with pytest.raises(ReviewClosedError):
+        pipeline.suggest(Untouchable(), json_path)
+    with pytest.raises(ReviewClosedError):
+        pipeline.resolve(Untouchable(), json_path)
+    with pytest.raises(ReviewClosedError):
+        pipeline.verify_footage(Untouchable(), json_path, [])

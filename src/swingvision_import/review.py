@@ -349,6 +349,34 @@ class ReviewInProgressError(ValueError):
     """
 
 
+class ReviewClosedError(ValueError):
+    """Raised when a review write reaches a match already loaded into SQL.
+
+    finalize() copies the staged file into the database once. A later
+    confirmation, games decision, correction or background verdict would
+    change only the staged file, which the point landscape, the placement
+    map and staged exports still read - so two surfaces would disagree
+    about the same match. The staged file is therefore closed to review
+    once loaded.
+    """
+
+
+def ensure_open(record: MatchRecord) -> None:
+    """Refuses a review write to a record already loaded into the database.
+
+    Args:
+        record: The staged record, freshly loaded under its file's lock.
+
+    Raises:
+        ReviewClosedError: If record.loaded_match_id is set.
+    """
+    if record.loaded_match_id is not None:
+        raise ReviewClosedError(
+            f"This match is already loaded into your stats (match {record.loaded_match_id}); "
+            "its review is closed, so nothing was changed."
+        )
+
+
 def review_progress(record: MatchRecord) -> str | None:
     """Says what re-staging this record's file would throw away, if anything.
 

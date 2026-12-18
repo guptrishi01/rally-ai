@@ -36,7 +36,7 @@ from flask import Blueprint, Response, jsonify, request
 
 from swingvision_import import corrections
 from swingvision_import.pipeline import SwingVisionImportPipeline
-from swingvision_import.review import load_pending
+from swingvision_import.review import ReviewClosedError, load_pending
 
 logger = logging.getLogger(__name__)
 
@@ -615,6 +615,8 @@ def create_benchmark_blueprint(
                 by=_who(body),
                 reason=(str(body["reason"])[:500] if body.get("reason") else None),
             )
+        except ReviewClosedError as exc:
+            return jsonify({"error": str(exc)}), 409
         except corrections.CorrectionError as exc:
             return jsonify({"error": str(exc)}), 400
         record = load_pending(json_path)

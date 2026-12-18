@@ -576,8 +576,11 @@ class SwingVisionImportPipeline:
         Raises:
             ValueError: If the staged record has neither source_file nor
                 source_files to re-parse.
+            review.ReviewClosedError: If the match is already loaded;
+                raised before any call is made.
         """
         record = review.load_pending(json_path)
+        review.ensure_open(record)
         shots_by_point = self.shots_by_point(record)
         if shots_by_point is None:
             raise ValueError(f"{json_path}: record has no source_file(s) to re-parse.")
@@ -702,9 +705,12 @@ class SwingVisionImportPipeline:
             ValueError: If the record has no source file(s) to re-parse.
             footage.FootageAlignmentError: If the videos cannot contain the
                 times the export recorded - the condensed-export case.
+            review.ReviewClosedError: If the match is already loaded;
+                raised before any call is made.
         """
         config = footage_config or footage.FootageConfig()
         record = review.load_pending(json_path)
+        review.ensure_open(record)
         shots_by_point = self.shots_by_point(record)
         if shots_by_point is None:
             raise ValueError(f"{json_path}: record has no source file(s) to re-parse.")
@@ -1080,9 +1086,14 @@ class SwingVisionImportPipeline:
 
         Returns:
             The fresh record as saved.
+
+        Raises:
+            review.ReviewClosedError: If the match was loaded meanwhile;
+                nothing is written.
         """
         with review.pending_lock(json_path):
             fresh = review.load_pending(json_path)
+            review.ensure_open(fresh)
             for set_record in fresh.sets:
                 for point in set_record.points:
                     apply = updates.get(review.point_key(set_record.set_number, point))
@@ -1232,8 +1243,13 @@ class SwingVisionImportPipeline:
             resolved_net_approach/resolution_reasoning filled in for every
             point that had a review_answer and parsed successfully. Also
             re-saved to the same pending JSON path.
+
+        Raises:
+            review.ReviewClosedError: If the match is already loaded;
+                raised before any call is made.
         """
         record = review.load_pending(json_path)
+        review.ensure_open(record)
         shots_by_point = self.shots_by_point(record) or {}
         resolution_config = resolution_config or ResolutionConfig()
 
@@ -1269,6 +1285,7 @@ class SwingVisionImportPipeline:
         # touching only the resolved_* fields of the points just parsed.
         with review.pending_lock(json_path):
             record = review.load_pending(json_path)
+            review.ensure_open(record)
             for set_record in record.sets:
                 for point in set_record.points:
                     key = review.point_key(set_record.set_number, point)
@@ -1314,9 +1331,13 @@ class SwingVisionImportPipeline:
             The record with resolved fields applied and needs_review
             cleared for every point that had one. Also re-saved to the
             same pending JSON path.
+
+        Raises:
+            review.ReviewClosedError: If the match is already loaded.
         """
         with review.pending_lock(json_path):
             record = review.load_pending(json_path)
+            review.ensure_open(record)
             applied_count = 0
             for set_record in record.sets:
                 for point in set_record.points:
@@ -1398,9 +1419,11 @@ class SwingVisionImportPipeline:
 
         Raises:
             review.ConfirmationError: See review.confirm_point.
+            review.ReviewClosedError: If the match is already loaded.
         """
         with review.pending_lock(json_path):
             record = review.load_pending(json_path)
+            review.ensure_open(record)
             review.confirm_point(
                 record,
                 set_number=set_number,
@@ -1425,9 +1448,11 @@ class SwingVisionImportPipeline:
 
         Raises:
             games_review.GamesReviewError: If the decision is invalid.
+            review.ReviewClosedError: If the match is already loaded.
         """
         with review.pending_lock(json_path):
             record = review.load_pending(json_path)
+            review.ensure_open(record)
             games_review.apply_action(record, action)
             self._save_at(record, json_path)
         return record
@@ -1460,12 +1485,14 @@ class SwingVisionImportPipeline:
 
         Raises:
             corrections.CorrectionError: See corrections.correct_shots.
+            review.ReviewClosedError: If the match is already loaded.
         """
         # Same per-file lock and atomic save as every other read-modify-write
         # of a pending file, so a correction cannot race a confirmation or a
         # footage verdict and silently undo it (or be undone by it).
         with review.pending_lock(json_path):
             record = review.load_pending(json_path)
+            review.ensure_open(record)
             result = corrections.correct_shots(
                 record, source_point_number, operations, by=by, reason=reason
             )
