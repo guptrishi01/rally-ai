@@ -664,6 +664,40 @@ def test_bad_render_options_are_refused(client, token, practice_launcher, body):
     assert len(practice_launcher.launches) == 1
 
 
+def test_a_render_that_died_before_its_manifest_is_not_shown_as_done(
+    client, token, practice_launcher, webapp_config, import_config
+):
+    """A render killed mid-way (machine slept, server restarted) leaves no manifest.
+
+    The overlay file alone is not proof of a finished render: the renderer
+    writes the manifest last, so an overlay without a manifest at least as
+    new as the job is a render that stopped, never one to play.
+    """
+    session_id = _tracked(client, token, practice_launcher)
+    client.post(f"/api/practice/{session_id}/render", json={"mode": "longest"})
+    folder = webapp_config.media_dir / "practice" / session_id
+    (folder / OVERLAY_NAME).write_bytes(b"half an mp4")
+    restarted = PracticeJobs(webapp_config.media_dir / "practice", FakeLauncher())
+    status = restarted.status(session_id)
+    assert status["render"]["state"] == "interrupted"
+    assert status["overlay_url"] is None
+
+
+def test_an_old_manifest_does_not_vouch_for_a_new_render(
+    client, token, practice_launcher, webapp_config
+):
+    session_id = _tracked(client, token, practice_launcher)
+    folder = webapp_config.media_dir / "practice" / session_id
+    manifest = folder / "skeleton-overlay.json"
+    manifest.write_text(json.dumps({"frames": 1}), encoding="utf-8")
+    old = time.time() - 3600
+    os.utime(manifest, (old, old))
+    client.post(f"/api/practice/{session_id}/render", json={"mode": "longest"})
+    (folder / OVERLAY_NAME).write_bytes(b"half an mp4")
+    restarted = PracticeJobs(webapp_config.media_dir / "practice", FakeLauncher())
+    assert restarted.status(session_id)["render"]["state"] == "interrupted"
+
+
 def test_a_failed_render_says_why_in_one_sentence(client, token, practice_launcher):
     session_id = _tracked(client, token, practice_launcher)
     client.post(f"/api/practice/{session_id}/render", json={"mode": "longest"})
