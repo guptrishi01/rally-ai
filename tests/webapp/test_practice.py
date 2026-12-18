@@ -716,6 +716,56 @@ def test_an_old_manifest_does_not_vouch_for_a_new_render(
     assert restarted.status(session_id)["render"]["state"] == "interrupted"
 
 
+def _rendered(client, token, practice_launcher, webapp_config, manifest=None) -> str:
+    session_id = _tracked(client, token, practice_launcher)
+    client.post(f"/api/practice/{session_id}/render", json={"mode": "longest"})
+    folder = webapp_config.media_dir / "practice" / session_id
+    (folder / OVERLAY_NAME).write_bytes(b"mp4")
+    (folder / "skeleton-overlay.json").write_text(
+        json.dumps(manifest or {"decode_errors": []}), encoding="utf-8"
+    )
+    return session_id
+
+
+def test_after_track_again_the_old_overlay_is_not_shown_as_rendered(
+    client, token, practice_launcher, webapp_config
+):
+    """Critic T4: the overlay drawn from the previous tracking must not sit,
+    marked Rendered, under the new tracking's numbers."""
+    session_id = _rendered(client, token, practice_launcher, webapp_config)
+    practice_launcher.processes[1].returncode = 0
+    assert _only_session(client)["render"]["state"] == "done"
+
+    client.post(f"/api/practice/{session_id}/track", json={"hand": "left"})
+    later = time.time() + 5
+    path = _write_session(webapp_config.media_dir / "practice", session_id)
+    os.utime(path, (later, later))
+    practice_launcher.processes[2].returncode = 0
+    session = _only_session(client)
+    assert session["track"]["state"] == "done"
+    assert session["render"]["state"] == "none"
+    assert session["overlay_url"] is None and session["overlay_manifest"] is None
+
+
+def test_a_render_with_decode_errors_stays_failed_after_a_restart(
+    client, token, practice_launcher, webapp_config
+):
+    """Critic T8: render_practice.py exits 1 with the overlay and manifest written
+    when the output does not decode cleanly; a restarted server must not call
+    that Rendered."""
+    session_id = _rendered(
+        client, token, practice_launcher, webapp_config,
+        manifest={"decode_errors": ["frame 12: corrupt"]},
+    )
+    practice_launcher.processes[1].returncode = 1
+    assert _only_session(client)["render"]["state"] == "failed"
+    restarted = PracticeJobs(webapp_config.media_dir / "practice", FakeLauncher())
+    status = restarted.status(session_id)
+    assert status["render"]["state"] == "failed"
+    assert "frame 12: corrupt" in status["render"]["error"]
+    assert status["overlay_url"] is None
+
+
 def test_a_failed_render_says_why_in_one_sentence(client, token, practice_launcher):
     session_id = _tracked(client, token, practice_launcher)
     client.post(f"/api/practice/{session_id}/render", json={"mode": "longest"})
