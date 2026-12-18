@@ -561,7 +561,10 @@ class PracticeJobs:
             outcome = self._outcome(session_id, kind)
             # A finished outcome with no job (the record was lost) still counts.
             state = "done" if outcome is not None else ("ready" if kind == "track" else "none")
-            return {"state": state, "progress": None, "error": None, "launches": 0}
+            error = None
+            if state == "done" and kind == "render":
+                state, error = self._render_check(session_id, outcome)
+            return {"state": state, "progress": None, "error": error, "launches": 0}
         alive = self._alive(session_id, kind, job)
         lines = self._log_since_launch(session_id, kind)
         code = self._exit_code(session_id, kind, job)
@@ -581,15 +584,46 @@ class PracticeJobs:
                 error = error or f"The process stopped with exit code {code}."
             else:
                 state = "interrupted"
+        if kind == "render" and not alive:
+            if self._superseded(session_id, float(job.get("started_at") or 0)):
+                # Drawn from (or started on) an earlier tracking of this video:
+                # nothing rendered belongs to the numbers now shown.
+                state, error = "none", None
+            elif state == "done":
+                state, error = self._render_check(session_id, outcome)
         return {
             "state": state,
-            "progress": self._progress(lines) if state != "done" else None,
+            "progress": self._progress(lines) if state not in ("done", "none") else None,
             "error": error,
             "launches": int(job.get("launches", 1)),
             "started_at": job.get("started_at"),
             "options": job.get("options") or {},
             "alive": alive,
         }
+
+    def _superseded(self, session_id: str, since: float) -> bool:
+        """Whether the session was tracked again after `since` (a render's start)."""
+        tracked = self.session_file(session_id)
+        return tracked is not None and tracked.stat().st_mtime > since
+
+    def _render_check(self, session_id: str, manifest: Path | None) -> tuple[str, str | None]:
+        """A finished render's state from its manifest: done, unless it is stale or damaged.
+
+        Read from the files, so a restarted server (which has no exit code)
+        answers as the one that started the render did: an overlay drawn
+        from an earlier tracking is "none" (render it again), and one whose
+        manifest lists decode errors (render_practice.py exits 1 for it)
+        is "failed", never Rendered.
+        """
+        if manifest is None:
+            return "none", None
+        if self._superseded(session_id, manifest.stat().st_mtime):
+            return "none", None
+        errors = (self._overlay_manifest(session_id) or {}).get("decode_errors")
+        if errors:
+            shown = "; ".join(str(e) for e in list(errors)[:3])
+            return "failed", f"The overlay was written but does not decode cleanly: {shown}"
+        return "done", None
 
     def status(self, session_id: str) -> dict | None:
         """Describes one practice session for the laptop.
