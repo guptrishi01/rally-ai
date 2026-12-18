@@ -1006,3 +1006,19 @@ def test_the_real_launcher_runs_the_script_detached(tmp_path, monkeypatch):
         # (which made every ffmpeg child open a visible window).
         assert flags & subprocess.CREATE_NO_WINDOW and flags & subprocess.CREATE_NEW_PROCESS_GROUP
     assert time.time() > 0
+
+
+@pytest.mark.parametrize("raw", ["[1, 2]", '"all"', "3", "null", "{not json"])
+@pytest.mark.parametrize("action", ["track", "resume", "render"])
+def test_a_practice_job_body_that_is_not_an_object_is_a_plain_400(
+    client, token, practice_launcher, raw, action
+):
+    """Not a 500, and not silently read as {} - which started a default job."""
+    _practice(client, token)
+    session_id = _only_session(client)["session_id"]
+    refused = client.post(
+        f"/api/practice/{session_id}/{action}", data=raw, content_type="application/json"
+    )
+    assert refused.status_code == 400
+    assert "JSON object" in refused.get_json()["error"]
+    assert practice_launcher.launches == []

@@ -763,3 +763,15 @@ def test_the_phone_cannot_resume_or_dismiss_its_waiting_job(client, token, launc
         response = getattr(client, method)(path, headers=_auth(token), environ_base=_LAN)
         assert response.status_code == 403
     assert client.get(f"/api/tracking/{STAGED}").get_json()["state"] == "ready"
+
+
+@pytest.mark.parametrize("raw", ["[1, 2]", '"classic"', "3", "null", "{not json"])
+def test_a_start_body_that_is_not_an_object_is_a_plain_400(client, token, launcher, raw):
+    """A list, string, number or broken JSON used to reach `.get` (500)."""
+    _complete(client, token, _video_submission(client, token))
+    refused = client.post(
+        f"/api/tracking/{STAGED}/start", data=raw, content_type="application/json"
+    )
+    assert refused.status_code == 400
+    assert "JSON object" in refused.get_json()["error"]
+    assert launcher.launches == []
