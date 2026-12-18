@@ -866,6 +866,51 @@
       }
     },
     {
+      "name": "practice-notes-load-retry",
+      "viewports": [
+        "desktop"
+      ],
+      "goto": "/",
+      "settle": 800,
+      "actions": [
+        {
+          "eval": "() => { const real = window.fetch; window.__failNotes = true; window.fetch = (input, init) => { const url = String(input && input.url ? input.url : input); if (window.__failNotes && url.endsWith('/api/practice-notes') && !(init && init.method && init.method !== 'GET')) return Promise.reject(new TypeError('Failed to fetch')); return real(input, init) } }"
+        },
+        {
+          "click": "header nav button:nth-child(2)"
+        },
+        {
+          "wait_for": "[data-testid='practice-notes-retry']"
+        },
+        {
+          "eval": "() => { window.__failNotes = false }"
+        },
+        {
+          "click": "[data-testid='practice-notes-retry']"
+        },
+        {
+          "wait_gone": "[data-testid='practice-notes-retry']"
+        },
+        {
+          "wait": 500
+        }
+      ],
+      "assert": {
+        "selector_present": [
+          "[data-testid='practice-notes-section']"
+        ],
+        "selector_absent": [
+          "[data-testid='practice-notes-retry']"
+        ],
+        "text_absent": [
+          "undefined",
+          "NaN",
+          "[object Object]"
+        ],
+        "no_horizontal_scroll": true
+      }
+    },
+    {
       "name": "statistics",
       "goto": "/",
       "settle": 800,
@@ -1272,6 +1317,48 @@
           "Could not load the landscape",
           "undefined",
           "NaN"
+        ],
+        "no_horizontal_scroll": true
+      }
+    },
+    {
+      "name": "shot-map-load-retry",
+      "viewports": [
+        "desktop"
+      ],
+      "goto": "/",
+      "settle": 800,
+      "actions": [
+        {
+          "eval": "() => { const real = window.fetch; window.__failShotMap = true; window.fetch = (input, init) => { const url = String(input && input.url ? input.url : input); if (window.__failShotMap && url.endsWith('/api/shots/embeddings') && !(init && init.method && init.method !== 'GET')) return Promise.reject(new TypeError('Failed to fetch')); return real(input, init) } }"
+        },
+        {
+          "click": "header nav button:nth-child(3)"
+        },
+        {
+          "wait_for": "[data-testid='shot-map-retry']"
+        },
+        {
+          "eval": "() => { window.__failShotMap = false }"
+        },
+        {
+          "click": "[data-testid='shot-map-retry']"
+        },
+        {
+          "wait_gone": "[data-testid='shot-map-retry']"
+        },
+        {
+          "wait": 800
+        }
+      ],
+      "assert": {
+        "selector_absent": [
+          "[data-testid='shot-map-retry']"
+        ],
+        "text_absent": [
+          "undefined",
+          "NaN",
+          "[object Object]"
         ],
         "no_horizontal_scroll": true
       }
