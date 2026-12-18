@@ -69,3 +69,28 @@ def test_nothing_happens_elsewhere_than_windows(monkeypatch):
 def test_the_real_call_is_accepted_on_windows():
     with awake.keep_awake() as held:
         assert held is True
+
+
+def test_a_job_entry_point_runs_wholly_inside_the_hold(calls):
+    seen_inside: list[list[int]] = []
+
+    @awake.awake_while
+    def main(argv=None):
+        """The job."""
+        seen_inside.append(list(calls))
+        return 7
+
+    assert main(["x"]) == 7
+    assert seen_inside == [[awake.ES_CONTINUOUS | awake.ES_SYSTEM_REQUIRED]]
+    assert calls[-1] == awake.ES_CONTINUOUS
+    assert main.__doc__ == "The job."
+
+
+@pytest.mark.parametrize(
+    "script", ["scripts.track_match", "scripts.track_practice", "scripts.render_practice"]
+)
+def test_every_tracking_and_render_job_keeps_the_laptop_awake(script):
+    import importlib
+
+    module = importlib.import_module(script)
+    assert getattr(module.main, "__wrapped_awake__", False) is True
