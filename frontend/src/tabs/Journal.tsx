@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import { AnimatePresence, motion } from 'motion/react'
 import { api, ApiError } from '../api'
 import type { JournalFeedback, MatchStats } from '../types'
@@ -89,8 +89,13 @@ export default function Journal({ initialMatchId, onMatchIdConsumed }: JournalPr
 
   const selected = matches?.find((m) => m.match_id === selectedId) ?? null
 
+  // Reset the form when another match is picked - not when the same match's
+  // row is replaced by a save, which used to wipe "Saved" (and the reflection
+  // just received) the moment it appeared.
+  const formFor = useRef<number | null>(null)
   useEffect(() => {
-    if (!selected) return
+    if (!selected || formFor.current === selected.match_id) return
+    formFor.current = selected.match_id
     setPros(selected.self_assessment.pros ?? '')
     setCons(selected.self_assessment.cons ?? '')
     setNotes(selected.self_assessment.notes ?? '')
