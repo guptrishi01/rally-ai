@@ -3,6 +3,7 @@ import { motion } from 'motion/react'
 import { api } from '../api'
 import type { MatchStats } from '../types'
 import Skeleton from '../components/Skeleton'
+import LoadFailure from '../components/LoadFailure'
 import Reveal from '../components/Reveal'
 import HighlightsPanel from '../components/HighlightsPanel'
 
@@ -114,6 +115,8 @@ function ClipCard({ match, videos, index }: MatchWithVideos & { index: number })
 export default function FilmReview() {
   const [entries, setEntries] = useState<MatchWithVideos[] | null>(null)
   const [missing, setMissing] = useState<MatchWithoutVideo[]>([])
+  const [loadError, setLoadError] = useState<unknown>(null)
+  const [attempt, setAttempt] = useState(0)
 
   useEffect(() => {
     let cancelled = false
@@ -124,7 +127,9 @@ export default function FilmReview() {
       const withVideos = await Promise.all(
         matches.map(async (match) => ({ match, ...(await api.media(match.match_id)) })),
       )
-      withVideos.sort((a, b) => b.match.date.localeCompare(a.match.date))
+      withVideos.sort(
+        (a, b) => b.match.date.localeCompare(a.match.date) || b.match.match_id - a.match.match_id,
+      )
       if (!cancelled) {
         setEntries(
           withVideos
@@ -141,12 +146,26 @@ export default function FilmReview() {
         )
       }
     }
-    load()
+    load().catch((err: unknown) => {
+      if (!cancelled) setLoadError(err)
+    })
     return () => {
       cancelled = true
     }
-  }, [])
+  }, [attempt])
 
+  if (entries === null && loadError !== null) {
+    return (
+      <LoadFailure
+        what="your footage"
+        error={loadError}
+        onRetry={() => {
+          setLoadError(null)
+          setAttempt((n) => n + 1)
+        }}
+      />
+    )
+  }
   if (entries === null) {
     return (
       <div className="grid gap-6 sm:grid-cols-2 lg:grid-cols-3">

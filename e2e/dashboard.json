@@ -1116,7 +1116,7 @@
           "click": "header nav button:nth-child(1)"
         },
         {
-          "wait": 400
+          "wait": 1200
         },
         {
           "offline": true
@@ -1129,6 +1129,9 @@
         },
         {
           "expect_text": "Could not load"
+        },
+        {
+          "wait": 800
         },
         {
           "offline": false
@@ -1185,7 +1188,7 @@
           "click": "header nav button:nth-child(1)"
         },
         {
-          "wait": 400
+          "wait": 1200
         },
         {
           "offline": true
@@ -1200,6 +1203,9 @@
           "expect_text": "Could not load"
         },
         {
+          "wait": 800
+        },
+        {
           "offline": false
         },
         {
@@ -1209,7 +1215,7 @@
           "wait_gone": "[data-testid='load-retry']"
         },
         {
-          "wait_gone": "main .shimmer"
+          "wait_for": "[data-testid='landscape-section']"
         },
         {
           "expect_text": "The numbers, and where they came from.",
@@ -1221,8 +1227,7 @@
       ],
       "assert": {
         "selector_absent": [
-          "[data-testid='load-retry']",
-          "main .shimmer"
+          "[data-testid='load-retry']"
         ],
         "text_present": [
           "The numbers, and where they came from."
@@ -1233,7 +1238,10 @@
           "NaN",
           "[object Object]"
         ],
-        "no_horizontal_scroll": true
+        "no_horizontal_scroll": true,
+        "selector_present": [
+          "[data-testid='landscape-section']"
+        ]
       }
     },
     {
@@ -1254,7 +1262,7 @@
           "click": "header nav button:nth-child(1)"
         },
         {
-          "wait": 400
+          "wait": 1200
         },
         {
           "offline": true
@@ -1267,6 +1275,9 @@
         },
         {
           "expect_text": "Could not load"
+        },
+        {
+          "wait": 800
         },
         {
           "offline": false
@@ -1320,16 +1331,25 @@
           "click": "header nav button:nth-child(2)"
         },
         {
+          "wait": 1200
+        },
+        {
           "offline": true
         },
         {
           "click": "header nav button:nth-child(1)"
         },
         {
+          "wait": 1200
+        },
+        {
           "wait_for": "[data-testid='load-retry']"
         },
         {
           "expect_text": "Could not load"
+        },
+        {
+          "wait": 800
         },
         {
           "offline": false

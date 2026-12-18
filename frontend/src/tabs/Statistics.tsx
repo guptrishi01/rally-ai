@@ -13,6 +13,7 @@ import {
 } from 'recharts'
 import { api } from '../api'
 import type { MatchStats, SetScope } from '../types'
+import LoadFailure from '../components/LoadFailure'
 import Skeleton from '../components/Skeleton'
 import StatTile from '../components/StatTile'
 import Reveal from '../components/Reveal'
@@ -99,15 +100,26 @@ export default function Statistics() {
   const [matches, setMatches] = useState<MatchStats[] | null>(null)
   const [selectedId, setSelectedId] = useState<number | null>(null)
 
+  const [loadError, setLoadError] = useState<unknown>(null)
+  const [attempt, setAttempt] = useState(0)
+
   useEffect(() => {
-    api.matches().then((list) => {
-      const byDateAsc = [...list].sort(
-        (a, b) => a.date.localeCompare(b.date) || a.match_id - b.match_id,
-      )
-      setMatches(byDateAsc)
-      if (byDateAsc.length > 0) setSelectedId(byDateAsc[byDateAsc.length - 1].match_id)
-    })
-  }, [])
+    let live = true
+    api
+      .matches()
+      .then((list) => {
+        if (!live) return
+        const byDateAsc = [...list].sort(
+          (a, b) => a.date.localeCompare(b.date) || a.match_id - b.match_id,
+        )
+        setMatches(byDateAsc)
+        if (byDateAsc.length > 0) setSelectedId(byDateAsc[byDateAsc.length - 1].match_id)
+      })
+      .catch((err: unknown) => live && setLoadError(err))
+    return () => {
+      live = false
+    }
+  }, [attempt])
 
   const trendData = useMemo(
     () =>
@@ -197,6 +209,18 @@ export default function Statistics() {
       ]
     : []
 
+  if (matches === null && loadError !== null) {
+    return (
+      <LoadFailure
+        what="your matches"
+        error={loadError}
+        onRetry={() => {
+          setLoadError(null)
+          setAttempt((n) => n + 1)
+        }}
+      />
+    )
+  }
   if (matches === null) {
     return (
       <div className="space-y-8">

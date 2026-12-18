@@ -4,6 +4,7 @@ import { api, ApiError } from '../api'
 import type { JournalFeedback, MatchStats } from '../types'
 import Panel from '../components/Panel'
 import Skeleton from '../components/Skeleton'
+import LoadFailure from '../components/LoadFailure'
 import StickyNote from '../components/StickyNote'
 import Reveal from '../components/Reveal'
 import Magnetic from '../components/Magnetic'
@@ -59,21 +60,32 @@ export default function Journal({ initialMatchId, onMatchIdConsumed }: JournalPr
   const [coaching, setCoaching] = useState(false)
   const [coachError, setCoachError] = useState<string | null>(null)
 
+  const [loadError, setLoadError] = useState<unknown>(null)
+  const [attempt, setAttempt] = useState(0)
+
   useEffect(() => {
-    api.matches().then((list) => {
-      const byDateDesc = [...list].sort(
-        (a, b) => b.date.localeCompare(a.date) || b.match_id - a.match_id,
-      )
-      setMatches(byDateDesc)
-      if (initialMatchId !== null) {
-        setSelectedId(initialMatchId)
-        onMatchIdConsumed()
-      } else if (byDateDesc.length > 0) {
-        setSelectedId(byDateDesc[0].match_id)
-      }
-    })
+    let live = true
+    api
+      .matches()
+      .then((list) => {
+        if (!live) return
+        const byDateDesc = [...list].sort(
+          (a, b) => b.date.localeCompare(a.date) || b.match_id - a.match_id,
+        )
+        setMatches(byDateDesc)
+        if (initialMatchId !== null) {
+          setSelectedId(initialMatchId)
+          onMatchIdConsumed()
+        } else if (byDateDesc.length > 0) {
+          setSelectedId(byDateDesc[0].match_id)
+        }
+      })
+      .catch((err: unknown) => live && setLoadError(err))
+    return () => {
+      live = false
+    }
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [])
+  }, [attempt])
 
   const selected = matches?.find((m) => m.match_id === selectedId) ?? null
 
@@ -117,6 +129,18 @@ export default function Journal({ initialMatchId, onMatchIdConsumed }: JournalPr
     }
   }
 
+  if (matches === null && loadError !== null) {
+    return (
+      <LoadFailure
+        what="your matches"
+        error={loadError}
+        onRetry={() => {
+          setLoadError(null)
+          setAttempt((n) => n + 1)
+        }}
+      />
+    )
+  }
   if (matches === null) {
     return (
       <div className="grid gap-8 lg:grid-cols-[300px_1fr]">
