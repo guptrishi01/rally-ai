@@ -4199,6 +4199,60 @@
         ],
         "no_horizontal_scroll": true
       }
+    },
+    {
+      "name": "finalize-in-browser",
+      "viewports": [
+        "phone"
+      ],
+      "goto": "/",
+      "settle": 800,
+      "actions": [
+        {
+          "eval": "async () => { const url = '/api/pending/2026-09-07_Riley.json/games'; const send = (action) => fetch(url, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(action) }); for (let i = 0; i < 200; i++) { const view = await (await fetch(url)).json(); const item = view.discrepancies[0]; if (!item) return; if (item.kind === 'set_score' || item.kind === 'extra_games') { const r = await send({ action: 'accept_set', set_number: item.set_number, use: 'counted' }); if (!r.ok) throw new Error(await r.text()); continue } const g = item.details[0]; const lastWon = g.points[g.points.length - 1].point_won; const winner = g.last && item.kind === 'unfinished_game' ? 'none' : lastWon ? 'host' : 'guest'; const r = await send({ action: 'game_won', point: g.first, winner }); if (!r.ok) throw new Error(await r.text()) } throw new Error('games never settled') }"
+        },
+        {
+          "reload": true
+        },
+        {
+          "wait_for": "[data-testid='resume-2026-09-07_Riley.json']"
+        },
+        {
+          "click": "[data-testid='resume-2026-09-07_Riley.json']"
+        },
+        {
+          "wait_for": "button:has-text('Finalize')"
+        },
+        {
+          "click": "button:has-text('Finalize')"
+        },
+        {
+          "expect_text": "is in your career stats."
+        },
+        {
+          "click": "button:has-text('Write the entry')"
+        },
+        {
+          "wait_for": "[data-testid='journal-save']"
+        },
+        {
+          "wait": 800
+        }
+      ],
+      "assert": {
+        "selector_present": [
+          "[data-testid='journal-save']"
+        ],
+        "text_absent": [
+          "Failed to finalize",
+          "already loaded",
+          "undefined",
+          "NaN",
+          "[object Object]"
+        ],
+        "no_horizontal_scroll": true
+      },
+      "note": "Phone only and last: viewports run one after another, so this finalizes Riley after every step that reviews it has run at both widths."
     }
   ]
 }
