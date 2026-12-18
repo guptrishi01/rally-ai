@@ -113,3 +113,42 @@ def test_find_ground_tries_each_source_in_turn(camera):
     assert g.find_ground(size, 1.0).attempts == ()
     marked = g.find_ground(S.SIZE, 1.0, floor_marks=(_marks(TAPE), S.SIZE))
     assert marked.plane.mode == g.MODE_FLOOR_MARKS
+
+
+# --------------------------------------------------------------------------
+# What the positions are in, said the same way by every surface
+# --------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("calibration", "expected"),
+    [
+        (None, "image space"),
+        ({"mode": "none", "plane": None, "attempts": []}, "image space"),
+        ({"mode": "floor_marks", "plane": {"mode": "floor_marks"}},
+         "metres on the floor, from your floor marks"),
+        ({"mode": "court_keypoints", "plane": {"mode": "court_keypoints"}},
+         "metres on the court, from the court keypoints clicked by hand"),
+        ({"mode": "court_auto", "plane": {"mode": "court_auto"}},
+         "metres on the court, from automatic court calibration"),
+        ({"mode": "court_auto", "plane": {"to_floor": []}},
+         "metres on the court, from automatic court calibration"),
+        ({"plane": {"mode": "something new"}}, "metres, from a floor calibration"),
+    ],
+)
+def test_the_positions_statement_names_the_calibration_or_image_space(calibration, expected):
+    from tracking.practice.positions import positions_statement
+
+    assert positions_statement({"calibration": calibration}) == expected
+
+
+def test_the_statement_reads_what_find_ground_records(tmp_path):
+    from tracking.practice.positions import positions_statement
+
+    none = g.find_ground(S.SIZE, 1.0)
+    assert positions_statement({"calibration": none.to_dict()}) == "image space"
+    marks = g.find_ground(
+        S.SIZE, 1.0, (_marks([(-1, 4), (1, 4), (1, 6), (-1, 6)]), None)
+    )
+    assert marks.plane is not None
+    assert positions_statement({"calibration": marks.to_dict()}).startswith("metres on the floor")

@@ -447,6 +447,34 @@ def test_the_overlay_appears_whole_and_its_manifest_last(tmp_path, session, no_f
     assert out.with_suffix(".json").stat().st_mtime_ns >= out.stat().st_mtime_ns
 
 
+@pytest.mark.parametrize(
+    "calibration",
+    [
+        None,
+        {"mode": "none", "plane": None, "attempts": []},
+        {"mode": "court_auto", "plane": {"mode": "court_auto"}, "attempts": []},
+        {"mode": "floor_marks", "plane": {"mode": "floor_marks"}, "attempts": []},
+    ],
+)
+def test_the_manifest_states_positions_as_the_session_card_does(
+    tmp_path, session, no_ffmpeg, calibration
+):
+    from tracking.practice.positions import positions_statement
+    from webapp.practice import session_summary
+
+    session = dict(session, calibration=calibration)
+    manifest = _render(tmp_path, session)
+    assert manifest["positions"] == session_summary(session)["positions"]
+    assert manifest["positions"] == positions_statement(session)
+    said = " ".join(manifest["notes"])
+    assert "drawn on the picture" in said
+    if calibration and calibration["plane"]:
+        assert "Positions are image space" not in said
+        assert manifest["positions"] in said
+    else:
+        assert "image space" in said
+
+
 def test_a_portrait_recording_matches_its_rotated_session(tmp_path, session, no_ffmpeg):
     session["video"].update(width=360, height=640)
     assert po.check_video(session, INFO) == []

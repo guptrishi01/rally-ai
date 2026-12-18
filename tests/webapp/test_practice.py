@@ -473,6 +473,24 @@ def test_a_finished_run_shows_the_sessions_own_numbers_and_never_a_speed(
     assert "speed" not in json.dumps(summary).lower().replace("ball speed: not measured", "")
 
 
+@pytest.mark.parametrize(
+    ("calibration", "expected"),
+    [
+        ({"mode": "none", "plane": None}, "image space"),
+        ({"mode": "floor_marks", "plane": {"mode": "floor_marks"}},
+         "metres on the floor, from your floor marks"),
+        ({"mode": "court_auto", "plane": {"mode": "court_auto"}},
+         "metres on the court, from automatic court calibration"),
+    ],
+)
+def test_the_card_says_what_the_positions_are_in_and_from_what(calibration, expected):
+    """The card and the overlay manifest share one statement
+    (tracking.practice.positions); an automatic court fit is named as such."""
+    summary = session_summary({"stats": {}, "calibration": calibration})
+    assert summary["positions"] == expected
+    assert summary["calibrated"] is (calibration["plane"] is not None)
+
+
 def test_session_summary_drops_any_speed_key():
     summary = session_summary(
         {"stats": {"hits": 1, "hits_per_rally": {}, "speed_ms": 3}, "ball": {"speed": 1}}
