@@ -87,6 +87,30 @@ class EmptyReconstructionError(UnresolvedReviewError):
         self.flags = flags
 
 
+class EmptyTrackedMatchError(UnresolvedReviewError):
+    """Raised when a match tracked from video staged with no points at all.
+
+    The tracker found no point it could read (no court, no rally, the
+    camera turned): an empty result is a failed read of the video, not a
+    match, so no match row is written for it. Seen on a rotated clip that
+    calibrated, found no rally and staged 0 points.
+
+    Attributes:
+        flags: One sentence saying what is wrong and what to do.
+    """
+
+    def __init__(self) -> None:
+        """Initializes the error."""
+        flags = [
+            "The tracker read no points from this video, so there is nothing to load "
+            "(the import notes say why). Check the camera and the clip, then track it again."
+        ]
+        ValueError.__init__(
+            self, "This match has no points and cannot be loaded:\n" + "\n".join(flags)
+        )
+        self.flags = flags
+
+
 def _point_count(record: MatchRecord) -> int:
     """How many points a record holds across all its sets.
 
@@ -153,6 +177,8 @@ def finalize_and_load(
     Raises:
         EmptyReconstructionError: If a Shots reconstruction has no points
             although its export had shot rows (record.source_shot_count).
+        EmptyTrackedMatchError: If a match tracked from video has no
+            points at all.
         UnresolvedReviewError: If any point still has needs_review=True.
         UnresolvedGamesError: If a reconstruction's or tracked match's
             games and sets still have an open discrepancy
@@ -164,6 +190,8 @@ def finalize_and_load(
     """
     if record.source_shot_count and not _point_count(record):
         raise EmptyReconstructionError(record.source_shot_count)
+    if record.tracking and not _point_count(record):
+        raise EmptyTrackedMatchError()
     flags = unresolved_flags(record)
     if flags:
         raise UnresolvedReviewError(flags)

@@ -968,3 +968,15 @@ def test_resume_and_dismiss_answer_only_the_laptop(client, launcher, phone_token
     assert client.get(f"/api/tracking/{STAGED}").status_code == 200
     # The laptop itself still can.
     assert client.post(f"/api/tracking/{STAGED}/resume").status_code == 202
+
+
+def test_finalizing_a_tracked_match_with_no_points_is_refused_plainly(client, import_config):
+    record = _tracked_record("Match_Day.MP4")
+    record.sets = []
+    save_pending(record, import_config.pending_dir)
+    response = client.post(f"/api/pending/{STAGED}/finalize")
+    assert response.status_code == 409
+    assert "tracker read no points" in response.get_json()["error"]
+    assert not import_config.db_path.exists() or "loaded_match_id\": 1" not in (
+        import_config.pending_dir / STAGED
+    ).read_text("utf-8")
