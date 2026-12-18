@@ -1120,3 +1120,17 @@ def test_journal_update_keeps_a_field_it_was_not_sent(client, finalized_match_id
         "Footwork",
         "Very windy",
     )
+
+
+@pytest.mark.parametrize("body", [{"journal_text": 5}, {"journal_text": ["a"]}, ["x"]])
+def test_coach_refuses_a_malformed_request_before_any_call(
+    client, finalized_match_id, monkeypatch, body
+):
+    def no_client():
+        raise AssertionError("no client may be built for a malformed request")
+
+    monkeypatch.setattr("webapp.api.get_anthropic_client", no_client)
+
+    response = client.post(f"/api/matches/{finalized_match_id}/coach", json=body)
+
+    assert response.status_code == 400
