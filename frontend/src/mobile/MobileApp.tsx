@@ -667,16 +667,37 @@ export default function MobileApp() {
     const complete = new Set(serverFiles.filter((f) => f.verified).map((f) => f.slot))
     const matched: UploadJob[] = []
     const unmatched: string[] = []
+    const taken = new Set<File>()
     for (const want of pending.files) {
       if (complete.has(want.slot)) continue
-      const file = picked.find((f) => f.name === want.name && f.size === want.size)
+      let file = picked.find((f) => !taken.has(f) && f.name === want.name && f.size === want.size)
+      if (!file) {
+        // The Photos picker may hand the same video back under another name
+        // on a second pick (a temporary copy's name). A recording's exact
+        // byte count is as good as unique among the files picked, and
+        // nothing is trusted on it alone: every chunk and the whole file
+        // are still checked by SHA-256, so a different file is refused.
+        const sameSize = picked.filter((f) => !taken.has(f) && f.size === want.size)
+        if (sameSize.length === 1) {
+          const [found] = sameSize
+          // Carries the original name, so the saved hash progress (kept
+          // under that name) still applies. No bytes are copied.
+          file = new File([found], want.name, {
+            type: found.type,
+            lastModified: found.lastModified,
+          })
+          taken.add(found)
+        }
+      } else {
+        taken.add(file)
+      }
       if (file) matched.push({ slot: want.slot, file })
       else unmatched.push(want.name)
     }
     if (unmatched.length > 0) {
       setResumeError(
         `Still need the same ${unmatched.length === 1 ? 'file' : 'files'}: ${unmatched.join(', ')}. ` +
-          'Pick the originals - same name, same size.',
+          'Pick the originals - the same size as before.',
       )
       return
     }

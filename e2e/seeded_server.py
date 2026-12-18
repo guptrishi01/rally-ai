@@ -78,6 +78,8 @@ SLOW_STAGING_OPPONENT = "Casey"
 SLOW_STAGING_SECONDS = 15.0
 # The stand-in for a video picked from an iPhone's camera roll.
 IPHONE_CLIP = "IMG_4821_Saturday_singles_full_match_back_fence_recording.MOV"
+PRACTICE_CLIP = "IMG_0007.MOV"
+PRACTICE_CLIP_REPICKED = "trim.4F2A9C1E-77B0-4D1A-9E2B-0C5D7A13F6E2.MOV"
 
 
 class _NoProcess:
@@ -471,6 +473,12 @@ def _phone_fixtures(folder: Path) -> None:
     # a long stem. Drawn from its own generator, so match_clip.mp4 is unchanged.
     camera = random.Random(11)
     (folder / IPHONE_CLIP).write_bytes(bytes(camera.getrandbits(8) for _ in range(300_000)))
+    # A practice video as first picked, and the same bytes under the name the
+    # Photos picker may give it on a second pick after a reload.
+    wall = random.Random(13)
+    practice_bytes = bytes(wall.getrandbits(8) for _ in range(360_000))
+    (folder / PRACTICE_CLIP).write_bytes(practice_bytes)
+    (folder / PRACTICE_CLIP_REPICKED).write_bytes(practice_bytes)
 
 
 def _settle_games(record: MatchRecord) -> None:
