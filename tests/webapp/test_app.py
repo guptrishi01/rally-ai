@@ -1240,3 +1240,21 @@ def test_a_staged_file_whose_match_is_already_in_the_database_is_listed_as_loade
     entry = listed["2026-08-06_Alex.json"]
     assert entry["loaded"] is True
     assert "already in your stats" in entry["note"]
+
+
+@pytest.mark.parametrize(
+    "route, body",
+    [
+        ("games", {"action": "not_played", "point": 1}),
+        ("confirm-point", {"source_point_number": 1, "point_end_type": "ace"}),
+    ],
+)
+def test_a_review_write_to_an_unreadable_staged_file_says_so(client, import_config, route, body):
+    """Not a 400 quoting the JSON parser at the reviewer, as if they sent a bad request."""
+    import_config.pending_dir.mkdir(parents=True, exist_ok=True)
+    (import_config.pending_dir / "broken.json").write_text('{"date": "2026-01-01"', "utf-8")
+
+    response = client.post(f"/api/pending/broken.json/{route}", json=body)
+
+    assert response.status_code == 422
+    assert response.get_json()["error"] == "broken.json could not be read as a staged match."
