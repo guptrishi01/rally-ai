@@ -2289,3 +2289,40 @@ def test_ingest_notes_a_result_the_sets_sheet_contradicts(synthetic_non_pro_xlsx
     )
     notes = load_pending(json_path).import_notes
     assert any("entered as L" in note and "6-4" in note for note in notes)
+
+
+def _loaded_copy(pipeline, json_path):
+    record = load_pending(json_path)
+    record.loaded_match_id = 7
+    save_pending(record, json_path.parent)
+    return json_path.read_bytes()
+
+
+def test_every_review_write_is_refused_once_the_match_is_loaded(synthetic_xlsx, import_config):
+    """SQL holds a loaded match; the staged file must not drift from it."""
+    from swingvision_import.review import ReviewClosedError
+
+    pipeline = SwingVisionImportPipeline(import_config)
+    json_path = pipeline.ingest(synthetic_xlsx, date="2026-08-06", opponent="Alex", result="W")
+    before = _loaded_copy(pipeline, json_path)
+    point = load_pending(json_path).sets[0].points[0]
+
+    with pytest.raises(ReviewClosedError, match="already loaded"):
+        pipeline.confirm_point(
+            json_path,
+            set_number=1,
+            game_number=point.game_number,
+            point_number=point.point_number,
+            point_end_type="unforced_error",
+            point_won=False,
+            net_approach=False,
+        )
+    with pytest.raises(ReviewClosedError):
+        pipeline.decide_games(json_path, {"action": "undo", "decision": 1})
+    with pytest.raises(ReviewClosedError):
+        pipeline.apply_resolutions(json_path)
+    with pytest.raises(ReviewClosedError):
+        pipeline.correct_shots(json_path, 1, [], by="human")
+    with pytest.raises(ReviewClosedError):
+        pipeline._merge_points(json_path, {(1, 1, 1): lambda p: None})
+    assert json_path.read_bytes() == before

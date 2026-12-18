@@ -696,3 +696,43 @@ def test_confirmations_sent_at_once_are_all_kept(server):
     assert pending["points"] == []
     status, body = _json("POST", f"{server}/api/pending/{filename}/finalize")
     assert status == 200, body
+
+
+def test_a_loaded_match_cannot_be_reviewed_again_behind_its_stats(server):
+    """After finalize, SQL holds the match. A later confirmation or games
+    decision would change only the staged file, which the landscape, the
+    placement map and staged exports read - two surfaces would disagree."""
+    sets = build_match()
+    truth = [p for games in sets for g in games for p in g.points]
+    filename = _stage(server, sets)
+    _review_everything(server, filename, truth)
+    status, body = _json("POST", f"{server}/api/pending/{filename}/finalize")
+    assert status == 200, body
+    first = truth[0]
+
+    status, body = _json(
+        "POST",
+        f"{server}/api/pending/{filename}/confirm-point",
+        {
+            "set_number": 1,
+            "game_number": 1,
+            "point_number": 1,
+            "point_end_type": "unforced_error",
+            "point_won": False,
+            "net_approach": False,
+        },
+    )
+    assert status == 409, body
+    assert "already loaded" in body["error"]
+
+    status, games = _json("GET", f"{server}/api/pending/{filename}/games")
+    any_point = games["sets"][0]["games"][0]["first"]
+    status, body = _json(
+        "POST",
+        f"{server}/api/pending/{filename}/games",
+        {"action": "not_played", "point": any_point},
+    )
+    assert status == 409, body
+
+    status, document = _json("GET", f"{server}/api/pending/{filename}/export?format=json")
+    assert document["points"][0]["tracked_player_won"] is first.won
