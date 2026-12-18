@@ -204,3 +204,53 @@ def test_every_chunk_keeps_the_laptop_awake(client, token, awake_calls):
     done = client.post(f"/api/submissions/{submission_id}/complete", headers=_auth(token))
     assert done.status_code == 200, done.get_json()
     assert len(awake_calls) >= before + 2
+
+
+class _Killed(BaseException):
+    """The laptop's process dying mid-request: no except-Exception cleanup runs."""
+
+
+def test_a_laptop_killed_mid_staging_an_export_lets_the_phone_finish(
+    client, token, xlsx_bytes, import_config, webapp_config, monkeypatch
+):
+    created = client.post(
+        "/api/submissions",
+        json={"idempotency_key": "kill-1",
+              "metadata": {"date": "2026-08-06", "opponent": "Alex", "result": "W"}},
+        headers=_auth(token),
+    )
+    submission_id = created.get_json()["submission_id"]
+    video = b"video bytes " * 500
+    for slot, payload in (("set1.xlsx", xlsx_bytes), ("set1.mp4", video)):
+        put = client.put(
+            f"/api/submissions/{submission_id}/files/{slot}",
+            data=payload,
+            headers={
+                **_auth(token),
+                "Content-Range": f"bytes 0-{len(payload) - 1}/{len(payload)}",
+                "X-Chunk-SHA256": hashlib.sha256(payload).hexdigest(),
+            },
+        )
+        assert put.status_code == 200
+        client.post(
+            f"/api/submissions/{submission_id}/files/{slot}/sha256",
+            json={"sha256": hashlib.sha256(payload).hexdigest()},
+            headers=_auth(token),
+        )
+
+    def killed(*args, **kwargs):
+        raise _Killed
+
+    monkeypatch.setattr(SubmissionStore, "mark_staged", killed)
+    with pytest.raises(_Killed):
+        client.post(f"/api/submissions/{submission_id}/complete", headers=_auth(token))
+    monkeypatch.undo()
+    _free(monkeypatch, 900 * _GB)
+
+    from webapp.app import create_app
+
+    restarted = create_app(import_config, webapp_config).test_client()
+    again = restarted.post(f"/api/submissions/{submission_id}/complete", headers=_auth(token))
+
+    assert again.status_code == 200, again.get_json()
+    assert again.get_json()["json_filename"]

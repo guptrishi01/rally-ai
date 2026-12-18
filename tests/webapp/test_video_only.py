@@ -763,3 +763,35 @@ def test_the_phone_cannot_resume_or_dismiss_its_waiting_job(client, token, launc
         response = getattr(client, method)(path, headers=_auth(token), environ_base=_LAN)
         assert response.status_code == 403
     assert client.get(f"/api/tracking/{STAGED}").get_json()["state"] == "ready"
+
+
+class _Killed(BaseException):
+    """The laptop's process dying mid-request: no except-Exception cleanup runs."""
+
+
+def test_a_laptop_killed_mid_complete_lets_the_phone_finish_after_a_restart(
+    client, token, launcher, import_config, webapp_config, monkeypatch
+):
+    """The web app died after the video was registered for tracking but
+    before the submission was marked staged. After a restart the phone asks
+    /complete again; it must end staged and waiting for Start, not refused
+    for ever as 'already waiting'."""
+    from webapp import submissions as submissions_module
+
+    submission_id = _video_submission(client, token)
+
+    def killed(*args, **kwargs):
+        raise _Killed
+
+    monkeypatch.setattr(submissions_module.SubmissionStore, "mark_staged", killed)
+    with pytest.raises(_Killed):
+        _complete(client, token, submission_id)
+    monkeypatch.undo()
+    monkeypatch.setattr(companion, "lan_addresses", lambda: ["192.168.1.23"])
+
+    restarted = create_app(import_config, webapp_config, tracking_launcher=launcher)
+    again = _complete(restarted.test_client(), token, submission_id)
+
+    assert again.status_code == 200, again.get_json()
+    assert again.get_json()["tracking"]["state"] == "ready"
+    assert launcher.launches == []
