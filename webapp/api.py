@@ -57,6 +57,7 @@ from swingvision_import.parse import SwingVisionParser, UnreadableExportError
 from swingvision_import.pipeline import SwingVisionImportPipeline
 from swingvision_import.records import MatchRecord, parse_footage_rally_count
 from swingvision_import.review import (
+    ReviewClosedError,
     ReviewInProgressError,
     find_loaded_pending,
     load_pending,
@@ -752,9 +753,17 @@ def create_api_blueprint(
 
     @api.post("/matches/<int:match_id>/coach")
     def coach(match_id: int):
-        body = request.get_json(force=True, silent=True) or {}
+        body = request.get_json(force=True, silent=True)
+        if body is None:
+            body = {}
+        if not isinstance(body, dict):
+            return jsonify({"error": "The request body must be a JSON object."}), 400
         journal_text = body.get("journal_text", "")
-        force = bool(body.get("force", False))
+        if journal_text is None:
+            journal_text = ""
+        if not isinstance(journal_text, str):
+            return jsonify({"error": "journal_text must be text."}), 400
+        force = body.get("force", False) is True
 
         connection = _connection()
         try:
@@ -2966,6 +2975,8 @@ def create_api_blueprint(
                 point_won=_strict_bool(body, "point_won"),
                 net_approach=_strict_bool(body, "net_approach"),
             )
+        except ReviewClosedError as exc:
+            return jsonify({"error": str(exc)}), 409
         except ValueError as exc:
             # ConfirmationError, a bad field, or an unreadable staged file.
             return jsonify({"error": str(exc)}), 400
@@ -3060,6 +3071,8 @@ def create_api_blueprint(
             return jsonify({"error": "The request body must be a JSON object."}), 400
         try:
             record = pipeline.decide_games(json_path, body)
+        except ReviewClosedError as exc:
+            return jsonify({"error": str(exc)}), 409
         except ValueError as exc:
             # GamesReviewError, or an unreadable staged file.
             return jsonify({"error": str(exc)}), 400
