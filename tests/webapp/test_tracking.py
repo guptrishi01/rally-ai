@@ -980,3 +980,88 @@ def test_finalizing_a_tracked_match_with_no_points_is_refused_plainly(client, im
     assert not import_config.db_path.exists() or "loaded_match_id\": 1" not in (
         import_config.pending_dir / STAGED
     ).read_text("utf-8")
+
+
+# --- a failure Resume cannot fix ---------------------------------------------
+
+_NO_RESUME = (
+    "Tracking again will not help: the court was not found in this video, and another run "
+    "reads the same frames."
+)
+
+
+def _fail_without_resume(import_config, launcher):
+    log = import_config.pending_dir / "tracking_work" / "2026-08-21_Alex.log"
+    with open(log, "a", encoding="utf-8") as handle:
+        handle.write("[calibrating] Calibrating the court.\n")
+        handle.write(_NO_RESUME + "\n")
+        handle.write("error: Court calibration abstained at 1.0s: no lines.\n")
+    launcher.processes[0].returncode = 2
+
+
+@pytest.mark.parametrize("restarted", [False, True])
+def test_a_failure_resume_cannot_fix_says_so_and_is_not_resumed(
+    client, launcher, import_config, webapp_config, restarted
+):
+    """The tracker's own log says when running again changes nothing (no court
+    found, a model file missing). The job then carries that - it is read from
+    the log, so it holds after a server restart, when the exit code is gone -
+    and Resume is refused with what to do instead, starting nothing."""
+    _start(client)
+    _fail_without_resume(import_config, launcher)
+    reader = client
+    if restarted:
+        reader = create_app(import_config, webapp_config, tracking_launcher=launcher).test_client()
+    status = reader.get(f"/api/tracking/{STAGED}").get_json()
+    assert status["state"] == "failed"
+    assert status["error"].startswith("error: Court calibration abstained")
+    assert status["resumable"] is False
+    assert status["resume_advice"] == _NO_RESUME
+    refused = reader.post(f"/api/tracking/{STAGED}/resume")
+    assert refused.status_code == 409
+    assert _NO_RESUME in refused.get_json()["error"]
+    assert len(launcher.launches) == 1
+    # It can still be dismissed.
+    assert reader.delete(f"/api/tracking/{STAGED}").status_code == 200
+
+
+def test_only_a_stopped_job_the_log_does_not_rule_out_is_resumable(
+    client, launcher, import_config
+):
+    _start(client)
+    running = client.get(f"/api/tracking/{STAGED}").get_json()
+    assert running["state"] == "running"
+    assert running["resumable"] is False and running["resume_advice"] is None
+    launcher.processes[0].returncode = 1
+    failed = client.get(f"/api/tracking/{STAGED}").get_json()
+    assert failed["state"] == "failed"
+    assert failed["resumable"] is True and failed["resume_advice"] is None
+    launcher.processes[0].returncode = 0
+    interrupted = client.get(f"/api/tracking/{STAGED}").get_json()
+    assert interrupted["state"] == "interrupted"
+    assert interrupted["resumable"] is True and interrupted["resume_advice"] is None
+
+
+def test_an_earlier_launchs_verdict_is_not_held_against_the_current_one(
+    client, launcher, import_config
+):
+    """A job that failed that way under an older server (which still resumed
+    it) and then died with no message is interrupted, and resumable."""
+    _start(client)
+    _fail_without_resume(import_config, launcher)
+    log = import_config.pending_dir / "tracking_work" / "2026-08-21_Alex.log"
+    with open(log, "a", encoding="utf-8") as handle:
+        handle.write("=== rally-ai: tracking launch 2 ===\n[tracking] chunk 1 of 9\n")
+    launcher.processes[0].returncode = 0
+    status = client.get(f"/api/tracking/{STAGED}").get_json()
+    assert status["state"] == "interrupted"
+    assert status["resumable"] is True and status["resume_advice"] is None
+
+
+def test_the_job_store_and_the_tracker_agree_on_the_no_resume_line():
+    """Restated in webapp/tracking_jobs.py so reading a status never imports
+    the tracker; this holds the two together."""
+    from scripts import track_match
+
+    assert tracking_jobs.NO_RESUME_MARKER == track_match.NO_RESUME_MARKER
+    assert _NO_RESUME.startswith(tracking_jobs.NO_RESUME_MARKER)
