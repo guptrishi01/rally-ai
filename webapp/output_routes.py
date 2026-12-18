@@ -180,17 +180,30 @@ def register_output_routes(
             return jsonify({"error": reason}), 404
         if reason is not None:
             return jsonify({"error": reason}), 409
-        body = request.get_json(force=True, silent=True) or {}
-        selection = str(body.get("selection", "longest"))
+        body = request.get_json(force=True, silent=True)
+        if body is None:
+            body = {}
+        if not isinstance(body, dict):
+            return jsonify({"error": "The request body must be a JSON object."}), 400
+        selection = body.get("selection", "longest")
+        count = body.get("count", 5)
+        points = body.get("points") or []
+        overlay = body.get("overlay", False)
+        if not isinstance(selection, str):
+            return jsonify({"error": "selection must be text."}), 400
+        if not isinstance(count, int) or isinstance(count, bool):
+            return jsonify({"error": "count must be a whole number."}), 400
+        if not isinstance(points, list) or not all(isinstance(p, str) for p in points):
+            return jsonify({"error": "points must be a list of point ids."}), 400
+        if not isinstance(overlay, bool):
+            return jsonify({"error": "overlay must be true or false."}), 400
         try:
-            count = int(body.get("count", 5))
-            picks = [str(p) for p in body.get("points") or []]
+            picks = list(points)
             chosen, notes = highlights.select_points(
                 match_view.build_views(record), selection, count, picks
             )
         except (ValueError, TypeError) as error:
             return jsonify({"error": str(error)}), 400
-        overlay = bool(body.get("overlay", False))
         stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
         out = folder / f"{selection}{'_overlay' if overlay else ''}_{stamp}.mp4"
         key = f"highlights-{match_id}"
