@@ -112,6 +112,106 @@ _INDUCED = {
 }
 
 
+class InducedFailures(dict):
+    """Which request failures the offline and reload actions caused on purpose.
+
+    Also the run's ``state`` dict ("offline", "reloading"), so the actions
+    set it as before. The allowance is by request, not by timing: a request
+    in flight when the network drops, or started while it is down, is the
+    action's doing even when the browser reports its failure after the
+    network is back (WebKit did, 2026-12-18, and the run counted it as the
+    app's). Each such request also excuses one console line for its URL
+    ("Failed to load resource: ..."). Anything matching the wording while
+    the network is off is excused too, as before.
+
+    Args:
+        patterns: The engine's wording, {"offline": [...], "reload": [...]}.
+    """
+
+    def __init__(self, patterns: dict[str, list[str]]):
+        super().__init__(offline=False, reloading=False)
+        self.patterns = patterns
+        self._in_flight: dict[int, object] = {}
+        # Keeps each marked request alive, so its id is never reused.
+        self._affected: dict[int, tuple[str, object]] = {}
+        self._console_allowance: dict[tuple[str, str], int] = {}
+
+    def __setitem__(self, key: str, value: bool) -> None:
+        super().__setitem__(key, value)
+        kind = {"offline": "offline", "reloading": "reload"}.get(key)
+        if kind and value:
+            for request in self._in_flight.values():
+                self._mark(request, kind)
+
+    def _mark(self, request, kind: str) -> None:
+        if id(request) in self._affected:
+            return
+        self._affected[id(request)] = (kind, request)
+        key = (kind, str(request.url))
+        self._console_allowance[key] = self._console_allowance.get(key, 0) + 1
+
+    def request_started(self, request) -> None:
+        """Notes a request; one started while offline or reloading is marked."""
+        self._in_flight[id(request)] = request
+        for key, kind in (("offline", "offline"), ("reloading", "reload")):
+            if self.get(key):
+                self._mark(request, kind)
+
+    def request_ended(self, request) -> None:
+        """Notes a request that finished (its failure, if any, is reported apart)."""
+        self._in_flight.pop(id(request), None)
+
+    def _worded(self, kind: str, text: str) -> bool:
+        return any(pattern in text for pattern in self.patterns[kind])
+
+    def request_excused(self, request, failure: str) -> bool:
+        """Whether a failed request was caused by an offline/reload action."""
+        self.request_ended(request)
+        kind, _ = self._affected.get(id(request), (None, None))
+        if kind and self._worded(kind, failure):
+            return True
+        return (self.get("offline") and self._worded("offline", failure)) or bool(
+            self.get("reloading") and self._worded("reload", failure)
+        )
+
+    def console_excused(self, text: str, url: str | None) -> bool:
+        """Whether a console error is the browser reporting such a failure."""
+        if (self.get("offline") and self._worded("offline", text)) or (
+            self.get("reloading") and self._worded("reload", text)
+        ):
+            return True
+        for kind in ("offline", "reload"):
+            key = (kind, str(url))
+            if url and self._console_allowance.get(key, 0) > 0 and self._worded(kind, text):
+                self._console_allowance[key] -= 1
+                return True
+        return False
+
+
+def network_result(viewport: str, failed_requests: list[str]) -> dict:
+    """The run's "network" row for one viewport, reported every time.
+
+    Added only when something had failed, it made a run's step count differ
+    between two runs of one build (33 against 32) - which reads like a
+    skipped step. Always present, it is ok when nothing failed.
+
+    Args:
+        viewport: The viewport's name.
+        failed_requests: The unexcused failed requests, as text.
+
+    Returns:
+        The result row.
+    """
+    return {
+        "step": "network",
+        "viewport": viewport,
+        "ok": not failed_requests,
+        "problems": [f"request failed: {r}" for r in failed_requests],
+        "console_errors": [],
+        "screenshot": None,
+    }
+
+
 def _seed_path(path: str, seed_dir: str | None) -> str:
     """A step's file path, moved to another seed folder if one is in use.
 
@@ -546,22 +646,23 @@ def run(
 
             # Set by the offline/reload actions: the failures they cause on
             # purpose are the test, not a finding.
-            state = {"offline": False, "reloading": False}
+            state = InducedFailures(induced_patterns)
+            page.on("request", state.request_started)
+            page.on("requestfinished", state.request_ended)
 
-            def induced(text: str, state=state) -> bool:
-                return (
-                    state["offline"]
-                    and any(pattern in text for pattern in induced_patterns["offline"])
-                ) or (
-                    state["reloading"]
-                    and any(pattern in text for pattern in induced_patterns["reload"])
-                )
+            def _location_url(message) -> str | None:
+                try:
+                    return (message.location or {}).get("url") or None
+                except Exception:  # noqa: BLE001 - an engine without a location
+                    return None
 
             console_errors: list[str] = []
             page.on(
                 "console",
                 lambda m: console_errors.append(f"console.{m.type}: {m.text}")
-                if m.type == "error" and not _ignorable(m.text) and not induced(m.text)
+                if m.type == "error"
+                and not _ignorable(m.text)
+                and not state.console_excused(m.text, _location_url(m))
                 else None,
             )
             page.on("pageerror", lambda e: console_errors.append(f"pageerror: {e}"))
@@ -569,7 +670,7 @@ def run(
             page.on(
                 "requestfailed",
                 lambda r: failed_requests.append(f"{r.method} {r.url} ({r.failure})")
-                if not _ignorable(r.url) and not induced(str(r.failure or ""))
+                if not _ignorable(r.url) and not state.request_excused(r, str(r.failure or ""))
                 else None,
             )
 
@@ -630,17 +731,7 @@ def run(
                     }
                 )
 
-            if failed_requests:
-                results.append(
-                    {
-                        "step": "network",
-                        "viewport": viewport["name"],
-                        "ok": False,
-                        "problems": [f"request failed: {r}" for r in failed_requests],
-                        "console_errors": [],
-                        "screenshot": None,
-                    }
-                )
+            results.append(network_result(viewport["name"], failed_requests))
             context.close()
         browser.close()
         if proxy:
