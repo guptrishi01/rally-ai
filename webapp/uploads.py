@@ -164,6 +164,31 @@ def pair_uploads(
     return UploadPairing(parts=parts, unpaired_videos=unpaired, notes=notes)
 
 
+def upload_filename(name: str | None, fallback: str = "upload") -> str:
+    """An uploaded file's name made safe for disk, keeping its extension.
+
+    werkzeug's secure_filename drops every non-ASCII character, so a name
+    whose stem is all non-ASCII ("練習.mov") came out as "mov": no
+    extension, so Film Review (which lists videos by extension) did not
+    show the video, and an export was not recognisably an .xlsx. Such a
+    file is named ``<fallback>.<extension>`` instead. A name with nothing
+    usable and no extension is still "" (the caller's own rule applies).
+
+    Args:
+        name: The filename the browser sent.
+        fallback: The stem to use when sanitizing loses the extension.
+
+    Returns:
+        A name secure_filename leaves unchanged, or "".
+    """
+    cleaned = secure_filename(name or "")
+    suffix = Path(name or "").suffix
+    extension = re.sub(r"[^A-Za-z0-9]", "", suffix[1:])
+    if extension and not cleaned.lower().endswith(f".{extension.lower()}"):
+        return secure_filename(f"{fallback}.{extension}")
+    return cleaned
+
+
 def match_slug(date: str, opponent: str) -> str:
     """Builds the same filesystem-safe match identifier the savers below use.
 
@@ -199,7 +224,7 @@ def save_uploaded_xlsx(
         Path to the saved file, safe to pass to SwingVisionParser.parse.
     """
     uploads_dir.mkdir(parents=True, exist_ok=True)
-    filename = secure_filename(file.filename or "") or "match.xlsx"
+    filename = upload_filename(file.filename, fallback="export") or "match.xlsx"
     dest = uploads_dir / f"{match_slug(date, opponent)}_{filename}"
     file.save(dest)
     return dest
@@ -240,7 +265,7 @@ def save_uploaded_videos(
     for file in files:
         if not file or not file.filename:
             continue
-        filename = secure_filename(file.filename)
+        filename = upload_filename(file.filename, fallback="video")
         if not filename:
             continue
         match_dir.mkdir(parents=True, exist_ok=True)

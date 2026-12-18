@@ -120,6 +120,7 @@ from .uploads import (
     save_paired_videos,
     save_uploaded_videos,
     save_uploaded_xlsx,
+    upload_filename,
 )
 
 logger = logging.getLogger(__name__)
@@ -1042,7 +1043,7 @@ def create_api_blueprint(
         # and that must be refused rather than reset every confirmation.
         slug = match_slug(date, opponent)
         upload_names = [
-            f"{slug}_{secure_filename(part.xlsx.filename or '') or 'match.xlsx'}"
+            f"{slug}_{upload_filename(part.xlsx.filename, fallback='export') or 'match.xlsx'}"
             for part in pairing.parts
         ]
         probe = MatchRecord(
@@ -1206,7 +1207,7 @@ def create_api_blueprint(
                 refused: it is a distinct match under the next suffixed
                 staged name.
         """
-        filename = secure_filename(videos[0].filename)
+        filename = upload_filename(videos[0].filename, fallback="video")
         if not filename:
             raise _TrackRefused(400, "That video's filename has nothing usable in it.")
 
