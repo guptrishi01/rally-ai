@@ -1003,6 +1003,71 @@
       }
     },
     {
+      "name": "landscape-retry",
+      "viewports": [
+        "desktop"
+      ],
+      "goto": "/",
+      "settle": 800,
+      "actions": [
+        {
+          "click": "header nav button:nth-child(3)"
+        },
+        {
+          "wait_for": "[data-testid='landscape-section'] h2"
+        },
+        {
+          "click": "[data-testid='landscape-section'] h2"
+        },
+        {
+          "wait_for": "[data-testid='landscape-readout']"
+        },
+        {
+          "offline": true
+        },
+        {
+          "click": "[data-testid='landscape-side-serve']"
+        },
+        {
+          "wait_for": "[data-testid='landscape-retry']"
+        },
+        {
+          "expect_text": "Could not load the landscape"
+        },
+        {
+          "offline": false
+        },
+        {
+          "click": "[data-testid='landscape-retry']"
+        },
+        {
+          "wait_gone": "[data-testid='landscape-retry']"
+        },
+        {
+          "wait_gone": "[data-testid='landscape-updating']"
+        },
+        {
+          "wait": 400
+        }
+      ],
+      "assert": {
+        "selector_present": [
+          "[data-testid='landscape-readout']",
+          "[data-testid='landscape-side-all']"
+        ],
+        "selector_absent": [
+          "[data-testid='landscape-retry']",
+          "[data-testid='landscape-updating']"
+        ],
+        "text_absent": [
+          "Could not load the landscape",
+          "undefined",
+          "NaN"
+        ],
+        "no_horizontal_scroll": true
+      }
+    },
+    {
       "name": "film",
       "goto": "/",
       "settle": 800,
