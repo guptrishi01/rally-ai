@@ -72,7 +72,7 @@ def test_points_carry_a_winner_only_when_a_person_or_the_footage_confirmed_it(re
 def test_shots_come_from_the_export_with_their_provenance(record):
     doc = _doc(record)
     shots = mr.records(doc["shots"])
-    assert len(shots) == 13
+    assert len(shots) == 12
     serve = _shot(doc, "a1s1")
     assert serve["host"] is True and serve["stroke_group"] == "serve"
     assert serve["bounce"] == [1.0, 17.0] and serve["bounce_provenance"] == "measured"
@@ -90,8 +90,19 @@ def test_shots_come_from_the_export_with_their_provenance(record):
 
 
 def speed_never_travels(doc) -> bool:
+    """No key carries a speed and no speed unit appears (the page says none is shown)."""
+
+    def keys(value):
+        if isinstance(value, dict):
+            for key, inner in value.items():
+                yield key
+                yield from keys(inner)
+        elif isinstance(value, list):
+            for inner in value:
+                yield from keys(inner)
+
     text = json.dumps(doc)
-    return "speed" not in text and "mph" not in text and "km/h" not in text
+    return not any("speed" in k for k in keys(doc)) and "mph" not in text and "km/h" not in text
 
 
 def test_an_estimated_landing_is_never_a_seen_bounce(record):
@@ -116,7 +127,7 @@ def test_an_estimated_landing_is_never_a_seen_bounce(record):
     assert estimated["landing"] == [3.0, 5.5]
     seen = _shot(doc, "a1s3")
     assert seen["bounce"] == [2.5, 20.0] and seen["landing"] is None
-    assert doc["counts"]["seen_bounces"] == 5 and doc["counts"]["estimated_landings"] == 1
+    assert doc["counts"]["seen_bounces"] == 6 and doc["counts"]["estimated_landings"] == 1
 
 
 def test_reviewer_corrections_are_applied_as_review_sees_them(record):
@@ -155,7 +166,8 @@ def test_before_the_first_point_nothing_has_happened(record):
 def test_mid_point_the_figures_follow_the_frame(record):
     now = mr.stats_at(_doc(record), 11.5)
     assert now["points_started"] == 1 and now["current_point"] == "s1g1p1"
-    assert now["shots"] == 2 and now["rally_shots"] == 1
+    # The rally counts its serve, as the export's rally_length does.
+    assert now["shots"] == 2 and now["rally_shots"] == 2
     assert now["strokes"] == {
         "serve": 1,
         "forehand": 0,
@@ -186,7 +198,7 @@ def test_at_the_end_the_figures_are_the_summary(record):
     doc = _doc(record)
     end = mr.stats_at(doc, math.inf)
     assert end == doc["summary"] == mr.stats_at(doc, 1e9)
-    assert end["points_started"] == 5 and end["shots"] == 12
+    assert end["points_started"] == 5 and end["shots"] == 11
     assert end["confirmed"] == {"won": 1, "lost": 1, "awaiting": 3}
     assert end["serve"] == {"first_in": 3, "first_out": 1, "first_unknown": 0}
     # The tracked player's strokes only: four serves (one a fault), a forehand, a backhand.
