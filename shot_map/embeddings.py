@@ -28,7 +28,7 @@ from pathlib import Path
 
 import numpy as np
 
-from swingvision_import import reconstruct, sources
+from swingvision_import import games_review, reconstruct, sources
 from swingvision_import.config import ImportConfig
 from swingvision_import.parse import SwingVisionParser
 from swingvision_import.raw import RawShotRow
@@ -274,11 +274,14 @@ def build_shot_embeddings(
             if not host_name:
                 continue
 
+            # A point the reviewer marked not played is not part of the match.
+            set_aside = games_review.not_played_points(record)
             point_meta = {
                 point.source_point_number: (point.point_won, point.is_serving)
                 for set_record in record.sets
                 for point in set_record.points
                 if point.source_point_number is not None
+                and point.source_point_number not in set_aside
             }
 
             for point_number, shots in shots_by_point.items():
