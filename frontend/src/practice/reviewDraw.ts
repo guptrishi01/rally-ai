@@ -75,8 +75,9 @@ function drawSkeleton(
   ctx.save()
   ctx.lineCap = 'round'
   for (const pass of [0, 1]) {
-    ctx.lineWidth = pass === 0 ? 5 : 2.5
-    ctx.strokeStyle = pass === 0 ? 'rgba(11,21,51,0.55)' : BODY
+    // A dark, wide halo: pale limbs vanish against a white shirt without it.
+    ctx.lineWidth = pass === 0 ? 6.5 : 2.5
+    ctx.strokeStyle = pass === 0 ? 'rgba(11,21,51,0.88)' : BODY
     ctx.setLineDash(interpolated ? [10, 4] : [])
     ctx.beginPath()
     for (const [a, b] of limbs) {
@@ -94,6 +95,10 @@ function drawSkeleton(
   for (const joint of skeleton.joints) {
     if (!joint) continue
     const [x, y] = at(joint)
+    ctx.beginPath()
+    ctx.arc(x, y, 4.6, 0, Math.PI * 2)
+    ctx.fillStyle = 'rgba(11,21,51,0.88)'
+    ctx.fill()
     ctx.beginPath()
     ctx.arc(x, y, 3.2, 0, Math.PI * 2)
     if (interpolated) {
