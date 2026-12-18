@@ -314,6 +314,8 @@ export default function PointLandscape() {
   const [loadedKey, setLoadedKey] = useState<string | null>(null)
   const requestKey = `${side}|${match ?? ''}|${provisional}`
   const [error, setError] = useState<string | null>(null)
+  // Bumped by "Try again": a failed request is asked for again, unchanged.
+  const [attempt, setAttempt] = useState(0)
   const [hovered, setHovered] = useState<number | null>(null)
   const [cell, setCell] = useState<{ i: number; j: number } | null>(null)
   const [spinning, setSpinning] = useState(true)
@@ -334,12 +336,24 @@ export default function PointLandscape() {
     return () => {
       live = false
     }
-  }, [side, match, provisional])
+  }, [side, match, provisional, attempt])
 
-  if (error) {
-    return <p className="panel-sunk p-6 text-[14px] text-[var(--color-dim)]">{error}</p>
+  function retry() {
+    setError(null)
+    setAttempt((n) => n + 1)
   }
-  if (data === null) return <Skeleton className="h-[460px]" />
+
+  // Said with a way out: before, an error replaced the whole landscape
+  // (controls included) until the tab was left and opened again.
+  const failure = error && (
+    <div className="panel-sunk mt-4 flex flex-wrap items-center gap-4 p-5 text-[14px]" role="alert">
+      <span className="text-[var(--color-dim)]">{error}</span>
+      <button type="button" className="btn" onClick={retry} data-testid="landscape-retry">
+        Try again
+      </button>
+    </div>
+  )
+  if (data === null) return failure || <Skeleton className="h-[460px]" />
 
   const c = data.counts
   const matchLabel = (key: string) => data.matches.find((m) => m.key === key)?.label ?? key
@@ -424,7 +438,8 @@ export default function PointLandscape() {
         </div>
       </div>
 
-      {stale && (
+      {failure}
+      {stale && !error && (
         <p className="eyebrow mt-4" role="status" data-testid="landscape-updating">
           Updating…
         </p>
