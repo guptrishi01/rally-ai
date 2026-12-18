@@ -1134,3 +1134,41 @@ def test_coach_refuses_a_malformed_request_before_any_call(
     response = client.post(f"/api/matches/{finalized_match_id}/coach", json=body)
 
     assert response.status_code == 400
+
+
+def _mark_loaded(import_config, name="2026-08-06_Alex.json"):
+    from swingvision_import.review import save_pending
+
+    record = load_pending(import_config.pending_dir / name)
+    record.loaded_match_id = 9
+    save_pending(record, import_config.pending_dir)
+
+
+def test_suggest_on_a_loaded_match_is_a_409_not_a_crash(
+    client, xlsx_bytes, import_config, monkeypatch
+):
+    _upload(client, xlsx_bytes)
+    _mark_loaded(import_config)
+    monkeypatch.setattr("webapp.api.get_anthropic_client", lambda: object())
+
+    response = client.post("/api/pending/2026-08-06_Alex.json/suggest")
+
+    assert response.status_code == 409
+    assert "already loaded" in response.get_json()["error"]
+
+
+def test_footage_check_on_a_loaded_match_is_refused_before_a_job_starts(
+    client, xlsx_bytes, import_config, monkeypatch
+):
+    _upload(client, xlsx_bytes)
+    _mark_loaded(import_config)
+
+    def no_client():
+        raise AssertionError("no footage client for a closed review")
+
+    monkeypatch.setattr("webapp.api.get_footage_client", no_client)
+
+    response = client.post("/api/pending/2026-08-06_Alex.json/footage", json={})
+
+    assert response.status_code == 409
+    assert "already loaded" in response.get_json()["error"]
