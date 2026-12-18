@@ -78,7 +78,7 @@ function PaperTooltip({
 }) {
   if (!active || !payload || payload.length === 0) return null
   return (
-    <div className="panel px-3.5 py-2.5 shadow-sm">
+    <div className="panel px-3.5 py-2.5 shadow-sm" data-testid="trend-tooltip">
       {label !== undefined && <p className="eyebrow num">{label}</p>}
       <div className="mt-1.5 space-y-1">
         {payload.map((entry, i) => (

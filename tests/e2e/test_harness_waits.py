@@ -82,3 +82,39 @@ def test_the_landscape_steps_wait_for_their_data_not_a_fixed_delay():
         actions = step["actions"]
         assert any("wait_for" in a or "expect_text" in a for a in actions), step["name"]
         assert not any(a.get("wait", 0) > 2500 for a in actions), step["name"]
+
+
+class _Box:
+    def bounding_box(self):
+        return {"x": 100.0, "y": 50.0, "width": 200.0, "height": 40.0}
+
+    def scroll_into_view_if_needed(self, **kwargs):
+        pass
+
+
+class _Mouse:
+    def __init__(self, calls):
+        self.calls = calls
+
+    def move(self, x, y):
+        self.calls.append(("move", x, y))
+
+
+class HoverPage(FakePage):
+    def __init__(self):
+        super().__init__()
+        self.mouse = _Mouse(self.calls)
+
+    def wait_for_selector(self, selector, **kwargs):
+        self.calls.append(("wait_for_selector", selector, kwargs))
+        return _Box()
+
+
+def test_hover_moves_the_real_mouse_to_a_point_inside_the_element():
+    """Charts react to the pointer, not to a synthetic DOM event."""
+    page = HoverPage()
+
+    problems = harness._apply_actions(page, [{"hover": ".chart", "at": [0.25, 0.5]}])
+
+    assert problems == []
+    assert ("move", 150.0, 70.0) in page.calls

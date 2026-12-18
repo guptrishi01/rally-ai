@@ -1413,6 +1413,39 @@
       }
     },
     {
+      "name": "statistics-same-day-tooltip",
+      "viewports": [
+        "desktop"
+      ],
+      "goto": "/",
+      "settle": 800,
+      "actions": [
+        {
+          "eval": "() => { const real = window.fetch; window.fetch = async (input, init) => { const url = String(input && input.url ? input.url : input); const r = await real(input, init); if (!url.endsWith('/api/matches')) return r; const rows = await r.json(); for (const m of rows) m.date = '2026-08-21'; return new Response(JSON.stringify(rows), { status: 200, headers: { 'Content-Type': 'application/json' } }) } }"
+        },
+        {
+          "click": "header nav button:nth-child(3)"
+        },
+        {
+          "wait_for": ".recharts-wrapper"
+        },
+        {
+          "wait": 1500
+        },
+        {
+          "eval": "async () => { const w = document.querySelector('.recharts-wrapper'); if (!w) throw new Error('no trend chart'); const b = w.getBoundingClientRect(); for (const fx of [0.15, 0.85]) { w.dispatchEvent(new MouseEvent('mousemove', { bubbles: true, clientX: b.left + b.width * fx, clientY: b.top + b.height / 2 })); await new Promise((r) => setTimeout(r, 300)); const t = document.querySelector(\"[data-testid='trend-tooltip']\"); if (!t) throw new Error('no tooltip at ' + fx); if (!/vs\\. (Alex|Jordan)/.test(t.innerText)) throw new Error('tooltip does not name the match: ' + t.innerText) } }"
+        }
+      ],
+      "assert": {
+        "text_absent": [
+          "undefined",
+          "NaN",
+          "[object Object]"
+        ],
+        "no_horizontal_scroll": true
+      }
+    },
+    {
       "name": "film",
       "goto": "/",
       "settle": 800,
