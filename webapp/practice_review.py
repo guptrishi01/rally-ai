@@ -425,7 +425,9 @@ def register_practice_review_routes(
             path = jobs.video_path(session_id)
         except PracticeError as error:
             return jsonify({"error": str(error)}), 404
-        return send_file(path, conditional=True, max_age=0)
+        # Absolute: send_file reads a relative path against this package,
+        # not the working directory a relative --data-dir was given from.
+        return send_file(Path(path).resolve(), conditional=True, max_age=0)
 
     @api.post("/practice/<session_id>/review/skeleton")
     @laptop_only

@@ -167,6 +167,24 @@ def test_the_video_is_served_with_range_requests(client, folder):
     assert tail.status_code == 206 and tail.data == VIDEO[10000:]
 
 
+def test_the_video_is_served_from_a_relative_media_folder(
+    import_config, webapp_config, folder, monkeypatch
+):
+    # e2e_check starts the WebKit server with a relative --seed-dir; Flask's
+    # send_file reads a relative path against the app's package, not the cwd.
+    from dataclasses import replace
+
+    monkeypatch.chdir(webapp_config.media_dir.parent)
+    relative = replace(webapp_config, media_dir=Path(webapp_config.media_dir.name))
+    app = create_app(
+        import_config, relative, tracking_launcher=FakeLauncher(), practice_launcher=FakeLauncher()
+    )
+    response = app.test_client().get(
+        f"/api/practice/{SID}/review/video", headers={"Range": "bytes=0-9"}
+    )
+    assert response.status_code == 206 and response.data == VIDEO[:10]
+
+
 def test_a_missing_video_is_a_404(client, folder):
     (folder / "wall.mp4").unlink()
     assert client.get(f"/api/practice/{SID}/review/video").status_code == 404
