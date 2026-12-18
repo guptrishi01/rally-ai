@@ -444,6 +444,33 @@ def test_the_subprocess_launcher_runs_the_cli_detached(tmp_path, monkeypatch):
     assert SubprocessLauncher().is_alive(os.getpid())
 
 
+@pytest.mark.skipif(os.name != "nt", reason="Windows console flags")
+@pytest.mark.parametrize("which", ["match", "practice"])
+def test_a_launched_job_and_its_ffmpeg_children_open_no_console_window(
+    tmp_path, monkeypatch, which
+):
+    """Measured on a real web-launched run: a DETACHED_PROCESS tracker has no
+    console, so every ffmpeg it starts got a new, visible terminal window
+    (closing one kills the decode). CREATE_NO_WINDOW gives the job a hidden
+    console its children share; a new process group keeps the server's Ctrl+C
+    away from it, so it still outlives the server."""
+    from webapp.practice import ScriptLauncher
+
+    seen = {}
+
+    def fake_popen(command, **options):
+        seen["options"] = options
+        return FakeProcess(1)
+
+    monkeypatch.setattr(subprocess, "Popen", fake_popen)
+    launcher = SubprocessLauncher() if which == "match" else ScriptLauncher()
+    launcher.launch(["v.mp4"], tmp_path / "x.log")
+    flags = seen["options"]["creationflags"]
+    assert flags & subprocess.CREATE_NO_WINDOW
+    assert flags & subprocess.CREATE_NEW_PROCESS_GROUP
+    assert not flags & subprocess.DETACHED_PROCESS
+
+
 def test_the_tracker_runs_with_quiet_threads_unless_told_otherwise(tmp_path, monkeypatch):
     seen = {}
 
