@@ -85,7 +85,26 @@ export default function FootagePanel({
     }
   }
 
-  if (!status) return null
+  if (!status) {
+    // A failed first read is said (with a retry), not hidden: the panel
+    // vanishing looked like "no footage check for this match".
+    return error ? (
+      <div className="panel-sunk mt-5 flex flex-wrap items-center gap-4 p-5 text-[14px]" role="alert">
+        <span className="text-[var(--color-dim)]">{error}</span>
+        <button
+          type="button"
+          className="btn"
+          data-testid="footage-status-retry"
+          onClick={() => {
+            setError(null)
+            void load()
+          }}
+        >
+          Try again
+        </button>
+      </div>
+    ) : null
+  }
 
   const job = status.job
   const progress = job?.progress
