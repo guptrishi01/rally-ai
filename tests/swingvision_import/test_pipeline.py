@@ -1851,7 +1851,8 @@ def test_both_readings_are_stored_with_their_winner_and_evidence(
             assert check["winner"] in ("tracked", "opponent")
             assert check["second_reading"]["evidence"] == "stills"
             assert check["second_reading"]["winner"] == "unclear"
-            assert check["second_reading"]["point_won"] is False
+            # Unclear is not a loss: no winner is stored for it.
+            assert check["second_reading"]["point_won"] is None
 
 
 def test_a_single_reading_records_no_evidence_label(
@@ -2249,3 +2250,33 @@ def test_a_rallies_only_run_does_not_search_again_for_a_point_it_could_not_find(
     )
 
     assert summary.checked == 0 and client.calls == 0
+
+
+def test_an_unclear_reading_stores_no_winner_not_a_loss(
+    timed_xlsx, import_config, tmp_path, monkeypatch
+):
+    pipeline = SwingVisionImportPipeline(import_config)
+    json_path = _stage_timed(pipeline, timed_xlsx)
+    monkeypatch.setattr(footage, "ffmpeg_exe", lambda: "ffmpeg")
+    monkeypatch.setattr(footage, "probe_duration", lambda *a, **k: 10_000.0)
+
+    pipeline.verify_footage(
+        _StubFootageClient([{"winner": "unclear", "point_end_type": "unclear"}] * 5),
+        json_path,
+        [tmp_path / "video.mp4"],
+        frame_source=_no_frames,
+    )
+
+    for set_record in load_pending(json_path).sets:
+        for point in set_record.points:
+            assert point.footage_check["winner"] == "unclear"
+            assert point.footage_check["point_won"] is None
+
+
+def test_not_in_footage_stores_no_winner_from_the_sheet():
+    from swingvision_import.records import PointRecord
+
+    point = PointRecord(1, 1, True, True, "winner")
+    SwingVisionImportPipeline._apply_not_in_footage(point, "absent")
+
+    assert point.footage_check["point_won"] is None
