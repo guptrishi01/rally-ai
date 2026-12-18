@@ -2080,6 +2080,9 @@ class TrackerPipeline:
         notes = self._notes(run, chunks, tracked, stitched, advice)
         notes.extend(drift_stage.drift_notes(looks, span))
         notes.extend(no_point_notes(len(playing), len(stitched.events.hits)))
+        notes.extend(no_play_notes(run.video.name, len(playing), len(stitched.events.hits)))
+        info = run.source.info
+        upright = orientation_notes(run.video.name, info.width, info.height, len(playing))
         if audio is None:
             # Silent otherwise: the robustness bench's muted clip staged with
             # no word that the sound the hit timing leans on was missing.
@@ -2093,7 +2096,7 @@ class TrackerPipeline:
         score = score_notes(setup.score, score, tracked.review.structure)
         # What could not be determined comes straight after the headline.
         record.import_notes = (
-            notes[:1] + score + list(ends.notes) + notes[1:] + reconstruction_notes
+            notes[:1] + upright + score + list(ends.notes) + notes[1:] + reconstruction_notes
         )
         record.pending_name = name
         path = review.save_pending(record, self.import_config.pending_dir)
@@ -2473,6 +2476,62 @@ def no_point_notes(points: int, hits: int) -> list[str]:
         f"No point was found although {hits} hit(s) were: every serve was missed, so the play "
         "was set aside as warm-up and ball tracking could not be checked. If this stretch is "
         "match play, the footage is too hard for the tracker here - check it by eye."
+    ]
+
+
+def no_play_notes(video: str, points: int, hits: int) -> list[str]:
+    """Says so when a run found no hit and no point at all.
+
+    `no_point_notes` covers hits with no point among them; with no hit
+    either, a run staged an empty match and finished without a word about
+    it (seen on a synthetic upright clip whose calibration was accepted).
+
+    Args:
+        video: The video's file name.
+        points: Serve attempts kept as play.
+        hits: Hits found in the run.
+
+    Returns:
+        One note, or none.
+    """
+    if points or hits:
+        return []
+    return [
+        f"Nothing in {video} was read as play: no hit and no point was found, so this staged "
+        "match is empty. Check by eye that the recording shows a match - the whole court from "
+        "behind the middle of a baseline, phone on its side (landscape), the ball visible - "
+        "and that the right stretch of it was tracked. If it does, the footage is too hard for "
+        "the tracker; record again after a camera check."
+    ]
+
+
+def orientation_notes(video: str, width: int, height: int, points: int) -> list[str]:
+    """Says so when the recording is upright (taller than wide).
+
+    Nothing is refused or re-judged here: court detection and calibration
+    are as they were. The tracker was built and measured on landscape
+    recordings only, and it accepted a calibration on a synthetic upright
+    clip that then gave no point - so an upright run is named, with what
+    to do, rather than left to look like any other.
+
+    Args:
+        video: The video's file name.
+        width: Frame width as displayed (after the container's rotation).
+        height: Frame height as displayed.
+        points: Serve attempts kept as play.
+
+    Returns:
+        One note for an upright recording, else none.
+    """
+    if height <= width:
+        return []
+    found = "" if points else " No point was found in it."
+    return [
+        f"{video} is upright (portrait, {width}x{height}).{found} The tracker was built and "
+        "checked only on recordings with the phone on its side: upright, the court's width "
+        "does not fit across the picture, so the calibration and everything placed with it "
+        "are unproven here - treat what was found with more doubt than usual. Record in "
+        "landscape, from behind the middle of a baseline."
     ]
 
 
