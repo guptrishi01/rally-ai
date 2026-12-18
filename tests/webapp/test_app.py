@@ -1038,3 +1038,38 @@ def test_an_unreadable_part_of_a_multi_part_upload_is_named_as_uploaded(
         "set2.xlsx isn't a SwingVision .xlsx export: "
     )
     _assert_nothing_left(webapp_config, import_config)
+
+
+def test_report_shows_no_tips_cached_for_another_match_with_the_same_id(
+    client, finalized_match_id, monkeypatch, tmp_path
+):
+    """Ids restart with a fresh database; a cached report from the old one
+    must not appear on the new match's report as if it were about it."""
+    from ai.config import AICoachConfig
+    from ai.records import CoachingItem, CoachingReport, SupportingStat
+
+    reports = tmp_path / "ai_reports"
+    reports.mkdir()
+    monkeypatch.setattr("webapp.app.AICoachConfig", lambda: AICoachConfig(reports_dir=reports))
+    stale = CoachingReport(
+        match_id=finalized_match_id,
+        generated_at="2026-11-01T00:00:00+00:00",
+        model="m",
+        strategy=[
+            CoachingItem(
+                "strategy",
+                "ZZ stale observation",
+                "ZZ stale tip",
+                SupportingStat("FS%", 12.5),
+                "high",
+            )
+        ],
+    )
+    (reports / f"{finalized_match_id}.json").write_text(
+        json.dumps(stale.to_dict()), encoding="utf-8"
+    )
+
+    response = client.get(f"/report/{finalized_match_id}")
+
+    assert response.status_code == 200
+    assert b"ZZ stale" not in response.data

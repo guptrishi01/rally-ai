@@ -136,3 +136,92 @@ def test_generate_degrades_cleanly_when_no_pending_json_matches(tmp_path):
 
     assert report.match_id == match_id
     assert all("avg_rally_length" not in call["system"] for call in client.messages.calls)
+
+
+def _another_database_with_match_one(tmp_path: Path) -> sqlite3.Connection:
+    """A fresh database whose match 1 is a different match (ids restart)."""
+    folder = tmp_path / "fresh"
+    folder.mkdir()
+    connection = sqlite3.connect(folder / "test.db")
+    connection.executescript(_SCHEMA_PATH.read_text(encoding="utf-8"))
+    record = MatchRecord(
+        date="2027-01-09",
+        opponent="Jordan",
+        result="L",
+        sets=[
+            SetRecord(
+                set_number=1,
+                games_won=0,
+                games_lost=1,
+                points=[PointRecord(1, 1, True, False, "double_fault")],
+            )
+        ],
+    )
+    finalize_and_load(connection, record)
+    return connection
+
+
+def test_a_cached_report_for_another_match_with_the_same_id_is_not_reused(tmp_path):
+    """A reset database restarts match ids: tips for the old match 1 must not
+    be served as the new match 1's, citing figures it never had."""
+    connection, match_id = _seed_match(tmp_path)
+    client = FakeAnthropicClient()
+    pipeline = AICoachPipeline(config=AICoachConfig(reports_dir=tmp_path / "reports"))
+    pipeline.generate(connection, client, match_id)
+    calls = len(client.messages.calls)
+
+    fresh = _another_database_with_match_one(tmp_path)
+    pipeline.generate(fresh, client, match_id)
+
+    assert len(client.messages.calls) == calls + 3
+
+
+def test_cached_report_returns_only_a_report_made_from_these_stats(tmp_path):
+    from ai.pipeline import cached_report
+    from stats.queries import match_stats
+
+    connection, match_id = _seed_match(tmp_path)
+    reports = tmp_path / "reports"
+    pipeline = AICoachPipeline(config=AICoachConfig(reports_dir=reports))
+    made = pipeline.generate(connection, FakeAnthropicClient(), match_id)
+    fresh = _another_database_with_match_one(tmp_path)
+
+    assert cached_report(reports, match_stats(connection, match_id)) == made
+    assert cached_report(reports, match_stats(fresh, match_id)) is None
+    assert cached_report(tmp_path / "nowhere", match_stats(connection, match_id)) is None
+    (reports / f"{match_id}.json").write_text("{not json", encoding="utf-8")
+    assert cached_report(reports, match_stats(connection, match_id)) is None
+
+
+def test_a_report_cached_before_fingerprints_is_not_trusted(tmp_path):
+    import json
+
+    from ai.pipeline import cached_report
+    from stats.queries import match_stats
+
+    connection, match_id = _seed_match(tmp_path)
+    reports = tmp_path / "reports"
+    AICoachPipeline(config=AICoachConfig(reports_dir=reports)).generate(
+        connection, FakeAnthropicClient(), match_id
+    )
+    path = reports / f"{match_id}.json"
+    legacy = json.loads(path.read_text(encoding="utf-8"))
+    legacy.pop("stats_fingerprint")
+    path.write_text(json.dumps(legacy), encoding="utf-8")
+
+    assert cached_report(reports, match_stats(connection, match_id)) is None
+
+
+def test_editing_the_journal_keeps_the_cached_report(tmp_path):
+    from stats.queries import update_journal_fields
+
+    connection, match_id = _seed_match(tmp_path)
+    client = FakeAnthropicClient()
+    pipeline = AICoachPipeline(config=AICoachConfig(reports_dir=tmp_path / "reports"))
+    pipeline.generate(connection, client, match_id)
+    calls = len(client.messages.calls)
+    update_journal_fields(connection, match_id, pros="new", cons=None, notes=None)
+
+    pipeline.generate(connection, client, match_id)
+
+    assert len(client.messages.calls) == calls
