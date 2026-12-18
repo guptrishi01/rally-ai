@@ -139,12 +139,17 @@ def test_check_footage_rally_count_reports_the_coverage_ceiling():
 
 
 def test_check_footage_rally_count_flags_more_rallies_than_points():
-    """Every rally is a point, so this cannot be the export format - the
-    import is short, or the count includes non-match rallies."""
+    """More rallies counted than points found: the note states the two
+    counts and the difference, and names no cause - recording gaps and a
+    warm-up were both asserted here once, and neither was established."""
     (note,) = check_footage_rally_count(_sets_with_points(10), 14)
 
-    assert "14 rallies" in note and "only 10 points" in note
-    assert "at least 4 point(s) are missing" in note
+    assert "14 rallies" in note and "10 points" in note
+    assert "4 more rallies than points" in note
+    assert "has not been established" in note
+    lowered = note.lower()
+    for cause in ("likely", "gap", "warm-up", "warm up", "missing", "because", "dropout"):
+        assert cause not in lowered
 
 
 def test_check_footage_rally_count_reports_an_exact_match():
