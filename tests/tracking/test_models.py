@@ -813,8 +813,8 @@ def test_a_torch_thread_cap_below_one_is_refused(monkeypatch):
     ("backend", "says", "never"),
     [
         ("ultralytics", "download it again", None),
-        ("onnxruntime", "copy the pinned", "download"),
-        ("torch", "copy the pinned", "download"),
+        ("onnxruntime", "copy the pinned", "download it again"),
+        ("torch", "copy the pinned", "download it again"),
     ],
 )
 def test_a_checksum_mismatch_gives_advice_that_can_work(tmp_path, backend, says, never):
