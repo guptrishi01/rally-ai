@@ -584,7 +584,7 @@ and it is **opt-in**; classic stays the default (results below).
 ### Running it
 
 ```
-pip install onnxruntime        # not in requirements.txt: v2 has not earned it yet
+pip install -r requirements.lock --extra-index-url https://download.pytorch.org/whl/cpu   # onnxruntime is pinned there
 python scripts/track_match.py match.mp4 ... --ball-detector learned --ball-model ball-heatmap-v2
 python scripts/track_match.py match.mp4 ... --ball-detector hybrid  --ball-model ball-heatmap-v2
 ```

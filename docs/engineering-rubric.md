@@ -230,7 +230,10 @@ changes a stored result is off by default behind a config dataclass field or a f
   direct and transitive, each `name==version`, generated in a fresh virtual environment by
   `python -m pip install -r requirements-dev.txt` (torch from the CPU index, as the comment in
   `requirements.txt` says) then `python -m pip freeze --exclude-editable > requirements.lock`.
-  Installing for work and for the gates uses `python -m pip install -r requirements.lock`.
+  Installing for work and for the gates uses
+  `python -m pip install -r requirements.lock --extra-index-url https://download.pytorch.org/whl/cpu`
+  (the lock names torch's CPU build, `+cpu`, which is only on PyTorch's index), then
+  `python -m playwright install chromium webkit` for the behaviour suites.
 - **Adding or upgrading one.** Its own branch and its own change (class H, owner's approval):
   edit the `==` line, regenerate `requirements.lock` as above, quote the lock diff in the
   evidence block, run G1-G6 in full on that environment. Never bundled with feature work.
@@ -369,11 +372,26 @@ Not done yet. In this order:
   disabled in `.oxlintrc.json` or inline) and the `lint` script gains `--deny-warnings`. This
   lands together with P0, so G6 is green from the first merge and no gate is exempted. G6 is
   never relaxed to "no new findings"; disabling a rule needs the owner's approval.
-- **P2 - First exact Python pin set** (`chore/pin-python-deps`). Turn every `>=` in
-  `requirements.txt` and `requirements-dev.txt` into `==` at the versions installed today, create
-  `requirements.lock` (6.8), reinstall from it and run G1-G6 in full. Until P2 merges, the pin
-  check (S18) is N/A for changes that do not touch requirements files, and no other change may
-  edit them.
+- **P2 - First exact Python pin set** (branch `night/pins`, 2026-12-18; not merged). Done:
+  every `>=` in `requirements.txt` and `requirements-dev.txt` is now `==` at the version
+  installed on 2026-12-18 in the environment the project runs in (Python 3.13.5, Windows 11
+  x86_64); `werkzeug` (imported by `webapp/`), `playwright` (behaviour suites), `psutil`
+  (`scripts/robustness_bench.py`) and `packaging` (the pin test) were already installed and
+  imported but unlisted, and are now listed at their installed versions. `requirements.lock`
+  holds the 71 packages those files pull in, walked from each installed package's declared
+  requirements (not a `pip freeze` of the machine, and not a fresh venv: the night's rule was
+  no installs). `tests/test_requirements_pinned.py` fails on any unpinned or range line, a
+  direct requirement missing from the lock, or a lock version that does not meet the `==`.
+  `pip install --dry-run -r requirements.lock` changes nothing. **Still to do before S18 stops
+  being N/A:** the owner's merge, then reinstall from the lock in a fresh venv (6.8) and run
+  G1-G6 in full there; until then no other change may edit the requirements files.
+  **Adding or upgrading a dependency from now on:** its own branch (class H, owner's approval);
+  edit or add the `name==version` line in `requirements.txt` (runtime) or
+  `requirements-dev.txt` (tests, lint, behaviour suites, measurement scripts) with a comment
+  saying what uses it; reinstall into a fresh venv from the requirement files (torch from the
+  CPU index) and regenerate `requirements.lock` from it, keeping its header (Python version,
+  platform, date, install line); quote the lock diff in the evidence block; the pin test and the
+  6.8 review check must pass; run G1-G6 in full on that environment.
 
 ## Audit log
 

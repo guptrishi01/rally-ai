@@ -82,7 +82,9 @@ rallyai/
 ├── CLAUDE.md
 ├── .gitignore
 ├── .env.example                 # Template for ANTHROPIC_API_KEY (.env itself is gitignored)
-├── requirements.txt / requirements-dev.txt
+├── requirements.txt / requirements-dev.txt  # direct dependencies, exact `==` pins
+├── requirements.lock            # every package installed, exact; install with
+│                                # pip install -r requirements.lock --extra-index-url https://download.pytorch.org/whl/cpu
 ├── pyproject.toml               # pytest, coverage, ruff config
 ├── logging_config.py            # configure_logging() - called once by each entry point
 ├── data/
