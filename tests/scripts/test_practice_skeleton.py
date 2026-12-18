@@ -86,9 +86,8 @@ def test_refusals_exit_two_with_one_line(tmp_path, files, fakes, monkeypatch, ca
     elif problem == "inside_repo":
         out = Path(practice_skeleton.__file__).resolve().parents[1] / "skeleton.npz"
     elif problem == "wrong_video":
-        monkeypatch.setattr(
-            media, "probe", lambda path, runner=None: dataclasses.replace(INFO, width=1920, height=1080)
-        )
+        wrong = dataclasses.replace(INFO, width=1920, height=1080)
+        monkeypatch.setattr(media, "probe", lambda path, runner=None: wrong)
     elif problem == "no_model":
 
         def missing():
