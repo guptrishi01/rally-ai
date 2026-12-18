@@ -259,6 +259,20 @@ class SetView:
         )
 
     @property
+    def known_games(self) -> int:
+        """How many of its games have a known winner (or were decided)."""
+        return sum(game.winner is not None for game in self.games)
+
+    @property
+    def unreviewed_points(self) -> int:
+        """Its points whose winner is still a guess: flagged, or no winner."""
+        return sum(
+            point.needs_review or point.point_won is None
+            for game in self.games
+            for point in game.points
+        )
+
+    @property
     def tally(self) -> tuple[int, int]:
         """The set row that will be stored: the target if accepted as such."""
         if self.accepted == "score" and self.target is not None:
@@ -1041,10 +1055,18 @@ def summary_notes(record: MatchRecord) -> list[str]:
         ) + ")"
         if len(played) < len(current.sets):
             expected = f" ({named} has {len(target['sets'])})"
+    known = sum(s.known_games for s in played)
+    total = sum(len(s.games) for s in played)
+    # A tally from guessed winners is not a score: say so beside it.
+    basis = (
+        " from unreviewed point winners -"
+        if any(s.unreviewed_points for s in played)
+        else ""
+    )
     notes = [
         f"Games come from changes of server: {len(games)} game(s) in {len(played)} "
-        f"set(s){expected}, {mixed} served by both players. Set tallies, counting only the "
-        "games whose points finish them with the winners as reconstructed (unreviewed): "
+        f"set(s){expected}, {mixed} served by both players. Set tallies so far,{basis} "
+        f"{known} of {total} games have a known finish: "
         + ", ".join(f"{s.counted[0]}-{s.counted[1]}" for s in played)
         + score
         + ". The \"Games & sets\" step in review must be cleared before finalize."
@@ -1165,6 +1187,8 @@ def payload(record: MatchRecord, shots_by_point: dict | None = None) -> dict:
                 "set_number": one.set_number,
                 "target": None if one.target is None else list(one.target),
                 "counted": list(one.counted),
+                "known_games": one.known_games,
+                "unreviewed_points": one.unreviewed_points,
                 "tally": list(one.tally),
                 "accepted": one.accepted,
                 "games": [

@@ -524,8 +524,41 @@
           "[data-testid='games-counted-note-1']"
         ],
         "text_present": [
+          "1 of 6 games have a known finish"
+        ],
+        "text_absent": [
           "from unreviewed point winners",
-          "games have a known finish"
+          "undefined",
+          "NaN",
+          "[object Object]"
+        ],
+        "no_horizontal_scroll": true
+      }
+    },
+    {
+      "name": "review-games-tally-unreviewed",
+      "viewports": [
+        "desktop"
+      ],
+      "goto": "/",
+      "settle": 1200,
+      "actions": [
+        {
+          "eval": "() => { const real = window.fetch; window.fetch = async (input, init) => { const url = String(input && input.url ? input.url : input); const r = await real(input, init); if (!url.endsWith('/games') || (init && init.method && init.method !== 'GET')) return r; const body = await r.json(); for (const s of body.sets) s.unreviewed_points = 5; return new Response(JSON.stringify(body), { status: r.status, headers: { 'Content-Type': 'application/json' } }) } }"
+        },
+        {
+          "click": "[data-testid='resume-2026-09-07_Riley.json']"
+        },
+        {
+          "wait_for": "[data-testid='games-counted-note-1']"
+        },
+        {
+          "wait": 500
+        }
+      ],
+      "assert": {
+        "text_present": [
+          "from unreviewed point winners - 1 of 6 games have a known finish"
         ],
         "text_absent": [
           "undefined",

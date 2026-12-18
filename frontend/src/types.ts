@@ -526,6 +526,10 @@ export interface GamesSet {
   set_number: number
   target: [number, number] | null
   counted: [number, number]
+  /** Games with a known winner; `counted` adds up only these. */
+  known_games: number
+  /** Points whose winner is still a guess (flagged or none). */
+  unreviewed_points: number
   tally: [number, number]
   accepted: 'score' | 'counted' | null
   games: {
