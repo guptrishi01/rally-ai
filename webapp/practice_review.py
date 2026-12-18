@@ -34,7 +34,9 @@ import logging
 import math
 import os
 import re
+import threading
 import time
+from collections import OrderedDict
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -44,7 +46,7 @@ from flask import Blueprint, Response, jsonify, request, send_file
 from outputs import practice_review as review
 
 from .companion import laptop_only
-from .practice import ITEM_NAME, PracticeError, PracticeJobs
+from .practice import _SESSION_ID, ITEM_NAME, PracticeError, PracticeJobs
 
 logger = logging.getLogger(__name__)
 
@@ -91,7 +93,14 @@ class SkeletonJobs:
     other_work: Callable[[], str | None] = lambda: None
     clock: Callable[[], float] = time.time
     _processes: dict = field(default_factory=dict, init=False, repr=False)
-    _documents: dict = field(default_factory=dict, init=False, repr=False)
+    # Least recently used first; at most `cache_size` sessions, each kept as
+    # (file key, (session, pose, marks, problem), built document).
+    _documents: OrderedDict = field(default_factory=OrderedDict, init=False, repr=False)
+    _own_lock: threading.RLock = field(default_factory=threading.RLock, init=False, repr=False)
+
+    cache_size = 2
+    """Sessions kept parsed and built: an hour's session is ~11 MB of JSON, far
+    more as objects, so only the one being reviewed (and the one before) stay."""
 
     # --- paths ------------------------------------------------------------
 
@@ -152,14 +161,16 @@ class SkeletonJobs:
             raise ReviewConflict("The tracked session could not be read (not a session).")
         return data
 
-    def _stamp(self, path: Path) -> float | None:
+    def _stamp(self, path: Path) -> tuple[int, int] | None:
+        """A file's (modification time, size), None when it is not there."""
         try:
-            return path.stat().st_mtime_ns
+            found = path.stat()
         except OSError:
             return None
+        return found.st_mtime_ns, found.st_size
 
-    def _parts(self, session_id: str) -> tuple[dict, review.PoseTrack | None, object, str | None]:
-        """The session, its skeleton, its wall marks (and any problem reading them)."""
+    def _entry(self, session_id: str) -> tuple:
+        """The cached (key, parts, document) for a session, read and built when changed."""
         session_path = self.session_path(session_id)
         folder = self.folder(session_id)
         key = (
@@ -170,7 +181,34 @@ class SkeletonJobs:
         )
         cached = self._documents.get(session_id)
         if cached is not None and cached[0] == key:
-            return cached[1]
+            self._documents.move_to_end(session_id)
+            return cached
+        parts = self._read_parts(session_path, folder)
+        session, pose, marks, problem = parts
+        doc = review.review_document(
+            session,
+            video_url=f"/api/practice/{session_id}/review/video",
+            pose=pose,
+            wall_marks=marks,
+        )
+        if problem:
+            doc["wall"]["marks_problem"] = problem
+        doc["session_id"] = session_id
+        entry = (key, parts, doc)
+        self._documents[session_id] = entry
+        self._documents.move_to_end(session_id)
+        while len(self._documents) > self.cache_size:
+            self._documents.popitem(last=False)
+        return entry
+
+    def _parts(self, session_id: str) -> tuple[dict, review.PoseTrack | None, object, str | None]:
+        """The session, its skeleton, its wall marks (and any problem reading them)."""
+        return self._entry(session_id)[1]
+
+    def _read_parts(
+        self, session_path: Path, folder: Path
+    ) -> tuple[dict, review.PoseTrack | None, object, str | None]:
+        """Reads the session, its skeleton and its wall marks from disk."""
         session = self._load(session_path)
         pose = None
         if (folder / SKELETON_NAME).is_file():
@@ -184,9 +222,7 @@ class SkeletonJobs:
                 marks = json.loads((folder / WALL_MARKS_NAME).read_text(encoding="utf-8"))
             except (OSError, ValueError) as error:
                 problem = f"Wall marks could not be read ({error})."
-        parts = (session, pose, marks, problem)
-        self._documents[session_id] = (key, parts)
-        return parts
+        return session, pose, marks, problem
 
     def document(self, session_id: str) -> dict:
         """The review document with the skeleton job's state.
@@ -195,18 +231,9 @@ class SkeletonJobs:
             PracticeError: For an unknown session.
             ReviewConflict: For an untracked or unreadable one.
         """
-        session, pose, marks, problem = self._parts(session_id)
-        doc = review.review_document(
-            session,
-            video_url=f"/api/practice/{session_id}/review/video",
-            pose=pose,
-            wall_marks=marks,
-        )
-        if problem:
-            doc["wall"]["marks_problem"] = problem
-        doc["session_id"] = session_id
-        doc["skeleton_job"] = self.status(session_id)
-        return doc
+        doc = self._entry(session_id)[2]
+        # A shallow copy: the cached document is shared and never changed.
+        return {**doc, "skeleton_job": self.status(session_id)}
 
     def window(self, session_id: str, start: float, end: float) -> dict:
         """The ball and skeleton for a stretch (`practice_review.track_window`)."""
@@ -306,6 +333,10 @@ class SkeletonJobs:
         if not root.is_dir():
             return None
         for folder in sorted(root.iterdir()):
+            # Session folders only: anything else (a `.removing-<id>` left
+            # mid-delete, a stray file) is not a session and is skipped.
+            if not (folder.is_dir() and _SESSION_ID.match(folder.name)):
+                continue
             job_file = folder / REVIEW_FOLDER / JOB_NAME
             if not job_file.is_file():
                 continue
@@ -337,6 +368,16 @@ class SkeletonJobs:
                 "This session was tracked before per-frame tracks were kept, so no skeleton can "
                 "be drawn. Track again."
             )
+        # Check and launch under one lock - the practice store's own, which
+        # practice and match tracking take for the same check - so two
+        # starts cannot both see "nothing running" and both launch.
+        with getattr(self.practice, "_changing", self._own_lock):
+            return self._launch(session_id, session_path, video, scope, pose_hz)
+
+    def _launch(
+        self, session_id: str, session_path: Path, video: Path, scope: str, pose_hz: float
+    ) -> dict:
+        """Refuses while any heavy job runs, else launches (the caller holds the lock)."""
         for sentence in (self.busy(), self.practice.busy(), self.other_work()):
             if sentence:
                 raise ReviewConflict(sentence)

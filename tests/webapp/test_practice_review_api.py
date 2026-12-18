@@ -22,7 +22,12 @@ from tests.outputs.practice_fixtures import build_session as fixture_session
 from webapp import companion
 from webapp.app import create_app
 from webapp.practice import PracticeJobs
-from webapp.practice_review import SKELETON_SCRIPT, SkeletonJobs, register_practice_review_routes
+from webapp.practice_review import (
+    SKELETON_SCRIPT,
+    ReviewConflict,
+    SkeletonJobs,
+    register_practice_review_routes,
+)
 
 _LAN = {"REMOTE_ADDR": "192.168.1.50"}
 SID = "2026-12-18_wall_0123abcd"
@@ -351,3 +356,128 @@ def test_a_damaged_wall_marks_file_is_reported_in_the_document(client, folder):
     doc = _review(client).get_json()
     assert doc["wall"]["space"] == "image"
     assert "could not be read" in doc["wall"]["marks_problem"]
+
+
+# --- critic round 2: X20 stray folders, X21 the start race, X22 the cache ---------------
+
+
+SID2 = "2026-12-18_wall_0123abce"
+SID3 = "2026-12-18_wall_0123abcf"
+
+
+def _copies(folder: Path, *ids: str) -> None:
+    import shutil
+
+    for other in ids:
+        shutil.copytree(folder, folder.parent / other)
+
+
+def _store(webapp_config, launcher) -> PracticeJobs:
+    return PracticeJobs(webapp_config.media_dir / "practice", launcher)
+
+
+def test_a_stray_folder_in_the_practice_root_is_not_a_session(webapp_config, folder, launcher):
+    # The tracking branch can leave `.removing-<id>` behind while it deletes a session.
+    practice = _store(webapp_config, launcher)
+    stray = practice.root / f".removing-{SID}" / "review"
+    stray.mkdir(parents=True)
+    (stray / "skeleton-job.json").write_text(json.dumps({"pid": 1, "started_at": 0}), "utf-8")
+    (practice.root / "notes.txt").write_text("not a folder", "utf-8")
+    jobs = SkeletonJobs(practice)
+    assert jobs.busy() is None
+    # ...so asking whether other work runs (as match tracking does) never raises.
+    from flask import Blueprint
+
+    tracking = SimpleNamespace(other_work=lambda: None)
+    register_practice_review_routes(Blueprint("y", __name__), practice, tracking)
+    assert tracking.other_work() is None
+
+
+class _SlowLauncher(FakeLauncher):
+    """Launches slowly, recording whether the practice store's lock was held meanwhile."""
+
+    def __init__(self):
+        super().__init__()
+        self.practice = None
+        self.lock_free_during_launch: list[bool] = []
+
+    def launch(self, argv, log_path):
+        import threading
+        import time
+
+        seen: list[bool] = []
+        probe = threading.Thread(target=lambda: seen.append(self._try(self.practice._changing)))
+        probe.start()
+        probe.join()
+        self.lock_free_during_launch.extend(seen)
+        time.sleep(0.2)
+        return super().launch(argv, log_path)
+
+    @staticmethod
+    def _try(lock) -> bool:
+        if lock.acquire(blocking=False):
+            lock.release()
+            return True
+        return False
+
+
+def test_starting_holds_the_store_lock_so_two_starts_cannot_both_launch(webapp_config, folder):
+    import threading
+
+    _copies(folder, SID2)
+    launcher = _SlowLauncher()
+    practice = _store(webapp_config, launcher)
+    launcher.practice = practice
+    jobs = SkeletonJobs(practice)
+    outcomes: list[str] = []
+
+    def start(session_id):
+        try:
+            jobs.start(session_id, "rallies", 15)
+            outcomes.append("started")
+        except ReviewConflict:
+            outcomes.append("refused")
+
+    threads = [threading.Thread(target=start, args=(s,)) for s in (SID, SID2)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join()
+    assert sorted(outcomes) == ["refused", "started"]
+    assert len(launcher.launches) == 1
+    # The shared lock (practice and match tracking take it too) was held throughout.
+    assert launcher.lock_free_during_launch == [False]
+
+
+def test_without_a_shared_lock_starting_uses_its_own(webapp_config, folder, launcher):
+    practice = _store(webapp_config, launcher)
+    del practice._changing
+    jobs = SkeletonJobs(practice)
+    assert jobs.start(SID, "rallies", 15)["state"] == "running"
+    assert len(launcher.launches) == 1
+
+
+def test_the_document_cache_is_bounded_and_rebuilt_only_on_change(
+    webapp_config, folder, launcher, monkeypatch
+):
+    _copies(folder, SID2, SID3)
+    jobs = SkeletonJobs(_store(webapp_config, launcher))
+    built = []
+    real = pr.review_document
+    monkeypatch.setattr(pr, "review_document", lambda *a, **k: built.append(1) or real(*a, **k))
+    first = jobs.document(SID)
+    again = jobs.document(SID)
+    assert len(built) == 1 and again == first
+    jobs.document(SID2)
+    jobs.document(SID3)
+    assert len(jobs._documents) <= SkeletonJobs.cache_size == 2
+    # A changed session file is read again (its size and time are in the key).
+    session_file = next((folder / "session").iterdir())
+    session_file.write_text(session_file.read_text("utf-8") + "\n", "utf-8")
+    before = len(built)
+    jobs.document(SID)
+    assert len(built) == before + 1
+    # The skeleton job's state is never cached.
+    assert jobs.document(SID)["skeleton_job"]["state"] == "none"
+    jobs.start(SID, "rallies", 15)
+    assert jobs.document(SID)["skeleton_job"]["state"] == "running"
