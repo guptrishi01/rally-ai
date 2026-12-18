@@ -3021,6 +3021,10 @@ def create_api_blueprint(
         body = request.get_json(force=True, silent=True)
         if not isinstance(body, dict):
             return jsonify({"error": "The request body must be a JSON object."}), 400
+        # An unreadable file is the file's fault, not the request's.
+        _, failure = _load(json_path)
+        if failure:
+            return failure
         try:
             point_end_type = body.get("point_end_type")
             if not isinstance(point_end_type, str):
@@ -3037,7 +3041,7 @@ def create_api_blueprint(
         except ReviewClosedError as exc:
             return jsonify({"error": str(exc)}), 409
         except ValueError as exc:
-            # ConfirmationError, a bad field, or an unreadable staged file.
+            # ConfirmationError or a bad field (the file was readable above).
             return jsonify({"error": str(exc)}), 400
 
         return jsonify(
@@ -3128,12 +3132,15 @@ def create_api_blueprint(
         body = request.get_json(force=True, silent=True)
         if not isinstance(body, dict):
             return jsonify({"error": "The request body must be a JSON object."}), 400
+        _, failure = _load(json_path)
+        if failure:
+            return failure
         try:
             record = pipeline.decide_games(json_path, body)
         except ReviewClosedError as exc:
             return jsonify({"error": str(exc)}), 409
         except ValueError as exc:
-            # GamesReviewError, or an unreadable staged file.
+            # GamesReviewError (the file was readable above).
             return jsonify({"error": str(exc)}), 400
         return jsonify(_games_response(record))
 
