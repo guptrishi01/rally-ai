@@ -216,7 +216,8 @@ def test_a_report_cached_before_fingerprints_is_kept_and_marked(tmp_path):
     pipeline = AICoachPipeline(config=AICoachConfig(reports_dir=reports))
     assert pipeline.generate(connection, client, match_id).made_from_earlier_stats is True
     assert client.messages.calls == []
-    assert pipeline.generate(connection, client, match_id, force=True).made_from_earlier_stats is False
+    fresh = pipeline.generate(connection, client, match_id, force=True)
+    assert fresh.made_from_earlier_stats is False
     assert client.messages.calls
 
 
