@@ -833,8 +833,10 @@ def main(argv: list[str] | None = None) -> int:
         models.ModelError,
     ) as error:
         # ModelError covers missing or mismatched weights (WeightsMissingError,
-        # WeightsChecksumError): something the user fixes, not a crash.
-        parser.exit(2, f"error: {error}\n")
+        # WeightsChecksumError): something the user fixes, not a crash. Lines
+        # already printed (a fallback, say) go out first, so a log reads in order.
+        sys.stdout.flush()
+        parser.exit(2,f"error: {error}\n")
     timing = getattr(used[-1], "last_timing", None) if used else None
     if timing:
         # Per-stage totals; chunk_NNNN_timing.json and timing_summary.json in the work

@@ -115,6 +115,43 @@ def test_a_problem_the_user_can_fix_exits_with_its_message(video, tmp_path, monk
     assert "error: Re-aim the camera." in capsys.readouterr().err
 
 
+def test_lines_printed_before_an_error_exit_reach_the_log_before_it(
+    video, tmp_path, monkeypatch
+):
+    """A job's stdout and stderr go to one log. stdout is block-buffered there,
+    so a fallback line printed before a weights error landed after it."""
+    import io
+    import sys
+
+    order: list[str] = []
+
+    class Buffered(io.StringIO):
+        def flush(self):
+            if self.getvalue():
+                order.append(self.getvalue())
+                self.seek(0)
+                self.truncate()
+
+    class Direct(io.StringIO):
+        def write(self, text):
+            order.append(text)
+            return len(text)
+
+    def build(_args):
+        print("The hybrid stroke classifier was not used.")
+        raise CalibrationFailedError("Re-aim the camera.")
+
+    monkeypatch.setattr(sys, "stdout", Buffered())
+    monkeypatch.setattr(sys, "stderr", Direct())
+    monkeypatch.setattr(track_match, "build_pipeline", build)
+    with pytest.raises(SystemExit):
+        track_match.main([str(video), *BASE, "--date", "2026-01-01"])
+    assert [line.strip() for line in order] == [
+        "The hybrid stroke classifier was not used.",
+        "error: Re-aim the camera.",
+    ]
+
+
 @pytest.mark.parametrize("kind", ["WeightsMissingError", "WeightsChecksumError", "ModelError"])
 def test_missing_or_mismatched_weights_exit_with_the_message(
     video, tmp_path, monkeypatch, capsys, kind
