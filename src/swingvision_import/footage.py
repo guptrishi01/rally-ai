@@ -290,6 +290,30 @@ VERDICT_SCHEMA: dict = {
 # --------------------------------------------------------------------------
 
 
+NOT_IN_FOOTAGE = "not_in_footage"
+
+
+def awaits_check(footage_check: dict | None, source: str) -> bool:
+    """Whether a flagged point's footage reading is still to be taken from this video.
+
+    A point already read (agrees, disagrees, inconclusive) is not read
+    again: that would pay twice for the same answer. A point a rallies-only
+    search could not find is different - "not in this footage" is a fact
+    about that video, not about the point - so a check against the full
+    recording takes it; only another rallies-only search skips it.
+
+    Args:
+        footage_check: The point's stored verdict, if any.
+        source: The run's `FootageConfig.source`.
+
+    Returns:
+        True when this run should read the point.
+    """
+    if footage_check is None:
+        return True
+    return footage_check.get("verdict") == NOT_IN_FOOTAGE and source != "condensed_rallies"
+
+
 def ffmpeg_exe() -> str:
     """Locates an ffmpeg binary.
 

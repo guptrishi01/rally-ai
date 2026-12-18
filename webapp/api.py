@@ -2667,14 +2667,25 @@ def create_api_blueprint(
         """
         set_aside = games_review.not_played_points(record)
         points = [point for set_record in record.sets for point in set_record.points]
-        eligible = sum(
-            1
+        flagged = [
+            point
             for point in points
             if point.needs_review
             and point.source_point_number is not None
             and point.source_point_number not in set_aside
+        ]
+        eligible = len(flagged)
+        # Of the flagged points, those a full-length check would not read
+        # again (a point footage cleared is not flagged, so in neither
+        # count); a rallies-only search also skips one it could not find.
+        already = sum(
+            1 for point in flagged if not footage.awaits_check(point.footage_check, "full")
         )
-        already = sum(1 for point in points if point.footage_check is not None)
+        already_condensed = sum(
+            1
+            for point in flagged
+            if not footage.awaits_check(point.footage_check, "condensed_rallies")
+        )
         # The denominator the review UI banner shows alongside every other
         # number. Counted off the record so the caller never has to re-derive
         # it and risk disagreeing with what the pipeline reports.
@@ -2758,10 +2769,14 @@ def create_api_blueprint(
             # A tracked match's times are the video's own: a refusal there
             # is never a rallies-only cut, so nothing else is offered.
             if rallies_only and not record.tracking:
+                # The full-length path is refused, so the counts shown are
+                # the rallies-only search's.
+                status["already_checked"] = already_condensed
+                left = max(0, eligible - already_condensed)
                 status["condensed"] = {
-                    "available": remaining > 0,
+                    "available": left > 0,
                     **_estimate(
-                        status, remaining, footage.FootageConfig(source="condensed_rallies")
+                        status, left, footage.FootageConfig(source="condensed_rallies")
                     ),
                 }
             return status, stamps

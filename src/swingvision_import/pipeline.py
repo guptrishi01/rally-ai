@@ -779,7 +779,7 @@ class SwingVisionImportPipeline:
             if point.needs_review
             and point.source_point_number not in games_review.not_played_points(record)
             and point.source_point_number in windows
-            and point.footage_check is None
+            and footage.awaits_check(point.footage_check, config.source)
         ]
 
         # The denominator every coverage figure is a fraction of. Counted
@@ -1174,7 +1174,7 @@ class SwingVisionImportPipeline:
             reason: Short message shown to the reviewer.
         """
         point.footage_check = {
-            "verdict": "not_in_footage",
+            "verdict": footage.NOT_IN_FOOTAGE,
             "point_end_type": "unclear",
             "point_won": point.point_won,
             "confidence": "high",
