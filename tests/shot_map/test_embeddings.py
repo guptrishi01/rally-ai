@@ -186,3 +186,27 @@ def test_pca_project_pads_degenerate_inputs():
     assert empty.coords.shape == (0, 2) and not empty.explained.any()
     constant = pca_project(np.ones((5, 3)), 2)
     assert np.allclose(constant.coords, 0) and not constant.explained.any()
+
+
+def test_build_shot_embeddings_leaves_out_a_point_marked_not_played(
+    synthetic_non_pro_xlsx, import_config
+):
+    pipeline = SwingVisionImportPipeline(import_config)
+    json_path = pipeline.ingest(
+        synthetic_non_pro_xlsx, date="2026-08-06", opponent="Alex", result="W"
+    )
+    record = load_pending(json_path)
+    for set_record in record.sets:
+        for point in set_record.points:
+            point.needs_review = False
+    save_pending(record, import_config.pending_dir)
+    second = sorted(
+        p.source_point_number for s in record.sets for p in s.points
+    )[1]
+    pipeline.decide_games(json_path, {"action": "not_played", "point": second})
+    settle_games(json_path)
+    match_id = pipeline.finalize(json_path)
+
+    points = build_shot_embeddings(import_config.db_path, import_config.pending_dir, [match_id])
+
+    assert len(points) == 1  # point 1's serve only; point 2 was set aside
