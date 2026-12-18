@@ -38,6 +38,8 @@ from swingvision_import import corrections
 from swingvision_import.pipeline import SwingVisionImportPipeline
 from swingvision_import.review import ReviewClosedError, load_pending
 
+from .tracking_jobs import BodyError, json_object_body
+
 logger = logging.getLogger(__name__)
 
 # (video, start, end, width) -> frames with `.pts` and `.image` (RGB uint8).
@@ -376,11 +378,10 @@ def create_benchmark_blueprint(
 
     @api.post("/label/<path:json_filename>/start")
     def label_start(json_filename: str):
-        body = request.get_json(force=True, silent=True)
-        if body is None:
-            body = {}
-        if not isinstance(body, dict):
-            return jsonify({"error": "The request body must be a JSON object."}), 400
+        try:
+            body = json_object_body(request)
+        except BodyError as exc:
+            return jsonify({"error": str(exc)}), 400
         json_path, record, error = _open(json_filename)
         if error:
             return error
@@ -468,11 +469,10 @@ def create_benchmark_blueprint(
 
     @api.post("/label/<path:json_filename>/ball")
     def label_ball(json_filename: str):
-        body = request.get_json(force=True, silent=True)
-        if body is None:
-            body = {}
-        if not isinstance(body, dict):
-            return jsonify({"error": "The request body must be a JSON object."}), 400
+        try:
+            body = json_object_body(request)
+        except BodyError as exc:
+            return jsonify({"error": str(exc)}), 400
         json_path, record, error = _open(json_filename)
         if error:
             return error
@@ -500,11 +500,10 @@ def create_benchmark_blueprint(
 
     @api.post("/label/<path:json_filename>/window")
     def label_window(json_filename: str):
-        body = request.get_json(force=True, silent=True)
-        if body is None:
-            body = {}
-        if not isinstance(body, dict):
-            return jsonify({"error": "The request body must be a JSON object."}), 400
+        try:
+            body = json_object_body(request)
+        except BodyError as exc:
+            return jsonify({"error": str(exc)}), 400
         json_path, record, error = _open(json_filename)
         if error:
             return error
@@ -612,11 +611,10 @@ def create_benchmark_blueprint(
 
     @api.post("/pending/<path:json_filename>/shots/<int:point_number>")
     def correct_point_shots(json_filename: str, point_number: int):
-        body = request.get_json(force=True, silent=True)
-        if body is None:
-            body = {}
-        if not isinstance(body, dict):
-            return jsonify({"error": "The request body must be a JSON object."}), 400
+        try:
+            body = json_object_body(request)
+        except BodyError as exc:
+            return jsonify({"error": str(exc)}), 400
         json_path, record, error = _open(json_filename)
         if error:
             return error

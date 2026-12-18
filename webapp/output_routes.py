@@ -37,6 +37,7 @@ from swingvision_import.review import find_loaded_pending, load_pending, pending
 from .config import WebAppConfig
 from .jobs import JobRegistry
 from .match_video import media_folder, tracked_video
+from .tracking_jobs import BodyError, json_object_body
 from .uploads import match_slug
 
 logger = logging.getLogger(__name__)
@@ -180,11 +181,10 @@ def register_output_routes(
             return jsonify({"error": reason}), 404
         if reason is not None:
             return jsonify({"error": reason}), 409
-        body = request.get_json(force=True, silent=True)
-        if body is None:
-            body = {}
-        if not isinstance(body, dict):
-            return jsonify({"error": "The request body must be a JSON object."}), 400
+        try:
+            body = json_object_body(request)
+        except BodyError as exc:
+            return jsonify({"error": str(exc)}), 400
         selection = body.get("selection", "longest")
         count = body.get("count", 5)
         points = body.get("points") or []
