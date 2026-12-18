@@ -734,6 +734,14 @@ def build(seed_dir: Path) -> tuple[ImportConfig, WebAppConfig]:
 
     court = render_court(make_camera(height=2.47, back=5.0, aim_y=6.0))
     cv2.imwrite(str(seed_dir / "setup_court.png"), court[:, :, ::-1])
+    # A tracked wall-practice session with a skeleton, for footage review.
+    from e2e.practice_review_seed import seed as seed_practice_review
+
+    seed_practice_review(web.media_dir)
+    # A staged tracked match with its recording, for match footage review.
+    from e2e.match_review_seed import seed as seed_match_review
+
+    seed_match_review(imports.pending_dir, web.media_dir)
     return imports, web
 
 

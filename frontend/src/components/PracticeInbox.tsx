@@ -414,6 +414,15 @@ export default function PracticeInbox() {
                     {render.state === 'done' ? 'Render again' : 'Render skeleton overlay'}
                   </button>
                 )}
+                {track.state === 'done' && (
+                  <a
+                    className="btn btn-ghost btn-sm"
+                    href={`#/practice-review/${encodeURIComponent(id)}`}
+                    data-testid="practice-review-link"
+                  >
+                    Footage review (experimental)
+                  </a>
+                )}
                 {(render.state === 'failed' || render.state === 'interrupted') && (
                   <button
                     className="btn btn-ghost btn-sm"

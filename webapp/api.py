@@ -83,6 +83,7 @@ from .integrity import (
     write_manifest,
 )
 from .jobs import JobRegistry
+from .match_review import register_match_review_routes
 from .match_video import NO_VIDEO_UPLOADED, VIDEO_TYPES, tracked_video
 from .match_video import media_folder as _media_folder
 from .output_routes import register_output_routes
@@ -95,6 +96,7 @@ from .practice import (
 )
 from .practice_api import PracticeRoutes, media_root
 from .practice_notes import register_practice_note_routes
+from .practice_review import register_practice_review_routes
 from .submissions import (
     InsufficientSpace,
     IntegrityMismatch,
@@ -654,6 +656,7 @@ def create_api_blueprint(
     practice_jobs._changing = tracking_jobs._changing
     practice_routes = PracticeRoutes(practice_jobs, submissions)
     practice_routes.register(api)
+    register_practice_review_routes(api, practice_jobs, tracking_jobs)
 
     def _connection():
         return get_connection(import_config.db_path, import_config.schema_path)
@@ -3446,6 +3449,7 @@ def create_api_blueprint(
 
     # Raw data export and highlight reels (webapp/output_routes.py).
     register_output_routes(api, pipeline, import_config, webapp_config, _resolve_pending_path)
+    register_match_review_routes(api, webapp_config, _resolve_pending_path)
     register_practice_note_routes(api, _connection)
     return api
 

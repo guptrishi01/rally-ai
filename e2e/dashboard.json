@@ -1333,7 +1333,7 @@
         ],
         "text_present": [
           "Point landscape",
-          "points from 5 matches are drawn",
+          "points from 6 matches are drawn",
           "the ones whose winner you confirmed",
           "not coaching",
           "TENDS TO GO WITH WINNING",
@@ -1387,7 +1387,7 @@
         ],
         "text_present": [
           "Point landscape",
-          "points from 7 matches are drawn",
+          "points from 8 matches are drawn",
           "the ones whose winner you confirmed",
           "not coaching",
           "TENDS TO GO WITH WINNING",
@@ -5302,6 +5302,168 @@
           "undefined",
           "NaN",
           "[object Object]"
+        ],
+        "no_horizontal_scroll": true
+      }
+    },
+    {
+      "name": "webkit-practice-review",
+      "goto": "/#/practice-review/2026-12-18_wall_5eed0a01",
+      "settle": 800,
+      "actions": [
+        {
+          "wait_for": "[data-testid='review-video']"
+        },
+        {
+          "eval": "async () => { const sleep = (ms) => new Promise((r) => setTimeout(r, ms)); const v = document.querySelector(\"[data-testid='review-video']\"); for (let i = 0; i < 300 && (v.readyState < 2 || !v.videoWidth); i++) { if (i % 20 === 19 && v.readyState === 0) v.load(); await sleep(100); } if (!v.videoWidth) throw new Error('the seeded video did not decode (readyState ' + v.readyState + ')'); for (let k = 0; k < 10 && Math.abs(v.currentTime - 2.5) > 0.05; k++) { await new Promise((resolve) => { v.addEventListener('seeked', resolve, { once: true }); v.currentTime = 2.5; setTimeout(resolve, 3000); }); await sleep(150); } const page = document.querySelector(\"[data-testid='practice-review']\"); for (let i = 0; i < 50 && Math.abs(Number(page.dataset.t) - 2.5) > 0.01; i++) await sleep(100); const c = document.querySelector(\"[data-testid='review-canvas']\"); for (let i = 0; i < 80 && c.dataset.skeleton !== 'drawn'; i++) await sleep(100); }"
+        }
+      ],
+      "assert": {
+        "selector_present": [
+          "[data-testid='practice-review']",
+          "[data-testid='impact-map']",
+          "[data-testid='skeleton-panel']"
+        ],
+        "text_present": [
+          "Footage review"
+        ],
+        "eval_true": [
+          "document.querySelector(\"[data-testid='practice-review']\").textContent.includes('Experimental')",
+          "document.querySelector(\"[data-testid='impact-map']\").textContent.includes('image pixels')",
+          "document.querySelector(\"[data-testid='stat-hits']\").textContent.trim() === \"2\"",
+          "document.querySelector(\"[data-testid='stat-rally']\").textContent.trim() === \"2 hits\"",
+          "document.querySelector(\"[data-testid='stat-rallies']\").textContent.trim() === \"1\"",
+          "document.querySelector(\"[data-testid='stat-longest']\").textContent.trim() === \"2 hits\"",
+          "document.querySelector(\"[data-testid='stat-tempo']\").textContent.trim() === \"1.00 s median (IQR 0.00 s, n 1)\"",
+          "document.querySelector(\"[data-testid='stat-active']\").textContent.trim() === \"0:01\"",
+          "document.querySelector(\"[data-testid='stat-impacts']\").textContent.trim() === \"2 impacts drawn · 2 rebounds staged\"",
+          "document.querySelector(\"[data-testid='stat-strokes']\").textContent.trim() === \"forehand 1 · backhand 1 · volley 0 · overhead 0 · unknown 0\"",
+          "document.querySelector(\"[data-testid='stat-sides']\").textContent.trim() === \"forehand 1 · backhand 1 · not told 0\"",
+          "document.querySelector(\"[data-testid='review-canvas']\").dataset.skeleton === 'drawn'",
+          "(() => { const c = document.querySelector(\"[data-testid='review-canvas']\"); const d = c.getContext('2d').getImageData(0, 0, c.width, c.height).data; let n = 0; for (let i = 3; i < d.length; i += 4) if (d[i] > 0) n++; return n > 200 })()",
+          "document.querySelector(\"[data-testid='impact-canvas']\").dataset.impacts === '2'",
+          "document.querySelector(\"[data-testid='impact-count']\").textContent.includes('2 impacts drawn so far, of 3 with a position')"
+        ],
+        "text_absent": [
+          "km/h",
+          "mph",
+          "undefined",
+          "NaN",
+          "[object Object]"
+        ],
+        "no_horizontal_scroll": true
+      }
+    },
+    {
+      "name": "webkit-match-review",
+      "goto": "/#/match-review/2026-12-18_Footage-Review.json",
+      "settle": 800,
+      "actions": [
+        {
+          "wait_for": "[data-testid='match-review-video']"
+        },
+        {
+          "eval": "async () => { const sleep = (ms) => new Promise((r) => setTimeout(r, ms)); const v = document.querySelector(\"[data-testid='match-review-video']\"); for (let i = 0; i < 300 && (v.readyState < 2 || !v.videoWidth); i++) { if (i % 20 === 19 && v.readyState === 0) v.load(); await sleep(100); } if (!v.videoWidth) throw new Error('the seeded video did not decode (readyState ' + v.readyState + ')'); for (let i = 0; i < 100 && !(v.buffered.length && v.buffered.end(v.buffered.length - 1) >= v.duration - 0.5); i++) await sleep(100); for (let k = 0; k < 10 && Math.abs(v.currentTime - 25.5) > 0.05; k++) { await new Promise((resolve) => { v.addEventListener('seeked', resolve, { once: true }); v.currentTime = 25.5; setTimeout(resolve, 3000); }); await sleep(150); } const page = document.querySelector(\"[data-testid='match-review']\"); for (let i = 0; i < 50 && Math.abs(Number(page.dataset.t) - 25.5) > 0.06; i++) await sleep(100); const c = document.querySelector(\"[data-testid='match-review-canvas']\"); for (let i = 0; i < 80 && c.dataset.landings !== '1'; i++) await sleep(100); }"
+        }
+      ],
+      "assert": {
+        "selector_present": [
+          "[data-testid='match-review']",
+          "[data-testid='court-map']",
+          "[data-testid='match-review-experimental']",
+          "[data-testid='match-review-points']"
+        ],
+        "text_present": [
+          "Match footage review"
+        ],
+        "eval_true": [
+          "document.querySelector(\"[data-testid='match-review']\").textContent.includes('Experimental')",
+          "document.querySelector(\"[data-stat='points'] dd\").textContent.trim() === \"2 of 5\"",
+          "document.querySelector(\"[data-stat='rally'] dd\").textContent.trim() === \"between points\"",
+          "document.querySelector(\"[data-stat='shots'] dd\").textContent.trim() === \"6 of 11\"",
+          "document.querySelector(\"[data-stat='serve'] dd\").textContent.trim() === \"1 in of 2 seen (50%)\"",
+          "document.querySelector(\"[data-stat='won'] dd\").textContent.trim() === \"none confirmed yet; 2 awaiting review\"",
+          "document.querySelector(\"[data-stroke='serve']\").textContent.trim().startsWith('serve 3')",
+          "document.querySelector(\"[data-stroke='forehand']\").textContent.trim().startsWith('forehand 1')",
+          "document.querySelector(\"[data-stroke='backhand']\").textContent.trim().startsWith('backhand 0')",
+          "document.querySelector(\"[data-testid='court-svg']\").dataset.seen === '3'",
+          "document.querySelector(\"[data-testid='court-svg']\").dataset.estimated === '1'",
+          "document.querySelectorAll(\"[data-testid='court-svg'] g[data-mark='estimated']\").length === 1",
+          "[...document.querySelectorAll(\"[data-testid='court-svg'] g[data-mark='estimated'] circle\")].every((c) => c.getAttribute('fill') === 'none' && c.getAttribute('stroke-dasharray'))",
+          "document.querySelectorAll(\"[data-testid='court-svg'] g[data-mark='measured']\").length + document.querySelectorAll(\"[data-testid='court-svg'] g[data-mark='interpolated']\").length === 3",
+          "document.querySelector(\"[data-testid='match-review-canvas']\").dataset.landings === '1'",
+          "(() => { const c = document.querySelector(\"[data-testid='match-review-canvas']\"); const d = c.getContext('2d').getImageData(0, 0, c.width, c.height).data; let n = 0; for (let i = 3; i < d.length; i += 4) if (d[i] > 0) n++; return n > 100 })()",
+          "document.querySelector(\"tr[data-point='s1g1p1'] [data-winner]\").dataset.winner === 'none' && document.querySelector(\"tr[data-point='s1g1p1'] [data-winner]\").textContent.includes('awaiting review')",
+          "document.querySelector(\"tr[data-point='s1g1p2'] [data-winner]\").dataset.winner === 'none'",
+          "document.querySelector(\"tr[data-point='s1g1p3'] [data-winner]\").dataset.winner === 'none' && document.querySelector(\"tr[data-point='s1g1p3'] [data-winner]\").textContent.includes('no confident winner')",
+          "document.querySelector(\"tr[data-point='s1g1p4'] [data-winner]\").dataset.winner === 'true' && document.querySelector(\"tr[data-point='s1g1p4'] [data-winner]\").textContent.includes('confirmed by you')",
+          "document.querySelector(\"tr[data-point='s1g2p1'] [data-winner]\").dataset.winner === 'false' && document.querySelector(\"tr[data-point='s1g2p1'] [data-winner]\").textContent.includes('confirmed by the footage check')"
+        ],
+        "text_absent": [
+          "km/h",
+          "mph",
+          "undefined",
+          "NaN",
+          "[object Object]"
+        ],
+        "no_horizontal_scroll": true
+      }
+    },
+    {
+      "name": "match-review-no-video",
+      "goto": "/#/match-review/2026-09-02_Sam.json",
+      "settle": 600,
+      "actions": [
+        {
+          "wait_for": "[data-testid='match-review-novideo']"
+        },
+        {
+          "eval": "async () => { const s = document.querySelector(\"[data-testid='match-review-slider']\"); const set = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set; set.call(s, s.max); s.dispatchEvent(new Event('input', { bubbles: true })); await new Promise((r) => setTimeout(r, 300)); }"
+        }
+      ],
+      "assert": {
+        "selector_present": [
+          "[data-testid='match-review-slider']",
+          "[data-testid='court-map']",
+          "[data-testid='match-review-experimental']"
+        ],
+        "selector_absent": [
+          "[data-testid='match-review-video']"
+        ],
+        "eval_true": [
+          "document.querySelector(\"[data-testid='match-review-novideo']\").textContent.includes('match.mp4')",
+          "(async () => { const d = await (await fetch('/api/pending/2026-09-02_Sam.json/footage-review')).json(); const txt = (k) => document.querySelector(`[data-stat='${k}'] dd`).textContent.trim(); const svg = document.querySelector(\"[data-testid='court-svg']\"); const s = d.summary; const served = s.serve.first_in + s.serve.first_out; const serve = served ? `${s.serve.first_in} in of ${served} seen (${Math.round((100 * s.serve.first_in) / served)}%)${s.serve.first_unknown ? `, ${s.serve.first_unknown} unknown` : ''}` : s.serve.first_unknown ? `${s.serve.first_unknown} unknown` : '—'; const c = s.confirmed; const won = c.won + c.lost ? `${c.won} won, ${c.lost} lost; ${c.awaiting} awaiting review` : `none confirmed yet; ${c.awaiting} awaiting review`; return d.counts.points === 24 && txt('points') === `${d.counts.points} of ${d.counts.points}` && txt('shots') === `${d.counts.shots} of ${d.counts.shots}` && s.shots === d.counts.shots && txt('serve') === serve && txt('won') === won && svg.dataset.seen === String(d.counts.seen_bounces) && svg.dataset.estimated === String(d.counts.estimated_landings) && document.querySelectorAll(\"[data-testid='court-svg'] g[data-mark='estimated']\").length === d.counts.estimated_landings && d.counts.estimated_landings > 0 })()",
+          "(async () => { const d = await (await fetch('/api/pending/2026-09-02_Sam.json/footage-review')).json(); const confirmed = ['confirmed_human', 'confirmed_footage']; return d.points.id.every((id, i) => { const cell = document.querySelector(`tr[data-point='${id}'] [data-winner]`); const shown = confirmed.includes(d.points.status[i]) && d.points.winner[i] !== null ? String(d.points.winner[i]) : 'none'; return cell && cell.dataset.winner === shown }) })()"
+        ],
+        "text_absent": [
+          "km/h",
+          "mph",
+          "undefined",
+          "NaN",
+          "[object Object]"
+        ],
+        "no_horizontal_scroll": true
+      }
+    },
+    {
+      "name": "match-review-refused",
+      "goto": "/#/match-review/2026-09-07_Riley.json",
+      "expected_console": [
+        "status of 409"
+      ],
+      "settle": 600,
+      "actions": [
+        {
+          "wait_for": "[data-testid='match-review-error']"
+        }
+      ],
+      "assert": {
+        "selector_absent": [
+          "[data-testid='match-review-video']",
+          "[data-testid='court-map']"
+        ],
+        "eval_true": [
+          "document.querySelector(\"[data-testid='match-review-error']\").textContent.includes('own tracking')"
         ],
         "no_horizontal_scroll": true
       }
