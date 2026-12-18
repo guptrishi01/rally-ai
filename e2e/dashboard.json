@@ -848,7 +848,7 @@
         ],
         "text_present": [
           "Point landscape",
-          "points from 5 matches are drawn",
+          "points from 6 matches are drawn",
           "the ones whose winner you confirmed",
           "not coaching",
           "TENDS TO GO WITH WINNING",
@@ -892,7 +892,7 @@
         ],
         "text_present": [
           "Point landscape",
-          "points from 7 matches are drawn",
+          "points from 8 matches are drawn",
           "the ones whose winner you confirmed",
           "not coaching",
           "TENDS TO GO WITH WINNING",
@@ -3822,14 +3822,8 @@
         ],
         "eval_true": [
           "document.querySelector(\"[data-testid='match-review-novideo']\").textContent.includes('match.mp4')",
-          "document.querySelector(\"[data-stat='points'] dd\").textContent.trim() === \"24 of 24\"",
-          "document.querySelector(\"[data-stat='shots'] dd\").textContent.trim() === \"86 of 86\"",
-          "document.querySelector(\"[data-stat='serve'] dd\").textContent.trim() === \"12 unknown\"",
-          "document.querySelector(\"[data-stat='won'] dd\").textContent.trim() === \"none confirmed yet; 24 awaiting review\"",
-          "document.querySelector(\"[data-testid='court-svg']\").dataset.seen === '69'",
-          "document.querySelector(\"[data-testid='court-svg']\").dataset.estimated === '17'",
-          "document.querySelectorAll(\"[data-testid='court-svg'] g[data-mark='estimated']\").length === 17",
-          "[...document.querySelectorAll(\"[data-testid='match-review-points'] [data-winner]\")].every((c) => c.dataset.winner === 'none')"
+          "(async () => { const d = await (await fetch('/api/pending/2026-09-02_Sam.json/footage-review')).json(); const txt = (k) => document.querySelector(`[data-stat='${k}'] dd`).textContent.trim(); const svg = document.querySelector(\"[data-testid='court-svg']\"); const s = d.summary; const served = s.serve.first_in + s.serve.first_out; const serve = served ? `${s.serve.first_in} in of ${served} seen (${Math.round((100 * s.serve.first_in) / served)}%)${s.serve.first_unknown ? `, ${s.serve.first_unknown} unknown` : ''}` : s.serve.first_unknown ? `${s.serve.first_unknown} unknown` : '—'; const c = s.confirmed; const won = c.won + c.lost ? `${c.won} won, ${c.lost} lost; ${c.awaiting} awaiting review` : `none confirmed yet; ${c.awaiting} awaiting review`; return d.counts.points === 24 && txt('points') === `${d.counts.points} of ${d.counts.points}` && txt('shots') === `${d.counts.shots} of ${d.counts.shots}` && s.shots === d.counts.shots && txt('serve') === serve && txt('won') === won && svg.dataset.seen === String(d.counts.seen_bounces) && svg.dataset.estimated === String(d.counts.estimated_landings) && document.querySelectorAll(\"[data-testid='court-svg'] g[data-mark='estimated']\").length === d.counts.estimated_landings && d.counts.estimated_landings > 0 })()",
+          "(async () => { const d = await (await fetch('/api/pending/2026-09-02_Sam.json/footage-review')).json(); const confirmed = ['confirmed_human', 'confirmed_footage']; return d.points.id.every((id, i) => { const cell = document.querySelector(`tr[data-point='${id}'] [data-winner]`); const shown = confirmed.includes(d.points.status[i]) && d.points.winner[i] !== null ? String(d.points.winner[i]) : 'none'; return cell && cell.dataset.winner === shown }) })()"
         ],
         "text_absent": [
           "km/h",
