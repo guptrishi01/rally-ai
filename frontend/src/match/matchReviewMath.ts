@@ -9,12 +9,20 @@ export function matchStatsAt(doc: MatchReviewDocument, t: number): MatchStatsNow
   const p = doc.points
   const s = doc.shots
   let started = 0
+  let noTime = 0
   let current: number | null = null
   const serve = { first_in: 0, first_out: 0, first_unknown: 0 }
   const confirmed = { won: 0, lost: 0, awaiting: 0 }
   for (let i = 0; i < p.id.length; i++) {
     const end = p.end[i]
-    if (p.start[i] <= t) {
+    const start = p.start[i]
+    if (start === null || start === undefined) {
+      // No start time recorded: it cannot be placed on the recording, so it
+      // is in no running figure (never counted from 0:00).
+      noTime++
+      continue
+    }
+    if (start <= t) {
       started++
       if (p.server[i] === 'host') {
         const fs = p.first_serve_in[i]
@@ -22,7 +30,7 @@ export function matchStatsAt(doc: MatchReviewDocument, t: number): MatchStatsNow
         else if (fs === false) serve.first_out++
         else serve.first_unknown++
       }
-      if (current === null && t <= (end ?? p.start[i])) current = i
+      if (current === null && t <= (end || start)) current = i
     }
     if (end !== null && end <= t) {
       const w = p.winner[i]
@@ -47,6 +55,7 @@ export function matchStatsAt(doc: MatchReviewDocument, t: number): MatchStatsNow
   }
   return {
     points_started: started,
+    points_no_time: noTime,
     current_point: current === null ? null : p.id[current],
     shots,
     rally_shots: rally,

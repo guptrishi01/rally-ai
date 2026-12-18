@@ -15,7 +15,7 @@ export interface MatchPoints {
   id: string[]
   set: number[]
   game: number[]
-  start: number[]
+  start: (number | null)[]
   end: (number | null)[]
   server: ('host' | 'guest')[]
   first_serve_in: (boolean | null)[]
@@ -45,6 +45,8 @@ export interface MatchShots {
 
 export interface MatchStatsNow {
   points_started: number
+  /** Points with no start time recorded: in no running figure. */
+  points_no_time: number
   current_point: string | null
   shots: number
   rally_shots: number

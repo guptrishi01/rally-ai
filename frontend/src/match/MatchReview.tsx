@@ -192,14 +192,20 @@ export default function MatchReview({ file }: Props) {
   const currentIndex = now.current_point === null ? -1 : p.id.indexOf(now.current_point)
   const served = now.serve.first_in + now.serve.first_out
   // Without a recording the slider must reach every point and every shot.
-  const lastEnd = p.end.reduce<number>((m, e, i) => Math.max(m, e ?? p.start[i]), 0)
+  const lastEnd = p.end.reduce<number>((m, e, i) => Math.max(m, e ?? p.start[i] ?? 0), 0)
   const lastShot = doc.shots.t.reduce<number>((m, v) => Math.max(m, v ?? 0), 0)
   const span = Math.max(doc.video.duration ?? 0, lastEnd, lastShot) + 1
   const noVideo = !doc.video_available || videoFailed
   const strokeTotal = STROKE_GROUPS.reduce((n, g) => n + now.strokes[g], 0)
 
   const tiles: [string, string, string][] = [
-    ['points', 'Points so far', `${now.points_started} of ${doc.counts.points}`],
+    [
+      'points',
+      'Points so far',
+      `${now.points_started} of ${doc.counts.points}${
+        now.points_no_time ? ` (${now.points_no_time} with no time recorded)` : ''
+      }`,
+    ],
     [
       'rally',
       'This point',
@@ -405,9 +411,13 @@ const PointsTable = memo(function PointsTable({
                     set {p.set[i]} &middot; game {p.game[i]}
                   </td>
                   <td className="num py-1 pr-3">
-                    <button className="link" onClick={() => onSeek(p.start[i] - 2)}>
-                      {clock(p.start[i])}
-                    </button>
+                    {p.start[i] === null ? (
+                      <span className="text-[var(--color-dim)]">no time recorded</span>
+                    ) : (
+                      <button className="link" onClick={() => onSeek((p.start[i] ?? 0) - 2)}>
+                        {clock(p.start[i] ?? 0)}
+                      </button>
+                    )}
                   </td>
                   <td className="py-1 pr-3">{p.server[i] === 'host' ? host : guest}</td>
                   <td className="num py-1 pr-3">{p.rally_length[i] ?? '?'}</td>
