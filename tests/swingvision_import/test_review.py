@@ -714,3 +714,44 @@ def test_an_unreadable_staged_file_is_still_found_by_name(tmp_path: Path):
     broken.write_text("{not json", encoding="utf-8")
 
     assert pending_path_for_match(1, "2026-09-01", "Sam", tmp_path) == broken
+
+
+def test_finding_a_matchs_staged_file_does_not_reparse_unchanged_files(tmp_path, monkeypatch):
+    """S20: the shot map asks once per match; each unchanged staged file is
+    parsed once, not once per question."""
+    from swingvision_import import review as review_module
+    from swingvision_import.records import MatchRecord as Record
+
+    pending = tmp_path / "pending"
+    for i in range(3):
+        record = Record(date=f"2026-08-0{i + 1}", opponent="Alex", result="W", sets=[])
+        record.loaded_match_id = i + 1
+        review_module.save_pending(record, pending)
+    parsed = []
+    real = review_module.load_pending
+    monkeypatch.setattr(review_module, "load_pending", lambda p: parsed.append(p) or real(p))
+
+    for match_id in (1, 2, 3, 1, 2, 3):
+        assert review_module.pending_path_for_match(match_id, "x", "y", pending) is not None
+    first = len(parsed)
+    assert review_module.find_loaded_pending(2, pending).loaded_match_id == 2
+    assert review_module.claimed_match_ids(pending) == {1, 2, 3}
+
+    assert first <= 3
+    assert len(parsed) <= 4  # the one record find_loaded_pending returns
+
+
+def test_a_staged_file_changed_on_disk_is_read_again(tmp_path):
+    from swingvision_import import review as review_module
+    from swingvision_import.records import MatchRecord as Record
+
+    pending = tmp_path / "pending"
+    record = Record(date="2026-08-01", opponent="Alex", result="W", sets=[])
+    path = review_module.save_pending(record, pending)
+    assert review_module.pending_path_for_match(7, "2026-08-01", "Alex", pending) == path
+
+    record.loaded_match_id = 9
+    review_module.save_pending(record, pending)
+
+    assert review_module.pending_path_for_match(7, "2026-08-01", "Alex", pending) is None
+    assert review_module.pending_path_for_match(9, "2026-08-01", "Alex", pending) == path
