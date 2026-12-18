@@ -191,8 +191,10 @@ export default function MatchReview({ file }: Props) {
   const p = doc.points
   const currentIndex = now.current_point === null ? -1 : p.id.indexOf(now.current_point)
   const served = now.serve.first_in + now.serve.first_out
+  // Without a recording the slider must reach every point and every shot.
   const lastEnd = p.end.reduce<number>((m, e, i) => Math.max(m, e ?? p.start[i]), 0)
-  const span = doc.video.duration ?? lastEnd + 5
+  const lastShot = doc.shots.t.reduce<number>((m, v) => Math.max(m, v ?? 0), 0)
+  const span = Math.max(doc.video.duration ?? 0, lastEnd, lastShot) + 1
   const noVideo = !doc.video_available || videoFailed
   const strokeTotal = STROKE_GROUPS.reduce((n, g) => n + now.strokes[g], 0)
 
@@ -258,7 +260,7 @@ export default function MatchReview({ file }: Props) {
                 src={doc.video.url}
                 controls
                 playsInline
-                preload="metadata"
+                preload="auto"
                 data-testid="match-review-video"
               />
               <canvas

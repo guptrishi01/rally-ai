@@ -220,7 +220,8 @@ export default function CourtMap({ doc, t }: { doc: MatchReviewDocument; t: numb
         and {doc.counts.estimated_landings} estimated in the match; {doc.counts.shots} shots in
         points, the rest landed unseen
       </p>
-      <ul className="mt-2 flex flex-wrap gap-x-4 gap-y-1 text-[12px]" aria-label="Legend">
+      <ul className="mt-2 flex flex-wrap gap-x-4 gap-y-1 text-[12px]" aria-label="Landings shown, by stroke">
+        <li className="text-[var(--color-dim)]">Landings shown, by stroke:</li>
         {STROKE_GROUPS.map((g) => (
           <li key={g} className="num">
             {g} {counts[g] ?? 0}
