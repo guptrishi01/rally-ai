@@ -223,7 +223,10 @@ async function uploadEach(
     }
     if (answer === 'incomplete') {
       // The laptop lost bytes since it listed them (a reset elsewhere). Go round again.
-      throw new PhoneApiError(`Still waiting on bytes for: ${job.slot}`, 409)
+      throw new PhoneApiError(
+        `The laptop is still missing part of ${job.file.name}. Press Try again: only the missing part is sent.`,
+        409,
+      )
     }
     progress.verified[job.slot] = { name: job.file.name, sha256: digest, bytes: job.file.size }
     options.onProgress(snapshot(progress))

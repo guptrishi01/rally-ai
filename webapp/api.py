@@ -2161,7 +2161,14 @@ def create_api_blueprint(
             return practice_routes.complete(submission_id, submission)
         if submission.incomplete_slots:
             waiting = ", ".join(submission.incomplete_slots)
-            return jsonify({"error": f"Still waiting on bytes for: {waiting}"}), 409
+            return jsonify(
+                {
+                    "error": (
+                        f"The laptop is still missing part of {waiting}. Press Try again on "
+                        "the phone: only the missing part is sent."
+                    )
+                }
+            ), 409
         track_fields = None
         if not submission.export_slots:
             # No export: a single video is tracked on the laptop instead.
@@ -2209,7 +2216,14 @@ def create_api_blueprint(
             return jsonify({"error": "Unknown submission."}), 404
         if submission.unverified_slots:
             waiting = ", ".join(submission.unverified_slots)
-            return jsonify({"error": f"Not verified yet: {waiting}. Send again."}), 409
+            return jsonify(
+                {
+                    "error": (
+                        f"{waiting} not checked yet. Press Try again on the phone: only what "
+                        "is missing is sent."
+                    )
+                }
+            ), 409
         # Staging copies every file while the submission's copy still
         # exists. Refused here, the submission stays as it is (not failed):
         # once space is freed, /complete is simply sent again.

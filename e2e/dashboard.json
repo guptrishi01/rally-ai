@@ -1673,6 +1673,114 @@
       }
     },
     {
+      "name": "phone-wait-says-how-long",
+      "viewports": [
+        "phone"
+      ],
+      "goto": "/mobile",
+      "settle": 600,
+      "expected_console": [],
+      "actions": [
+        {
+          "goto_eval": "async () => { const r = await fetch('/api/companion/pairing', { method: 'POST' }); const j = await r.json(); return '/mobile?chunk=262144#code=' + j.code }"
+        },
+        {
+          "expect_text": "from Rally AI on your laptop"
+        },
+        {
+          "click": "[data-testid='pair-button']"
+        },
+        {
+          "expect_text": "How did it go?"
+        },
+        {
+          "fill": [
+            "input[name='date']",
+            "2026-09-15"
+          ]
+        },
+        {
+          "fill": [
+            "input[name='opponent']",
+            "Casey"
+          ]
+        },
+        {
+          "fill": [
+            "[data-testid='final-score']",
+            ""
+          ]
+        },
+        {
+          "click": ".m-segmented label:has(input[name='result'][value='L'])"
+        },
+        {
+          "click": ".m-segmented label:has(input[name='energy_rating'][value='3'])"
+        },
+        {
+          "files": [
+            "[data-testid='export-input']",
+            [
+              "e2e/output/seed/phone/slow_export.xlsx"
+            ]
+          ]
+        },
+        {
+          "files": [
+            "[data-testid='video-input']",
+            [
+              "e2e/output/seed/phone/match_clip.mp4"
+            ]
+          ]
+        },
+        {
+          "click": "[data-testid='consent'] input"
+        },
+        {
+          "click": "[data-testid='upload-button']"
+        },
+        {
+          "expect_text": "Verifying and staging on the laptop",
+          "timeout": 20000
+        },
+        {
+          "expect_text": "Keep this page open",
+          "timeout": 20000
+        },
+        {
+          "eval": "() => { const real = Date.now.bind(Date); Date.now = () => real() + 3 * 60_000 }"
+        },
+        {
+          "wait_for": "[data-testid='wait-elapsed']",
+          "timeout": 15000
+        },
+        {
+          "expect_text": "3 min so far"
+        },
+        {
+          "expect_text": "Open Overview there",
+          "timeout": 60000
+        }
+      ],
+      "assert": {
+        "selector_present": [
+          "[data-testid='upload-done']"
+        ],
+        "text_present": [
+          "Casey"
+        ],
+        "text_absent": [
+          "Nothing was flagged",
+          "unknown - check the laptop",
+          "undefined",
+          "NaN",
+          "[object Object]",
+          "Invalid Date"
+        ],
+        "no_horizontal_scroll": true
+      }
+    },
+    {
       "name": "phone-pair-again",
       "viewports": [
         "phone"

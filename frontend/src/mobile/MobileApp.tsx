@@ -106,6 +106,9 @@ function uploadTitle(metadata: Record<string, string | number>): string {
   return metadata.kind === 'practice' ? 'Wall practice' : String(metadata.opponent ?? '')
 }
 
+/** A message that already names what to do next (so no extra line is added). */
+const SAYS_WHAT_TO_DO = /\b(press|send|sending|try|free|reload|pick|tick|check|start|pair|open)\b/i
+
 function describe(error: unknown): string {
   if (error instanceof PhoneApiError || error instanceof NetworkError) return error.message
   return error instanceof Error ? error.message : 'Something went wrong.'
@@ -280,6 +283,13 @@ export default function MobileApp() {
   // upload sent by an older phone page): ask for it here, send nothing again.
   const [consentLate, setConsentLate] = useState(false)
   const [consentTicked, setConsentTicked] = useState(false)
+  // How long the page has been waiting on the laptop (the network, or a
+  // staging that takes minutes), so a long wait says so rather than sit.
+  const [waitSince, setWaitSince] = useState<{ key: string | null; at: number }>({
+    key: null,
+    at: 0,
+  })
+  const [clock, setClock] = useState(() => Date.now())
   // A discard waiting for the laptop's answer: Start over / Discard are
   // held back so a second tap does not send a second DELETE.
   const [discarding, setDiscarding] = useState(false)
@@ -802,6 +812,28 @@ export default function MobileApp() {
     setScreen('form')
   }
 
+  const waitKey =
+    screen !== 'sending' || sendError
+      ? null
+      : waiting === true
+        ? 'network'
+        : phase === 'staging' || phase === 'still_staging'
+          ? 'staging'
+          : null
+  // A new kind of wait starts its own count (set while rendering: derived
+  // from waitKey, React's pattern for state that follows another value).
+  if (waitSince.key !== waitKey) {
+    const at = Date.now()
+    setWaitSince({ key: waitKey, at })
+    setClock(at)
+  }
+  useEffect(() => {
+    if (!waitKey) return
+    const timer = window.setInterval(() => setClock(Date.now()), 5000)
+    return () => window.clearInterval(timer)
+  }, [waitKey])
+  const waitedMinutes = waitSince.key ? Math.floor((clock - waitSince.at) / 60_000) : 0
+
   const totalBytes = jobs.reduce((sum, job) => sum + job.file.size, 0)
   const sentBytes = progress
     ? jobs.reduce((sum, job) => sum + (progress.sent[job.slot] ?? 0), 0)
@@ -973,6 +1005,22 @@ export default function MobileApp() {
                         : 'Verifying and staging on the laptop…'}
               </h1>
             </div>
+            {(phase === 'staging' || phase === 'still_staging') && !sendError && (
+              <p className="text-[13px] leading-relaxed text-[var(--color-dim)]" data-testid="staging-note">
+                The laptop checks every byte and puts the files in place &mdash; a few minutes
+                for a long recording. Keep this page open; it says here when it is done.
+              </p>
+            )}
+            {waitKey && waitedMinutes >= 1 && (
+              <p className="m-banner" role="status" data-testid="wait-elapsed">
+                {waitedMinutes} min so far.{' '}
+                {waitKey === 'network'
+                  ? 'Check the phone is on the laptop’s Wi-Fi, the laptop is awake, and Rally AI is still running there.'
+                  : waitedMinutes >= 10
+                    ? 'If it has been a long while, check the laptop is awake and Rally AI is still running; this upload is listed on its Overview under “From your phone”.'
+                    : 'Nothing needs sending again.'}
+              </p>
+            )}
             {phase === 'still_staging' && (
               <p className="m-banner" role="status" data-testid="still-staging">
                 The laptop is already staging this upload, which can take minutes for a long
@@ -1027,6 +1075,13 @@ export default function MobileApp() {
                 >
                   {sendError}
                 </p>
+                {!consentLate && !exportRefused && !SAYS_WHAT_TO_DO.test(sendError) && (
+                  <p className="text-[14px] leading-relaxed" data-testid="send-next-step">
+                    {failedSlot
+                      ? 'Press Send again: the file is read from the start. If it fails the same way, open it in Photos so it finishes downloading, then send it again.'
+                      : 'Press Try again: only what the laptop is still missing is sent. If the same message comes back, check the laptop: this upload is listed on its Overview under “From your phone”.'}
+                  </p>
+                )}
                 {consentLate ? (
                   <div className="space-y-4" data-testid="consent-late">
                     <label className="m-consent">
