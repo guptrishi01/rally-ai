@@ -80,6 +80,7 @@ from .integrity import (
     write_manifest,
 )
 from .jobs import JobRegistry
+from .match_review import register_match_review_routes
 from .match_video import NO_VIDEO_UPLOADED, VIDEO_TYPES, tracked_video
 from .match_video import media_folder as _media_folder
 from .output_routes import register_output_routes
@@ -3136,6 +3137,7 @@ def create_api_blueprint(
 
     # Raw data export and highlight reels (webapp/output_routes.py).
     register_output_routes(api, pipeline, import_config, webapp_config, _resolve_pending_path)
+    register_match_review_routes(api, webapp_config, _resolve_pending_path)
     register_practice_note_routes(api, _connection)
     return api
 
