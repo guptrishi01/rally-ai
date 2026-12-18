@@ -45,7 +45,12 @@ export function slotNames(files: File[]): string[] {
   return files.map((file, index) => {
     let name = secureFilename(file.name)
     const lower = name.toLowerCase()
-    if (!name || lower.startsWith('submission.json') || lower.endsWith('.tmp')) {
+    const ext = extension(file.name)
+    // A stem made only of characters sanitizing drops ("練習.mov") would
+    // leave "mov": no extension, so the laptop would take an export for a
+    // video and not see a video as one. Such a file gets a plain name.
+    const lostExtension = ext.length > 1 && !lower.endsWith(ext)
+    if (!name || lostExtension || lower.startsWith('submission.json') || lower.endsWith('.tmp')) {
       name = `file-${index + 1}${extension(file.name)}`
     }
     let candidate = name

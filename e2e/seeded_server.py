@@ -80,6 +80,7 @@ SLOW_STAGING_SECONDS = 15.0
 IPHONE_CLIP = "IMG_4821_Saturday_singles_full_match_back_fence_recording.MOV"
 PRACTICE_CLIP = "IMG_0007.MOV"
 PRACTICE_CLIP_REPICKED = "trim.4F2A9C1E-77B0-4D1A-9E2B-0C5D7A13F6E2.MOV"
+UNICODE_CLIP = "壁打ち練習.MOV"
 
 
 class _NoProcess:
@@ -479,6 +480,8 @@ def _phone_fixtures(folder: Path) -> None:
     practice_bytes = bytes(wall.getrandbits(8) for _ in range(360_000))
     (folder / PRACTICE_CLIP).write_bytes(practice_bytes)
     (folder / PRACTICE_CLIP_REPICKED).write_bytes(practice_bytes)
+    # A name with nothing ASCII in its stem: the phone must keep the extension.
+    (folder / UNICODE_CLIP).write_bytes(practice_bytes[:200_000])
 
 
 def _settle_games(record: MatchRecord) -> None:

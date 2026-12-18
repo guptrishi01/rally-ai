@@ -3736,6 +3736,85 @@
       }
     },
     {
+      "name": "phone-practice-unicode-name",
+      "viewports": [
+        "phone"
+      ],
+      "goto": "/api/practice",
+      "settle": 600,
+      "expected_console": [
+        "the server responded with a status of 401 (UNAUTHORIZED)"
+      ],
+      "actions": [
+        {
+          "eval": "async () => { const p = await (await fetch('/api/practice')).json(); for (const s of p.sessions) { if (s.note === 'e2e unicode') await fetch('/api/practice/' + s.session_id, { method: 'DELETE' }) } const j = await (await fetch('/api/companion')).json(); for (const s of j.submissions) { if (s.metadata.kind === 'practice' && s.metadata.note === 'e2e unicode') await fetch('/api/companion/submissions/' + s.submission_id, { method: 'DELETE' }) } for (const d of j.devices) { if (d.name === 'e2e unicode') await fetch('/api/companion/devices/' + d.id, { method: 'DELETE' }) } }"
+        },
+        {
+          "goto_eval": "async () => { try { localStorage.clear() } catch {} const r = await fetch('/api/companion/pairing', { method: 'POST' }); const j = await r.json(); return '/mobile?chunk=65536#code=' + j.code }"
+        },
+        {
+          "fill": [
+            "[data-testid='device-name']",
+            "e2e unicode"
+          ]
+        },
+        {
+          "click": "[data-testid='pair-button']"
+        },
+        {
+          "expect_text": "How did it go?"
+        },
+        {
+          "click": "[data-testid='mode-practice']"
+        },
+        {
+          "fill": [
+            "[data-testid='practice-note']",
+            "e2e unicode"
+          ]
+        },
+        {
+          "files": [
+            "[data-testid='practice-video-input']",
+            [
+              "e2e/output/seed/phone/壁打ち練習.MOV"
+            ]
+          ]
+        },
+        {
+          "click": "[data-testid='practice-upload-button']"
+        },
+        {
+          "expect_text": "never counts towards your",
+          "timeout": 60000
+        },
+        {
+          "eval": "async () => { const p = await (await fetch('/api/practice')).json(); const s = p.sessions.find((x) => x.note === 'e2e unicode'); if (!s) throw new Error('the practice video is not on the laptop'); if (!/\\.mov$/i.test(s.video)) throw new Error('kept without its extension, as ' + s.video); if (s.bytes !== 200000) throw new Error('bytes ' + s.bytes); window.__unicodeVideo = s.video }"
+        },
+        {
+          "eval": "async () => { const p = await (await fetch('/api/practice')).json(); for (const s of p.sessions) { if (s.note === 'e2e unicode') await fetch('/api/practice/' + s.session_id, { method: 'DELETE' }) } const j = await (await fetch('/api/companion')).json(); for (const s of j.submissions) { if (s.metadata.kind === 'practice' && s.metadata.note === 'e2e unicode') await fetch('/api/companion/submissions/' + s.submission_id, { method: 'DELETE' }) } for (const d of j.devices) { if (d.name === 'e2e unicode') await fetch('/api/companion/devices/' + d.id, { method: 'DELETE' }) } }"
+        }
+      ],
+      "assert": {
+        "selector_present": [
+          "[data-testid='upload-done']",
+          "[data-testid='practice-on-laptop']"
+        ],
+        "selector_absent": [
+          "[data-testid='send-error']"
+        ],
+        "eval_true": [
+          "typeof window.__unicodeVideo === 'string'"
+        ],
+        "text_absent": [
+          "undefined",
+          "NaN",
+          "[object Object]"
+        ],
+        "no_horizontal_scroll": true
+      }
+    },
+    {
       "name": "dashboard-practice-inbox",
       "engines": [
         "chromium"
