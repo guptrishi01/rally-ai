@@ -362,6 +362,57 @@
       }
     },
     {
+      "name": "review-corrections-load-retry",
+      "viewports": [
+        "desktop"
+      ],
+      "goto": "/",
+      "settle": 1200,
+      "actions": [
+        {
+          "eval": "() => { if (window.__realFetch) return; window.__realFetch = window.fetch; window.__failShots = true; window.fetch = (input, init) => { const url = String(input && input.url ? input.url : input); if (window.__failShots && /\\/shots\\/\\d+$/.test(url) && !(init && init.method && init.method !== 'GET')) return Promise.reject(new TypeError('Failed to fetch')); return window.__realFetch(input, init) } }"
+        },
+        {
+          "click": "[data-testid='resume-2026-09-02_Sam.json']"
+        },
+        {
+          "wait": 900
+        },
+        {
+          "click": "[data-testid='toggle-shot-corrections']"
+        },
+        {
+          "wait_for": "[data-testid='shots-load-retry']"
+        },
+        {
+          "eval": "() => { window.__failShots = false }"
+        },
+        {
+          "click": "[data-testid='shots-load-retry']"
+        },
+        {
+          "wait_for": "[data-testid='shot-corrections']"
+        },
+        {
+          "wait": 600
+        }
+      ],
+      "assert": {
+        "selector_present": [
+          "[data-testid='shot-corrections']"
+        ],
+        "selector_absent": [
+          "[data-testid='shots-load-retry']"
+        ],
+        "text_absent": [
+          "undefined",
+          "NaN",
+          "[object Object]"
+        ],
+        "no_horizontal_scroll": true
+      }
+    },
+    {
       "name": "review-games",
       "goto": "/",
       "settle": 1200,
