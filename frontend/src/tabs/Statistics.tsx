@@ -122,16 +122,20 @@ export default function Statistics() {
     }
   }, [attempt])
 
-  const trendData = useMemo(
-    () =>
-      (matches ?? []).map((m) => ({
-        date: m.date,
+  // One x value per match: two same-day matches sharing a date left the
+  // chart unable to show either one's tooltip, so a repeated date carries
+  // the opponent (the axis still shows the date alone).
+  const trendData = useMemo(() => {
+    const rows = matches ?? []
+    const perDate = new Map<string, number>()
+    for (const m of rows) perDate.set(m.date, (perDate.get(m.date) ?? 0) + 1)
+    return rows.map((m) => ({
+        date: (perDate.get(m.date) ?? 0) > 1 ? `${m.date} vs. ${m.opponent}` : m.date,
         opponent: m.opponent,
         'Points won %': m.point_outcomes.points_won_pct,
         'First serve %': m.serving.first_serve_pct,
-      })),
-    [matches],
-  )
+      }))
+  }, [matches])
 
   const whole = matches?.find((m) => m.match_id === selectedId) ?? null
 
@@ -276,7 +280,13 @@ export default function Statistics() {
             <ResponsiveContainer width="100%" height="100%">
               <LineChart data={trendData} margin={{ top: 8, right: 26, bottom: 0, left: -18 }}>
                 <CartesianGrid stroke="var(--color-line)" vertical={false} />
-                <XAxis dataKey="date" tick={AXIS_STYLE} axisLine={false} tickLine={false} />
+                <XAxis
+                  dataKey="date"
+                  tick={AXIS_STYLE}
+                  axisLine={false}
+                  tickLine={false}
+                  tickFormatter={(value: string) => value.split(' vs. ')[0]}
+                />
                 <YAxis tick={AXIS_STYLE} axisLine={false} tickLine={false} width={46} />
                 <Tooltip
                   content={<PaperTooltip />}
