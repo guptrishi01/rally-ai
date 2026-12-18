@@ -129,6 +129,11 @@ def render_match_report(
         "practice_ideas": coaching_report.practice_ideas if coaching_report else [],
         "fitness": coaching_report.fitness if coaching_report else [],
         "improvement_plan": coaching_report.improvement_plan if coaching_report else [],
+        # Tips saved before Rally AI recorded which stats they came from:
+        # shown, but said to be from earlier figures.
+        "tips_from_earlier_stats": bool(
+            coaching_report and coaching_report.made_from_earlier_stats
+        ),
     }
     return template.render(**context)
 

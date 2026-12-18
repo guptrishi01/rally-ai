@@ -125,7 +125,9 @@ class CoachingReport:
         stats_fingerprint: A hash of the match stats the tips were made
             from (`ai.pipeline.stats_fingerprint`), so a cached report is
             reused only for that match: ids restart in a fresh database.
-            None for a report cached before it existed (never trusted).
+            None for a report cached before it existed: still shown, as
+            made from earlier stats (`made_from_earlier_stats`), and never
+            regenerated without being asked to.
     """
 
     match_id: int
@@ -135,6 +137,16 @@ class CoachingReport:
     practice_ideas: list[PracticeIdeaItem] = field(default_factory=list)
     fitness: list[FitnessItem] = field(default_factory=list)
     stats_fingerprint: str | None = None
+
+    @property
+    def made_from_earlier_stats(self) -> bool:
+        """Whether this report predates recording which stats it came from.
+
+        Such a report may describe figures the match no longer has (or,
+        after a database reset, another match with the same id), so it is
+        shown marked as such rather than as the current read.
+        """
+        return self.stats_fingerprint is None
 
     @property
     def improvement_plan(self) -> list[CoachingItem]:

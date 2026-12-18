@@ -48,8 +48,9 @@ class JournalFeedback:
             entry can be detected as stale (see generate_journal_feedback).
         feedback: The reflection text.
         stats_fingerprint: The match stats it was made from
-            (`ai.pipeline.stats_fingerprint`); None for a legacy cache,
-            which is regenerated rather than trusted.
+            (`ai.pipeline.stats_fingerprint`); None for a reflection
+            cached before it existed - still returned for the same text,
+            marked `made_from_earlier_stats`, never paid for again unasked.
     """
 
     match_id: int
@@ -59,13 +60,23 @@ class JournalFeedback:
     feedback: str
     stats_fingerprint: str | None = None
 
+    @property
+    def made_from_earlier_stats(self) -> bool:
+        """Whether this reflection predates recording which stats it read."""
+        return self.stats_fingerprint is None
+
     def to_dict(self) -> dict:
-        """Converts this feedback to a plain, JSON-serializable dict."""
-        return asdict(self)
+        """Converts this feedback to a plain, JSON-serializable dict.
+
+        Carries made_from_earlier_stats so the Journal can say so; it is
+        derived, and from_dict ignores it.
+        """
+        return {**asdict(self), "made_from_earlier_stats": self.made_from_earlier_stats}
 
     @classmethod
     def from_dict(cls, data: dict) -> "JournalFeedback":
         """Rebuilds a JournalFeedback from a dict produced by to_dict."""
+        data = {key: value for key, value in data.items() if key != "made_from_earlier_stats"}
         return cls(**data)
 
 
@@ -124,9 +135,11 @@ def generate_journal_feedback(
     path = _report_path(config, stats.match_id)
     if path.exists() and not force:
         cached = JournalFeedback.from_dict(json.loads(path.read_text(encoding="utf-8")))
-        if (
-            cached.journal_text == journal_text
-            and cached.stats_fingerprint == stats_fingerprint(stats)
+        # An older reflection (no fingerprint) for the same text is kept and
+        # marked, not silently paid for again; one made from other stats is not.
+        if cached.journal_text == journal_text and cached.stats_fingerprint in (
+            None,
+            stats_fingerprint(stats),
         ):
             logger.info(
                 "Journal feedback for match_id=%d already exists; skipping", stats.match_id

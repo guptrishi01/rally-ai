@@ -80,8 +80,11 @@ def stats_fingerprint(stats: MatchStats) -> str:
 def cached_report(reports_dir: Path, stats: MatchStats) -> CoachingReport | None:
     """The cached coaching report for a match, only if it was made from these stats.
 
-    Never calls the API. A missing, unreadable or legacy (unfingerprinted)
-    file, or one made for another match that had the same id, is None.
+    Never calls the API. A missing or unreadable file, or one made from
+    other stats (another match that had the same id, or figures changed by
+    review since), is None. A report cached before fingerprints existed is
+    returned as it is; its `made_from_earlier_stats` says so, and callers
+    show it marked rather than regenerate it unasked.
 
     Args:
         reports_dir: Where reports are cached (`AICoachConfig.reports_dir`).
@@ -97,7 +100,9 @@ def cached_report(reports_dir: Path, stats: MatchStats) -> CoachingReport | None
         report = CoachingReport.from_dict(json.loads(path.read_text(encoding="utf-8")))
     except (OSError, ValueError, TypeError, KeyError):
         return None
-    if report.stats_fingerprint != stats_fingerprint(stats):
+    if report.stats_fingerprint is not None and report.stats_fingerprint != stats_fingerprint(
+        stats
+    ):
         logger.info("Cached coaching report %s is not for this match's stats; ignored", path)
         return None
     return report

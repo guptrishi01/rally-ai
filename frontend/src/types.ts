@@ -712,6 +712,8 @@ export interface JournalFeedback {
   model: string
   journal_text: string
   feedback: string
+  /** Saved before Rally AI recorded which stats a reflection read. */
+  made_from_earlier_stats?: boolean
 }
 
 export const POINT_END_TYPES = [

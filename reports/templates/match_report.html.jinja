@@ -82,6 +82,12 @@
       Working with a real coach is still the right call for anything
       serious.
     </p>
+    {% if tips_from_earlier_stats %}
+    <p class="observation" style="margin-bottom: 12px;">
+      These tips were made before Rally AI recorded which stats they came
+      from, so they may describe earlier figures for this match.
+    </p>
+    {% endif %}
     {% for item in improvement_plan %}
     <div class="coaching-card">
       <div class="priority">{{ item.priority }} priority · {{ item.category }}</div>

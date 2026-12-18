@@ -797,7 +797,7 @@ def create_api_blueprint(
         except RuntimeError as exc:
             # scripts.client: no ANTHROPIC_API_KEY. Said, not a 500.
             return jsonify({"error": str(exc)}), 503
-        return jsonify(asdict(feedback))
+        return jsonify(feedback.to_dict())
 
     def _match_footage(match_id: int):
         """Film Review's footage for one finalized match, or why there is none.

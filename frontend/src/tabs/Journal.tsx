@@ -292,6 +292,15 @@ export default function Journal({ initialMatchId, onMatchIdConsumed }: JournalPr
                         animate={{ opacity: 1, y: 0 }}
                         className="mt-6 whitespace-pre-line border-t border-[var(--color-line)] pt-6 text-[15px] leading-[1.7]"
                       >
+                        {feedback.made_from_earlier_stats && (
+                          <p
+                            className="mb-3 text-[12px] text-[var(--color-dim)]"
+                            data-testid="feedback-earlier-stats"
+                          >
+                            This reflection was made before Rally AI recorded which stats it
+                            read, so it may describe earlier figures for this match.
+                          </p>
+                        )}
                         {feedback.feedback}
                       </motion.div>
                     ) : (
