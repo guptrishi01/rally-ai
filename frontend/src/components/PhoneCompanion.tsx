@@ -40,6 +40,10 @@ function pairedTime(iso: string): string {
 }
 
 function stateLabel(item: InboxSubmission): { text: string; color: string } {
+  if (item.state === 'staged' && item.metadata.kind === 'practice') {
+    // Kept as a practice session for Wall practice below; nothing was tracked.
+    return { text: 'Kept as practice', color: 'var(--color-win)' }
+  }
   if (item.state === 'staged' && item.track_video) {
     return { text: 'Sent to tracking', color: 'var(--color-win)' }
   }

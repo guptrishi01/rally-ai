@@ -3362,7 +3362,7 @@
       "settle": 600,
       "expected_console": [
         "the server responded with a status of 409 (CONFLICT)",
-    "the server responded with a status of 401 (UNAUTHORIZED)"
+        "the server responded with a status of 401 (UNAUTHORIZED)"
       ],
       "actions": [
         {
@@ -3659,6 +3659,9 @@
         },
         {
           "expect_text": "e2e wall desk"
+        },
+        {
+          "eval": "async () => { const j = await (await fetch('/api/companion')).json(); const s = j.submissions.find((x) => x.metadata.kind === 'practice' && x.metadata.note === 'e2e wall desk'); if (!s) throw new Error('not in the inbox'); const li = document.querySelector(\"[data-testid='inbox-\" + s.submission_id + \"']\"); if (!li) throw new Error('no inbox row'); const t = li.innerText.toLowerCase(); if (t.includes('sent to tracking')) throw new Error('a kept practice video reads Sent to tracking: ' + li.innerText); if (!t.includes('kept as practice')) throw new Error('no Kept as practice label: ' + li.innerText) }"
         },
         {
           "expect_text": "READY TO TRACK"

@@ -839,3 +839,16 @@ def test_a_lost_slot_file_is_asked_for_again_rather_than_failing_for_ever(
     assert done.status_code == 200, done.get_json()
     session = _only_session(client)
     assert session["track"]["state"] == "ready"
+
+
+def test_the_laptop_inbox_does_not_say_a_practice_video_went_to_tracking(client, token):
+    """critic P10: a kept practice video is not a match sent to tracking."""
+    submission_id, _ = _practice(client, token)
+
+    [item] = [
+        s for s in client.get("/api/companion").get_json()["submissions"]
+        if s["submission_id"] == submission_id
+    ]
+
+    assert item["practice"] is True
+    assert item["track_video"] is False
