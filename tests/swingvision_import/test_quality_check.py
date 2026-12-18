@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from swingvision_import.quality_check import (
     check_footage_rally_count,
+    check_result_against_sets_sheet,
     check_score_against_sets_sheet,
     check_serve_order,
     check_tracked_identity,
@@ -150,3 +151,33 @@ def test_check_footage_rally_count_reports_an_exact_match():
     (note,) = check_footage_rally_count(_sets_with_points(10), 10)
 
     assert "every point has a rally" in note
+
+
+def _sheet(*scores):
+    return [
+        RawSetRow(set_number=n, winner="", games_won=won, games_lost=lost)
+        for n, (won, lost) in enumerate(scores, start=1)
+    ]
+
+
+def test_a_win_the_sets_sheet_says_was_lost_is_noted():
+    notes = check_result_against_sets_sheet("W", _sheet((4, 6), (3, 6)))
+    assert len(notes) == 1
+    assert "W" in notes[0] and "4-6, 3-6" in notes[0]
+
+
+def test_a_loss_the_sets_sheet_says_was_won_is_noted():
+    assert check_result_against_sets_sheet("L", _sheet((6, 4), (7, 6)))
+
+
+def test_a_result_that_fits_the_sheet_is_not_noted():
+    assert check_result_against_sets_sheet("W", _sheet((6, 4), (3, 6), (7, 5))) == []
+    assert check_result_against_sets_sheet("L", _sheet((6, 4), (3, 6), (5, 7))) == []
+
+
+def test_unfinished_sets_and_no_sheet_say_nothing():
+    # A match stopped early (one set each, the third unfinished) can go either way.
+    assert check_result_against_sets_sheet("W", _sheet((4, 6), (6, 2), (2, 3))) == []
+    assert check_result_against_sets_sheet("W", []) == []
+    # A deciding match tiebreak entered as points counts for its winner.
+    assert check_result_against_sets_sheet("W", _sheet((6, 4), (4, 6), (8, 10)))
