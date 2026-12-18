@@ -236,7 +236,12 @@ export default function Journal({ initialMatchId, onMatchIdConsumed }: JournalPr
 
                 <div className="flex items-center gap-4">
                   <Magnetic>
-                    <button className="btn" onClick={handleSave} disabled={saving}>
+                    <button
+                      className="btn"
+                      onClick={handleSave}
+                      disabled={saving}
+                      data-testid="journal-save"
+                    >
                       {saving ? 'Saving…' : 'Save entry'}
                     </button>
                   </Magnetic>
@@ -248,6 +253,7 @@ export default function Journal({ initialMatchId, onMatchIdConsumed }: JournalPr
                         exit={{ opacity: 0 }}
                         className="eyebrow"
                         style={{ color: 'var(--color-win)' }}
+                        data-testid="journal-saved"
                       >
                         Saved
                       </motion.span>

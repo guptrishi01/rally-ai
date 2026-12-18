@@ -588,6 +588,48 @@
       }
     },
     {
+      "name": "journal-save",
+      "viewports": [
+        "desktop"
+      ],
+      "goto": "/",
+      "settle": 800,
+      "actions": [
+        {
+          "click": "header nav button:nth-child(2)"
+        },
+        {
+          "wait_for": "[data-testid='practice-notes-section']"
+        },
+        {
+          "fill": [
+            "main textarea",
+            "Kept the return deep."
+          ]
+        },
+        {
+          "click": "[data-testid='journal-save']"
+        },
+        {
+          "wait_for": "[data-testid='journal-saved']"
+        },
+        {
+          "wait": 900
+        }
+      ],
+      "assert": {
+        "selector_present": [
+          "[data-testid='journal-saved']"
+        ],
+        "text_absent": [
+          "Failed to save",
+          "undefined",
+          "NaN"
+        ],
+        "no_horizontal_scroll": true
+      }
+    },
+    {
       "name": "journal-practice-note",
       "goto": "/",
       "settle": 800,
