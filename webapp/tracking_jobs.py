@@ -488,7 +488,9 @@ class TrackingJobs:
                 return None
             if line.startswith("Staged: "):
                 name = Path(line[len("Staged: "):].strip()).name
-                return None if name == json_filename else name
+                if name == json_filename or not (self.pending_dir / name).is_file():
+                    return None
+                return name
         return None
 
     # ------------------------------------------------------------------
@@ -504,6 +506,8 @@ class TrackingJobs:
             (date, opponent, video, started_at, launches) plus `state`:
             "ready" (prepared, never started - waiting for Start on the
             laptop), "running", "staged" (the staged file is there - review it),
+            "staged_elsewhere" (finished, but the tracker staged it under
+            another name, given in `staged_as` - review that file),
             "failed" (the process exited with an error, shown in
             `error`) or "interrupted" (the process is gone without
             staging or an error - the server or machine restarted; resume
@@ -521,21 +525,20 @@ class TrackingJobs:
         progress = self._progress(json_filename)
         staged = (self.pending_dir / json_filename).exists()
         error = None
+        staged_as = None
         if staged and (not alive or (progress or {}).get("stage") in ("staged", "skipped")):
             state = "staged"
         elif alive:
             state = "running"
         elif not record.get("launches", 1):
             state = "ready"
+        elif (elsewhere := self._staged_elsewhere(json_filename)) is not None:
+            # Finished, under the name the tracker allocated when it staged:
+            # nothing to resume - review that file.
+            state, staged_as = "staged_elsewhere", elsewhere
         else:
             code = self._exit_code(record)
             error = self._last_error(json_filename)
-            elsewhere = self._staged_elsewhere(json_filename)
-            if elsewhere is not None and not error:
-                error = (
-                    f"The tracker staged this match as {elsewhere}, not under the name this "
-                    "job expected; open it from 'Staged, not yet loaded'."
-                )
             if code not in (None, 0) or error:
                 state = "failed"
                 error = error or f"The tracking process stopped with exit code {code}."
@@ -553,7 +556,12 @@ class TrackingJobs:
             "alive": alive,
             "error": error,
             "progress": progress,
-            "loaded_match_id": self._loaded_match_id(json_filename) if staged else None,
+            "staged_as": staged_as,
+            "loaded_match_id": (
+                self._loaded_match_id(staged_as or json_filename)
+                if staged or staged_as
+                else None
+            ),
         }
 
     def _loaded_match_id(self, json_filename: str) -> int | None:
@@ -803,6 +811,10 @@ class TrackingJobs:
             raise TrackingJobConflict("This match is still being tracked.")
         if current["state"] == "staged":
             raise TrackingJobConflict("This match is already staged - review it instead.")
+        if current["state"] == "staged_elsewhere":
+            raise TrackingJobConflict(
+                f"This match is already staged, as {current['staged_as']} - review it instead."
+            )
         if self.running():
             raise TrackingJobConflict(
                 "Another match is being tracked right now; resume this one when it finishes."

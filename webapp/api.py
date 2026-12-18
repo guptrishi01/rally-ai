@@ -1306,7 +1306,7 @@ def create_api_blueprint(
             raise _TrackRefused(409, str(exc)) from exc
         return status, saved
 
-    def _carry_journal(json_filename: str) -> None:
+    def _carry_journal(json_filename: str, staged_as: str | None = None) -> None:
         """Writes a tracking job's pros, cons and notes onto its staged match.
 
         Typed with the video (on the phone or the dashboard's track form),
@@ -1323,16 +1323,19 @@ def create_api_blueprint(
 
         Args:
             json_filename: The job's staged JSON filename.
+            staged_as: The file the tracker actually staged the match as,
+                when that is not the job's own name.
         """
         journal = tracking_jobs.journal(json_filename)
         if not journal:
             return
-        json_path = _resolve_pending_path(json_filename)
+        target = staged_as or json_filename
+        json_path = _resolve_pending_path(target)
         if json_path is None:
             return
         # Checked once per version of the staged file: it is megabytes for a
         # whole match, and this runs on every poll of the job list.
-        checked = _journal_checked.get(json_filename)
+        checked = _journal_checked.get(target)
         if checked is not None and checked == _carry_key(json_path, journal):
             return
         with pending_lock(json_path):
@@ -1344,17 +1347,17 @@ def create_api_blueprint(
                 # Not the tracker's staging: another match against that
                 # opponent that day, imported from an export before the
                 # tracker finished, took the name the job was keyed on.
-                _journal_checked[json_filename] = _carry_key(json_path, journal)
+                _journal_checked[target] = _carry_key(json_path, journal)
                 return
             missing = {key: text for key, text in journal.items() if not getattr(record, key)}
             if not missing:
-                _journal_checked[json_filename] = _carry_key(json_path, journal)
+                _journal_checked[target] = _carry_key(json_path, journal)
                 return
             for key, text in missing.items():
                 setattr(record, key, text)
             record.pending_name = json_path.name
             save_pending(record, json_path.parent)
-            _journal_checked[json_filename] = _carry_key(json_path, journal)
+            _journal_checked[target] = _carry_key(json_path, journal)
         logger.info("Carried %s into %s", ", ".join(missing), json_path.name)
 
     _journal_checked: dict[str, tuple] = {}
@@ -1369,8 +1372,8 @@ def create_api_blueprint(
 
     def _job_status(status: dict | None) -> dict | None:
         """A job's status, its journal carried first when it is staged."""
-        if status is not None and status["state"] == "staged":
-            _carry_journal(status["json_filename"])
+        if status is not None and status["state"] in ("staged", "staged_elsewhere"):
+            _carry_journal(status["json_filename"], status.get("staged_as"))
         return status
 
     @api.post("/track")
