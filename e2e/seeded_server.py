@@ -719,6 +719,10 @@ def build(seed_dir: Path) -> tuple[ImportConfig, WebAppConfig]:
     from e2e.practice_review_seed import seed as seed_practice_review
 
     seed_practice_review(web.media_dir)
+    # A staged tracked match with its recording, for match footage review.
+    from e2e.match_review_seed import seed as seed_match_review
+
+    seed_match_review(imports.pending_dir, web.media_dir)
     return imports, web
 
 
