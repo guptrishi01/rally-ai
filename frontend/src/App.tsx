@@ -14,6 +14,7 @@ const Journal = lazy(() => import('./tabs/Journal'))
 const Statistics = lazy(() => import('./tabs/Statistics'))
 const FilmReview = lazy(() => import('./tabs/FilmReview'))
 const LabelTool = lazy(() => import('./label/LabelTool'))
+const PracticeReview = lazy(() => import('./practice/PracticeReview'))
 
 /** `#/label` (match list) or `#/label/<staged file>`; undefined elsewhere. */
 function labelRoute(hash: string): string | null | undefined {
@@ -104,6 +105,14 @@ export default function App() {
   // The labelling tool is a page of its own: no masthead, and no custom
   // cursor trailing over a ball a few pixels wide.
   const labelling = labelRoute(hash)
+  const practiceReview = hash.match(/^#\/practice-review\/([^/?#]+)/)?.[1]
+  if (practiceReview) {
+    return (
+      <Suspense fallback={<Skeleton className="h-96" />}>
+        <PracticeReview key={practiceReview} sessionId={decodeURIComponent(practiceReview)} />
+      </Suspense>
+    )
+  }
   if (labelling !== undefined) {
     return (
       <Suspense fallback={<Skeleton className="h-96" />}>
