@@ -348,10 +348,34 @@ def test_a_set_made_only_by_the_entered_score_is_not_counted_as_found():
         "Games come from changes of server: 7 game(s) in 1 set(s) "
         "(the score you entered has 2), 0 served by both players."
     )
-    assert "(unreviewed): 4-3 against the score you entered (6-4, 6-3)." in notes[0]
+    assert "7 of 7 games have a known finish: 4-3 against the score you entered (6-4, 6-3)." in notes[0]
     assert "0-0" not in notes[0]
     # The empty set is still a discrepancy the reviewer has to see.
     assert any(n.startswith("Set 2 has 0 game(s)") for n in notes[1:])
+
+
+def test_a_tally_from_unreviewed_winners_says_so_and_how_many_games_it_counts():
+    """On the real 2026-08-21 export the step showed 3-2, 2-1 against an
+    entered 7-6, 6-2 as if they were scores: 8 of 21 games had a known
+    finish, all from guessed winners."""
+    games = _six_two()
+    games[2] = _game(True, [True, True, False])
+    unreviewed = _record(games, gr.build_target([(6, 2)], parse_score("6-2")), reviewed=False)
+
+    note = gr.summary_notes(unreviewed)[0]
+    assert (
+        "Set tallies so far, from unreviewed point winners - 7 of 8 games have a known "
+        "finish: 5-2 against the score you entered (6-2)." in note
+    )
+    body = gr.payload(unreviewed)
+    assert body["sets"][0]["known_games"] == 7
+    assert body["sets"][0]["unreviewed_points"] == 31
+
+    reviewed = _record(games, gr.build_target([(6, 2)], parse_score("6-2")))
+    assert "Set tallies so far, 7 of 8 games have a known finish: 5-2" in (
+        gr.summary_notes(reviewed)[0]
+    )
+    assert gr.payload(reviewed)["sets"][0]["unreviewed_points"] == 0
 
 
 def test_payload_carries_points_keys_footage_times_and_audit():

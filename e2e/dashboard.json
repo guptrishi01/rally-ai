@@ -505,6 +505,37 @@
       }
     },
     {
+      "name": "review-games-tally-labelled",
+      "goto": "/",
+      "settle": 1200,
+      "actions": [
+        {
+          "click": "[data-testid='resume-2026-09-07_Riley.json']"
+        },
+        {
+          "wait_for": "[data-testid='games-sets']"
+        },
+        {
+          "wait": 800
+        }
+      ],
+      "assert": {
+        "selector_present": [
+          "[data-testid='games-counted-note-1']"
+        ],
+        "text_present": [
+          "from unreviewed point winners",
+          "games have a known finish"
+        ],
+        "text_absent": [
+          "undefined",
+          "NaN",
+          "[object Object]"
+        ],
+        "no_horizontal_scroll": true
+      }
+    },
+    {
       "name": "review-games-load-retry",
       "viewports": [
         "desktop"
