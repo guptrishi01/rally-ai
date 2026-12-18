@@ -51,7 +51,7 @@ from pathlib import Path
 
 import numpy as np
 
-from swingvision_import import reconstruct, sources
+from swingvision_import import games_review, reconstruct, sources
 from swingvision_import.parse import SwingVisionParser
 from swingvision_import.raw import RawShotRow
 from swingvision_import.records import MatchRecord, PointRecord
@@ -764,9 +764,13 @@ def samples_from_record(
     by_point = reconstruct.group_shots_by_point([s for s in shots if s.stroke != "Feed"])
     samples: list[PointSample] = []
     missing = 0
+    # Marked not played in Games & sets: not part of the match (nor of SQL),
+    # so neither drawn nor counted in the score replay.
+    set_aside = games_review.not_played_points(record)
     for set_record in record.sets:
-        pressures = _pressure_flags(set_record.points)
-        for point, pressure in zip(set_record.points, pressures):
+        played = [p for p in set_record.points if p.source_point_number not in set_aside]
+        pressures = _pressure_flags(played)
+        for point, pressure in zip(played, pressures):
             point_shots = by_point.get(point.source_point_number or -1)
             if not point_shots:
                 missing += 1
