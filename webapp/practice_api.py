@@ -36,6 +36,7 @@ from .submissions import (
     Submission,
     SubmissionStore,
 )
+from .tracking_jobs import BodyError, json_object_body
 
 logger = logging.getLogger(__name__)
 
@@ -276,8 +277,10 @@ class PracticeRoutes:
         @laptop_only
         def practice_track(session_id: str):
             """Starts tracking. Body: {"minutes": optional N, "hand": "right"|"left"}."""
-            body = request.get_json(force=True, silent=True)
-            body = body if isinstance(body, dict) else {}
+            try:
+                body = json_object_body(request)
+            except BodyError as exc:
+                return jsonify({"error": str(exc)}), 400
 
             def start():
                 minutes = _number(body.get("minutes"), "minutes")
@@ -290,8 +293,10 @@ class PracticeRoutes:
         @laptop_only
         def practice_resume(session_id: str):
             """Relaunches a stopped job with its own arguments. Body: {"kind"}."""
-            body = request.get_json(force=True, silent=True)
-            body = body if isinstance(body, dict) else {}
+            try:
+                body = json_object_body(request)
+            except BodyError as exc:
+                return jsonify({"error": str(exc)}), 400
             return _answer(lambda: jobs.resume(session_id, str(body.get("kind") or "")), 202)
 
         @api.post("/practice/<session_id>/render")
@@ -302,8 +307,10 @@ class PracticeRoutes:
             Body: {"mode": "longest", "rallies": N} | {"mode": "range",
             "start_minutes": a, "end_minutes": b} | {"mode": "all"}.
             """
-            body = request.get_json(force=True, silent=True)
-            body = body if isinstance(body, dict) else {}
+            try:
+                body = json_object_body(request)
+            except BodyError as exc:
+                return jsonify({"error": str(exc)}), 400
 
             def render():
                 mode = str(body.get("mode") or "longest")

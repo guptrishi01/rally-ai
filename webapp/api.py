@@ -106,11 +106,13 @@ from .submissions import (
 )
 from .tracking_jobs import (
     JOURNAL_FIELDS,
+    BodyError,
     Launcher,
     TrackingJobConflict,
     TrackingJobError,
     TrackingJobs,
     clean_journal,
+    json_object_body,
 )
 from .uploads import (
     match_slug,
@@ -1418,7 +1420,10 @@ def create_api_blueprint(
         never from a phone. Body: {"ball_detector": one of TRACK_DETECTORS}
         (optional; the default otherwise).
         """
-        body = request.get_json(force=True, silent=True) or {}
+        try:
+            body = json_object_body(request)
+        except BodyError as exc:
+            return jsonify({"error": str(exc)}), 400
         try:
             extra = _detector_args(body.get("ball_detector"))
         except ValueError as exc:

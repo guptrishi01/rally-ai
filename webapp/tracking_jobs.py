@@ -127,6 +127,35 @@ def clean_journal(journal: dict | None) -> dict[str, str]:
     return kept
 
 
+
+class BodyError(ValueError):
+    """A request body that is present but is not a JSON object."""
+
+
+def json_object_body(request) -> dict:
+    """A job route's optional JSON body, as a dict.
+
+    No body at all is {} (every field is optional). A body that is not a
+    JSON object - a list, a string, a number, null or broken JSON - is
+    refused rather than read as {}: reading it as {} started a job with
+    default settings nobody asked for, and calling `.get` on it was a 500.
+
+    Args:
+        request: The Flask request.
+
+    Returns:
+        The body.
+
+    Raises:
+        BodyError: When a body was sent and it is not a JSON object.
+    """
+    if not request.get_data(cache=True):
+        return {}
+    body = request.get_json(force=True, silent=True)
+    if not isinstance(body, dict):
+        raise BodyError("The request body must be a JSON object.")
+    return body
+
 class TrackingJobError(Exception):
     """A request about a tracking job that cannot be honoured as asked."""
 
