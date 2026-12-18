@@ -52,6 +52,7 @@ from outputs.practice_overlay import (  # noqa: E402
 )
 from tracking import models  # noqa: E402
 from tracking import video as video_stage  # noqa: E402
+from tracking.awake import awake_while  # noqa: E402
 from tracking.practice import truth as truth_stage  # noqa: E402
 from tracking.practice.session import load_session  # noqa: E402
 
@@ -133,6 +134,7 @@ def default_out(session: Path) -> Path:
     return DEFAULT_FOLDER / f"{stem}.mp4"
 
 
+@awake_while
 def main(argv: list[str] | None = None) -> int:
     """Parses the arguments, renders the overlay and reports.
 

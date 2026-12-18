@@ -61,6 +61,7 @@ from tracking import models, rules  # noqa: E402
 from tracking import timing as timing_stage  # noqa: E402
 from tracking import video as video_stage  # noqa: E402
 from tracking.assemble import MatchSetup, TrackingBlock  # noqa: E402
+from tracking.awake import awake_while  # noqa: E402
 from tracking.ball import (  # noqa: E402
     HeatmapBallDetector,
     HeatmapV2Detector,
@@ -742,6 +743,7 @@ def _match_date(args: argparse.Namespace) -> str:
     return found
 
 
+@awake_while
 def main(argv: list[str] | None = None) -> int:
     """Parses the arguments, tracks and stages the match, and reports.
 
