@@ -1330,6 +1330,11 @@ def create_api_blueprint(
         json_path = _resolve_pending_path(json_filename)
         if json_path is None:
             return
+        # Checked once per version of the staged file: it is megabytes for a
+        # whole match, and this runs on every poll of the job list.
+        checked = _journal_checked.get(json_filename)
+        if checked is not None and checked == _carry_key(json_path, journal):
+            return
         with pending_lock(json_path):
             try:
                 record = load_pending(json_path)
@@ -1339,15 +1344,28 @@ def create_api_blueprint(
                 # Not the tracker's staging: another match against that
                 # opponent that day, imported from an export before the
                 # tracker finished, took the name the job was keyed on.
+                _journal_checked[json_filename] = _carry_key(json_path, journal)
                 return
             missing = {key: text for key, text in journal.items() if not getattr(record, key)}
             if not missing:
+                _journal_checked[json_filename] = _carry_key(json_path, journal)
                 return
             for key, text in missing.items():
                 setattr(record, key, text)
             record.pending_name = json_path.name
             save_pending(record, json_path.parent)
+            _journal_checked[json_filename] = _carry_key(json_path, journal)
         logger.info("Carried %s into %s", ", ".join(missing), json_path.name)
+
+    _journal_checked: dict[str, tuple] = {}
+
+    def _carry_key(json_path: Path, journal: dict) -> tuple | None:
+        """The staged file's version and the journal a carry was checked against."""
+        try:
+            stat = json_path.stat()
+        except OSError:
+            return None
+        return (stat.st_mtime_ns, stat.st_size, tuple(sorted(journal.items())))
 
     def _job_status(status: dict | None) -> dict | None:
         """A job's status, its journal carried first when it is staged."""

@@ -359,6 +359,9 @@ class TrackingJobs:
     other_work: Callable[[], str | None] = lambda: None
     _processes: dict[str, Process] = field(default_factory=dict, init=False, repr=False)
     _changing: RLock = field(default_factory=RLock, init=False, repr=False)
+    _loaded_ids: dict[str, tuple[tuple[int, int], int | None]] = field(
+        default_factory=dict, init=False, repr=False
+    )
 
     @property
     def work_dir(self) -> Path:
@@ -560,12 +563,22 @@ class TrackingJobs:
         never imports the import pipeline. An unreadable file, or one not
         yet finalized, gives None.
         """
+        path = self.pending_dir / json_filename
         try:
-            record = json.loads((self.pending_dir / json_filename).read_text(encoding="utf-8"))
+            stat = path.stat()
+            key = (stat.st_mtime_ns, stat.st_size)
+            cached = self._loaded_ids.get(json_filename)
+            if cached is not None and cached[0] == key:
+                return cached[1]
+            record = json.loads(path.read_text(encoding="utf-8"))
         except (OSError, ValueError):
             return None
         value = record.get("loaded_match_id") if isinstance(record, dict) else None
-        return value if isinstance(value, int) and not isinstance(value, bool) else None
+        found = value if isinstance(value, int) and not isinstance(value, bool) else None
+        # A staged whole match is megabytes of JSON and the job list is
+        # polled every few seconds: parsed again only when the file changes.
+        self._loaded_ids[json_filename] = (key, found)
+        return found
 
     def list(self) -> list[dict]:
         """Describes every job, most recently started first.
