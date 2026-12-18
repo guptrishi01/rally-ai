@@ -322,6 +322,26 @@ def test_career_stats_from_matches_finds_highlights_regardless_of_input_order():
     assert stats.most_aces_in_a_match.value == 7
 
 
+def test_no_ace_in_any_match_is_no_highlight():
+    """'Most aces: 0' would single out an arbitrary match for nothing."""
+    matches = [
+        _match_stats(1, "2026-08-01", "Alex", "W", aces=0),
+        _match_stats(2, "2026-08-08", "Sam", "L", aces=0),
+    ]
+
+    assert career_stats_from_matches(matches).most_aces_in_a_match is None
+
+
+def test_a_tie_for_most_aces_goes_to_the_latest_match():
+    matches = [
+        _match_stats(1, "2026-08-01", "Alex", "W", aces=3),
+        _match_stats(2, "2026-08-08", "Sam", "L", aces=3),
+    ]
+
+    assert career_stats_from_matches(matches).most_aces_in_a_match.match_id == 2
+    assert career_stats_from_matches(matches[::-1]).most_aces_in_a_match.match_id == 2
+
+
 def test_update_journal_fields_persists_new_pros_cons_notes(tmp_path: Path):
     connection, match_id = _seed_match(tmp_path)
 
