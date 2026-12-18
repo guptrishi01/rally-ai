@@ -667,7 +667,10 @@ def test_a_wrong_code_revokes_nothing_even_with_a_real_token(client):
 
 def test_a_non_object_pair_body_is_refused_not_crashed(client):
     response = client.post("/api/pair", json=["code"], environ_base=_LAN)
-    assert response.status_code == 401
+    # A plain 400 (coordinator, round 3): a malformed body is not a guess at
+    # a code, so it is refused before the guess limits count it.
+    assert response.status_code == 400
+    assert "JSON object" in response.get_json()["error"]
 
 
 def test_device_entries_carry_when_they_paired_to_the_minute(client):

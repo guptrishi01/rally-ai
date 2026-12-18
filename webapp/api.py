@@ -246,6 +246,28 @@ STAGING_OS_ERROR = (
 )
 
 
+def _json_object() -> dict | None:
+    """The request's JSON body when it is an object, else None.
+
+    `request.get_json(...) or {}` lets a list, string, number or true
+    through (each is truthy), and the route's `.get` then raised - a 500
+    with no words. A route calls this and answers `_not_a_json_object()`.
+
+    Returns:
+        The body as a dict ({} when there is no body at all, as before),
+        or None when it is unreadable or any other JSON value.
+    """
+    if not request.get_data(cache=True):
+        return {}
+    body = request.get_json(force=True, silent=True)
+    return body if isinstance(body, dict) else None
+
+
+def _not_a_json_object():
+    """The 400 for a body that is not a JSON object."""
+    return jsonify({"error": "The request body must be a JSON object."}), 400
+
+
 def _staging_failure_reason(exc: BaseException) -> str:
     """The sentence a failed staging shows the uploader and stores.
 
@@ -730,7 +752,9 @@ def create_api_blueprint(
 
     @api.put("/matches/<int:match_id>/journal")
     def update_journal(match_id: int):
-        body = request.get_json(force=True, silent=True) or {}
+        body = _json_object()
+        if body is None:
+            return _not_a_json_object()
         connection = _connection()
         try:
             try:
@@ -750,7 +774,9 @@ def create_api_blueprint(
 
     @api.post("/matches/<int:match_id>/coach")
     def coach(match_id: int):
-        body = request.get_json(force=True, silent=True) or {}
+        body = _json_object()
+        if body is None:
+            return _not_a_json_object()
         journal_text = body.get("journal_text", "")
         force = bool(body.get("force", False))
 
@@ -1407,7 +1433,9 @@ def create_api_blueprint(
         never from a phone. Body: {"ball_detector": one of TRACK_DETECTORS}
         (optional; the default otherwise).
         """
-        body = request.get_json(force=True, silent=True) or {}
+        body = _json_object()
+        if body is None:
+            return _not_a_json_object()
         try:
             extra = _detector_args(body.get("ball_detector"))
         except ValueError as exc:
@@ -1565,8 +1593,10 @@ def create_api_blueprint(
         when the code is valid, so this route cannot be used to revoke
         anything without both.
         """
-        body = request.get_json(force=True, silent=True)
-        body = body if isinstance(body, dict) else {}
+        body = _json_object()
+        if body is None:
+            # Not a guess at a code: refused before the guess limits count it.
+            return _not_a_json_object()
         replaces = body.get("replaces")
         replaced = (_bearer_token(), replaces.strip() if isinstance(replaces, str) else "")
         # Wrong guesses are limited per address and in total
@@ -1740,7 +1770,9 @@ def create_api_blueprint(
         ownership was kept) is claimed by the first device to send its key;
         another device sending a key already owned gets 409 and nothing.
         """
-        body = request.get_json(force=True, silent=True) or {}
+        body = _json_object()
+        if body is None:
+            return _not_a_json_object()
         try:
             if is_practice_metadata(body.get("metadata")):
                 # A wall-practice video: a date and a note, never a match.
@@ -2062,7 +2094,9 @@ def create_api_blueprint(
         again. Ownership and the staging lock are enforced by
         require_paired_device, as for every route under a submission.
         """
-        body = request.get_json(force=True, silent=True) or {}
+        body = _json_object()
+        if body is None:
+            return _not_a_json_object()
         if not consent_given(body.get("recording_consent")):
             return jsonify(
                 {"error": "Tick the box to confirm everyone filmed agreed to being recorded."}
