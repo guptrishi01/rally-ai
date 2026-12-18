@@ -420,17 +420,24 @@ def _multipart(fields: dict[str, str], files: dict[str, tuple[str, bytes]]):
 # --------------------------------------------------------------------------
 
 
-def _stage(base: str, sets, no_ad: bool = False) -> str:
+def _stage(
+    base: str,
+    sets,
+    no_ad: bool = False,
+    *,
+    final_score: str = "6-4, 7-6(4)",
+    export_name: str = "hand_count.xlsx",
+) -> str:
     body, headers = _multipart(
         {
             "date": "2026-12-01",
             "opponent": "Hand Count",
             "result": "W",
-            "final_score": "6-4, 7-6(4)",
+            "final_score": final_score,
             "tracked_identity": HOST,
             **({"no_ad": "on"} if no_ad else {}),
         },
-        {"xlsx_files": ("hand_count.xlsx", export_bytes(sets))},
+        {"xlsx_files": (export_name, export_bytes(sets))},
     )
     status, data = _call("POST", f"{base}/api/import", raw=body, headers=headers)
     assert status == 200, data
@@ -758,3 +765,37 @@ def test_a_double_clicked_finalize_loads_the_match_once(server):
     assert statuses[0] == 200 and statuses.count(200) == 1, answers
     status, matches = _json("GET", f"{server}/api/matches")
     assert len(matches) == 1
+
+
+def test_two_matches_one_day_one_opponent_each_export_their_own_points(server):
+    """The second match's staged file is <date>_<opponent>-2.json; every
+    surface that reads staged data for a finalized match must find it by
+    the match's id, not by its date and opponent (which name the first)."""
+    long_sets = build_match()
+    long_truth = [p for games in long_sets for g in games for p in g.points]
+    short_sets = [build_match()[0]]
+    short_truth = [p for games in short_sets for g in games for p in g.points]
+    first = _stage(server, long_sets)
+    _review_everything(server, first, long_truth)
+    status, body = _json("POST", f"{server}/api/pending/{first}/finalize")
+    assert status == 200, body
+    long_id = body["match_id"]
+    second = _stage(server, short_sets, final_score="6-4", export_name="second.xlsx")
+    assert second != first
+    _review_everything(server, second, short_truth)
+    status, body = _json("POST", f"{server}/api/pending/{second}/finalize")
+    assert status == 200, body
+    short_id = body["match_id"]
+
+    for match_id, truth in ((long_id, long_truth), (short_id, short_truth)):
+        status, document = _json("GET", f"{server}/api/matches/{match_id}/export?format=json")
+        assert status == 200
+        assert len(document["points"]) == len(truth), match_id
+        # Joined with its own staged file (shots, review provenance), never
+        # refused as "a staged JSON ... differ[s]" - that was the other match's.
+        assert "differ from the finalized" not in json.dumps(document), match_id
+        status, placement = _json("GET", f"{server}/api/matches/{match_id}/placement")
+        assert status == 200
+        assert placement.get("available") is not False or "no longer on disk" not in (
+            placement.get("reason") or ""
+        )
