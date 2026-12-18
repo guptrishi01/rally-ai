@@ -249,6 +249,23 @@ def process_started(pid: int) -> float | None:
         return None
 
 
+def windows_job_flags() -> int:  # pragma: no cover - exercised on Windows only
+    """The Windows creation flags a detached tracking or practice job is started with.
+
+    A new process group keeps the server's Ctrl+C (and its console closing)
+    away from the job, so it outlives the server. CREATE_NO_WINDOW, not
+    DETACHED_PROCESS: a process with no console at all makes every console
+    program it starts - ffmpeg, for each decode - open a new, visible
+    terminal window (seen on a real web-launched run; closing one kills the
+    decode). With CREATE_NO_WINDOW the job has a hidden console, which its
+    children share.
+
+    Returns:
+        The flags for `subprocess.Popen(creationflags=...)`.
+    """
+    return subprocess.CREATE_NEW_PROCESS_GROUP | subprocess.CREATE_NO_WINDOW
+
+
 class SubprocessLauncher:
     """Starts `scripts/track_match.py` as a detached child process.
 
@@ -271,9 +288,7 @@ class SubprocessLauncher:
         log_path.parent.mkdir(parents=True, exist_ok=True)
         options: dict = {}
         if sys.platform == "win32":  # pragma: no cover - platform branch
-            options["creationflags"] = (
-                subprocess.CREATE_NEW_PROCESS_GROUP | subprocess.DETACHED_PROCESS
-            )
+            options["creationflags"] = windows_job_flags()
         else:  # pragma: no cover - platform branch
             options["start_new_session"] = True
         with open(log_path, "ab") as log:

@@ -822,5 +822,7 @@ def test_the_real_launcher_runs_the_script_detached(tmp_path, monkeypatch):
     assert seen["options"]["env"]["PYTHONUNBUFFERED"] == "1"
     if os.name == "nt":
         flags = seen["options"]["creationflags"]
-        assert flags & subprocess.DETACHED_PROCESS
+        # Detached by its own hidden console and process group, not DETACHED_PROCESS
+        # (which made every ffmpeg child open a visible window).
+        assert flags & subprocess.CREATE_NO_WINDOW and flags & subprocess.CREATE_NEW_PROCESS_GROUP
     assert time.time() > 0

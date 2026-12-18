@@ -55,7 +55,13 @@ from swingvision_import.review import retry_while_busy
 from tracking.practice.positions import positions_statement
 
 from .integrity import sha256_file
-from .tracking_jobs import Process, pid_alive, process_started, tracker_env
+from .tracking_jobs import (
+    Process,
+    pid_alive,
+    process_started,
+    tracker_env,
+    windows_job_flags,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -271,9 +277,7 @@ class ScriptLauncher:
         log_path.parent.mkdir(parents=True, exist_ok=True)
         options: dict = {}
         if sys.platform == "win32":  # pragma: no cover - platform branch
-            options["creationflags"] = (
-                subprocess.CREATE_NEW_PROCESS_GROUP | subprocess.DETACHED_PROCESS
-            )
+            options["creationflags"] = windows_job_flags()
         else:  # pragma: no cover - platform branch
             options["start_new_session"] = True
         with open(log_path, "ab") as log:
