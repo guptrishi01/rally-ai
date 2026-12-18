@@ -59,6 +59,7 @@ from swingvision_import.records import MatchRecord, parse_footage_rally_count
 from swingvision_import.review import (
     ReviewClosedError,
     ReviewInProgressError,
+    ensure_open,
     find_loaded_pending,
     load_pending,
     pending_lock,
@@ -2888,6 +2889,10 @@ def create_api_blueprint(
         record, failure = _load(json_path)
         if failure:
             return failure
+        try:
+            ensure_open(record)
+        except ReviewClosedError as exc:
+            return jsonify({"error": str(exc)}), 409
         videos, reason = _match_videos(record)
         if reason:
             return jsonify({"error": reason}), 400
@@ -2949,8 +2954,15 @@ def create_api_blueprint(
         if json_path is None:
             return jsonify({"error": "Pending match not found."}), 404
 
-        client = get_anthropic_client()
-        pipeline.suggest(client, json_path)
+        record, failure = _load(json_path)
+        if failure:
+            return failure
+        try:
+            # Refused before a client is built: a closed review spends nothing.
+            ensure_open(record)
+            pipeline.suggest(get_anthropic_client(), json_path)
+        except ReviewClosedError as exc:
+            return jsonify({"error": str(exc)}), 409
         return pending_detail(json_filename)
 
     @api.post("/pending/<path:json_filename>/confirm-point")
