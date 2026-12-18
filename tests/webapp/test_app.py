@@ -1172,3 +1172,59 @@ def test_footage_check_on_a_loaded_match_is_refused_before_a_job_starts(
 
     assert response.status_code == 409
     assert "already loaded" in response.get_json()["error"]
+
+
+def test_coach_replies_are_cached_in_the_apps_own_folder_not_the_repo(
+    client, finalized_match_id, webapp_config, monkeypatch
+):
+    """Running the tests must never overwrite a real reflection in ai/."""
+    monkeypatch.setattr("webapp.api.get_anthropic_client", lambda: _FakeCoachClient())
+
+    client.post(f"/api/matches/{finalized_match_id}/coach", json={"journal_text": "x"})
+
+    assert (webapp_config.coach.journal_feedback_dir / f"{finalized_match_id}.json").exists()
+
+
+def test_a_cached_reflection_needs_no_api_key(client, finalized_match_id, monkeypatch):
+    monkeypatch.setattr("webapp.api.get_anthropic_client", lambda: _FakeCoachClient())
+    client.post(f"/api/matches/{finalized_match_id}/coach", json={"journal_text": "x"})
+
+    def no_key():
+        raise RuntimeError("ANTHROPIC_API_KEY is not set.")
+
+    monkeypatch.setattr("webapp.api.get_anthropic_client", no_key)
+    response = client.post(f"/api/matches/{finalized_match_id}/coach", json={"journal_text": "x"})
+
+    assert response.status_code == 200
+    assert response.get_json()["feedback"] == "Great serving today - keep it up."
+
+
+def test_no_api_key_is_said_plainly_not_a_500(client, finalized_match_id, monkeypatch):
+    def no_key():
+        raise RuntimeError("ANTHROPIC_API_KEY is not set.")
+
+    monkeypatch.setattr("webapp.api.get_anthropic_client", no_key)
+    for url in (
+        f"/api/matches/{finalized_match_id}/coach",
+        "/api/pending/missing.json/suggest",
+    ):
+        response = client.post(url, json={"journal_text": "y"})
+        assert response.status_code in (404, 503), url
+    response = client.post(f"/api/matches/{finalized_match_id}/coach", json={"journal_text": "y"})
+    assert response.status_code == 503
+    assert "ANTHROPIC_API_KEY" in response.get_json()["error"]
+
+
+def test_a_failed_reflection_is_a_502_with_the_reason(client, finalized_match_id, monkeypatch):
+    class Broken:
+        class messages:  # noqa: N801 - shaped like the SDK
+            @staticmethod
+            def create(**kwargs):
+                return FakeMessage(content=[FakeTextBlock(text="not json")])
+
+    monkeypatch.setattr("webapp.api.get_anthropic_client", lambda: Broken())
+
+    response = client.post(f"/api/matches/{finalized_match_id}/coach", json={"journal_text": "z"})
+
+    assert response.status_code == 502
+    assert response.get_json()["error"]
