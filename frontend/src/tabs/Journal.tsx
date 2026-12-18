@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from 'react'
 import { AnimatePresence, motion } from 'motion/react'
 import { api, ApiError } from '../api'
+import { begin, finish } from '../inFlight'
 import type { JournalFeedback, MatchStats } from '../types'
 import Panel from '../components/Panel'
 import Skeleton from '../components/Skeleton'
@@ -57,7 +58,10 @@ export default function Journal({ initialMatchId, onMatchIdConsumed }: JournalPr
   const [saveError, setSaveError] = useState<string | null>(null)
 
   const [feedback, setFeedback] = useState<JournalFeedback | null>(null)
-  const [coaching, setCoaching] = useState(false)
+  // Reflections in flight, per match: the ref is the guard (read at once),
+  // the state its copy for rendering.
+  const coachingFor = useRef<ReadonlySet<number>>(new Set())
+  const [coachingIds, setCoachingIds] = useState<ReadonlySet<number>>(new Set())
   const [coachError, setCoachError] = useState<string | null>(null)
 
   const [loadError, setLoadError] = useState<unknown>(null)
@@ -128,7 +132,11 @@ export default function Journal({ initialMatchId, onMatchIdConsumed }: JournalPr
   async function handleCoach(force: boolean) {
     if (!selected) return
     const forMatch = selected.match_id
-    setCoaching(true)
+    // Already asked for this match and not answered yet: never pay twice.
+    const started = begin(coachingFor.current, forMatch)
+    if (started === null) return
+    coachingFor.current = started
+    setCoachingIds(started)
     setCoachError(null)
     try {
       const journalText = [pros, cons, notes].filter(Boolean).join('\n\n')
@@ -140,9 +148,13 @@ export default function Journal({ initialMatchId, onMatchIdConsumed }: JournalPr
         setCoachError(err instanceof ApiError ? err.message : 'Failed to get a reflection.')
       }
     } finally {
-      setCoaching(false)
+      // Only this match's request is over; another match's may still be out.
+      coachingFor.current = finish(coachingFor.current, forMatch)
+      setCoachingIds(coachingFor.current)
     }
   }
+
+  const coaching = selected !== null && coachingIds.has(selected.match_id)
 
   if (matches === null && loadError !== null) {
     return (
