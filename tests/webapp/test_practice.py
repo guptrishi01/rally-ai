@@ -794,6 +794,57 @@ def test_remove_refuses_while_running_then_deletes_everything(
     assert client.delete(f"/api/practice/{session_id}").status_code == 404
 
 
+def test_a_session_with_a_file_held_open_is_not_half_removed(
+    client, token, practice_launcher, webapp_config, monkeypatch
+):
+    """Critic T5: on Windows a file held open (the video playing, antivirus)
+    stops a delete part-way. Nothing may go until everything can, and the
+    answer says why - never a 500 with item.json gone and the rest orphaned."""
+    import shutil
+
+    _practice(client, token)
+    session_id = _only_session(client)["session_id"]
+    folder = webapp_config.media_dir / "practice" / session_id
+
+    def held_open(src, dst):
+        raise PermissionError(13, "The process cannot access the file", str(src))
+
+    def half(path, *args, **kwargs):
+        (Path(path) / "item.json").unlink()
+        raise PermissionError(13, "in use", str(path))
+
+    monkeypatch.setattr(os, "replace", held_open)
+    monkeypatch.setattr(os, "rename", held_open)
+    monkeypatch.setattr(shutil, "rmtree", half)
+    response = client.delete(f"/api/practice/{session_id}")
+    assert response.status_code == 409
+    assert "open" in response.get_json()["error"]
+    assert (folder / "item.json").exists()
+    assert _only_session(client)["session_id"] == session_id
+
+
+def test_a_removed_session_whose_leftovers_are_locked_is_gone_and_swept_later(
+    client, token, practice_launcher, webapp_config, monkeypatch
+):
+    import shutil
+
+    _practice(client, token, key="one")
+    _practice(client, token, key="two", slot="other.mov")
+    first, second = (s["session_id"] for s in client.get("/api/practice").get_json()["sessions"])
+    real_rmtree = shutil.rmtree
+
+    def locked(path, *args, **kwargs):
+        raise PermissionError(13, "in use", str(path))
+
+    monkeypatch.setattr(shutil, "rmtree", locked)
+    assert client.delete(f"/api/practice/{first}").status_code == 200
+    ids = [s["session_id"] for s in client.get("/api/practice").get_json()["sessions"]]
+    assert ids == [second]
+    monkeypatch.setattr(shutil, "rmtree", real_rmtree)
+    assert client.delete(f"/api/practice/{second}").status_code == 200
+    assert list((webapp_config.media_dir / "practice").iterdir()) == []
+
+
 def test_a_lost_job_record_with_a_session_on_disk_still_shows_done(webapp_config):
     jobs = PracticeJobs(webapp_config.media_dir / "practice", FakeLauncher())
     session_id = "2026-12-18_wall_0123abcd"
