@@ -1131,9 +1131,9 @@ class SwingVisionImportPipeline:
         point.footage_check = {
             "verdict": outcome,
             "point_end_type": verdict.point_end_type,
-            "point_won": verdict.winner == "tracked",
-            # The reading's own word, so "unclear" is not shown as a loss
-            # (point_won above is False for it, kept for older readers).
+            # None for "unclear": a reading that did not see the winner is
+            # never stored as a loss.
+            "point_won": footage.reading_won(verdict),
             "winner": verdict.winner,
             "confidence": verdict.confidence,
             "reasoning": verdict.reasoning,
@@ -1147,7 +1147,7 @@ class SwingVisionImportPipeline:
             point.footage_check["evidence"] = "stills_and_ball_path"
             point.footage_check["second_reading"] = {
                 "point_end_type": second.point_end_type,
-                "point_won": second.winner == "tracked",
+                "point_won": footage.reading_won(second),
                 "winner": second.winner,
                 "confidence": second.confidence,
                 "reasoning": second.reasoning,
@@ -1176,7 +1176,9 @@ class SwingVisionImportPipeline:
         point.footage_check = {
             "verdict": footage.NOT_IN_FOOTAGE,
             "point_end_type": "unclear",
-            "point_won": point.point_won,
+            # The footage said nothing about this point: no winner from it.
+            "point_won": None,
+            "winner": "unclear",
             "confidence": "high",
             "reasoning": reason,
             "at_net": "unclear",

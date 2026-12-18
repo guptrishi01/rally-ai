@@ -293,6 +293,19 @@ VERDICT_SCHEMA: dict = {
 NOT_IN_FOOTAGE = "not_in_footage"
 
 
+def reading_won(verdict: "FootageVerdict") -> bool | None:
+    """A reading's winner as stored: True / False, None when it was unclear.
+
+    Args:
+        verdict: One footage reading.
+
+    Returns:
+        True if it saw the tracked player win, False if the opponent, None
+        otherwise - an unclear reading is never recorded as a loss.
+    """
+    return {"tracked": True, "opponent": False}.get(verdict.winner)
+
+
 def awaits_check(footage_check: dict | None, source: str) -> bool:
     """Whether a flagged point's footage reading is still to be taken from this video.
 
