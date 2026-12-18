@@ -316,7 +316,7 @@ def test_impacts_follow_the_sessions_own_hit_to_wall_rule(seed):
 def test_impacts_are_the_walls_with_a_position_and_carry_their_hits_stroke():
     session = synthetic_session(3)
     doc = pr.review_document(session, video_url="/v.mp4")
-    impacts = doc["impacts"]
+    impacts = pr.records(doc["impacts"])
     walls = session["walls"]
     assert len(impacts) == sum(1 for w in walls if w["image_xy"] is not None)
     by_time = {round(w["pts"], 4): w for w in walls}
@@ -353,7 +353,7 @@ def test_stroke_groups_keep_unknown_as_its_own_category():
 def test_impacts_appear_in_time_and_are_counted_up_to_now():
     session = synthetic_session(11)
     doc = pr.review_document(session, video_url="/v.mp4")
-    times = [i["t"] for i in doc["impacts"]]
+    times = doc["impacts"]["t"]
     assert times == sorted(times)
     middle = times[len(times) // 2]
     assert pr.stats_at(doc, middle)["impacts"] == len(times) // 2 + 1
@@ -363,7 +363,7 @@ def test_without_wall_marks_impacts_are_image_space():
     doc = pr.review_document(synthetic_session(1), video_url="/v.mp4")
     assert doc["wall"]["space"] == "image"
     assert doc["wall"]["calibrated"] is False
-    assert all(i["wall_m"] is None for i in doc["impacts"])
+    assert all(m is None for m in doc["impacts"]["wall_m"])
     assert "pixels" in doc["wall"]["note"]
 
 
@@ -391,7 +391,7 @@ def test_wall_corners_with_a_known_size_map_impacts_to_metres():
     assert doc["wall"]["space"] == "metres"
     assert doc["wall"]["calibrated"] is True
     assert doc["wall"]["rectangle_m"] == [[0.0, 0.5], [3.0, 0.5], [3.0, 2.5], [0.0, 2.5]]
-    placed = [i for i in doc["impacts"] if i["wall_m"] is not None]
+    placed = [i for i in pr.records(doc["impacts"]) if i["wall_m"] is not None]
     assert placed
     by_time = {round(w["pts"], 4): w for w in session["walls"]}
     for impact in placed:
@@ -420,15 +420,24 @@ def test_wall_marks_as_a_list_of_points():
         ({"nothing": 1}, "corners"),
         ([1, 2], "object"),
         (
-            {"image_size": [1280, 720], "corners": _corners_on_screen(), "width_m": 3,
-             "height_m": 2},
+            {
+                "image_size": [1280, 720],
+                "corners": _corners_on_screen(),
+                "width_m": 3,
+                "height_m": 2,
+            },
             "full-size",
         ),  # fmt: skip
         (
-            {"marks": [{"image": c, "metres": m} for c, m in zip(
-                _corners_on_screen() + [[960, 700]],
-                [[0, 0], [3, 0], [3, 2], [0, 2], [2.9, 0.1]],
-            )]},
+            {
+                "marks": [
+                    {"image": c, "metres": m}
+                    for c, m in zip(
+                        _corners_on_screen() + [[960, 700]],
+                        [[0, 0], [3, 0], [3, 2], [0, 2], [2.9, 0.1]],
+                    )
+                ]
+            },
             "disagree",
         ),  # fmt: skip
     ],
@@ -458,7 +467,7 @@ def test_an_impact_beyond_the_horizon_of_the_wall_plane_gets_no_metres():
     assert plane is not None
     session["walls"] = [dict(session["walls"][1], image_xy=[640.0, -4000.0])]
     doc = pr.review_document(session, video_url="/v.mp4", wall_marks=marks)
-    assert doc["impacts"][0]["wall_m"] is None
+    assert doc["impacts"]["wall_m"] == [None]
 
 
 # --------------------------------------------------------------------------
@@ -494,10 +503,11 @@ def test_the_document_describes_the_clock_frame_and_provenance():
     assert doc["frame_size"] == list(PROCESSED)
     assert doc["range"] == [0.0, 10.0]
     assert doc["rallies"][0] == {"index": 0, "start": 2.0, "end": 4.0, "hits": 3}
-    assert [h["t"] for h in doc["hits"]] == [2.0, 2.8, 3.6, 7.0]
-    assert doc["hits"][2]["xy"] is None and doc["hits"][2]["stroke"] == "unknown"
-    assert doc["hits"][0]["provenance"] == "measured"
-    assert doc["hits"][1]["side"] == "backhand" and doc["hits"][2]["side"] is None
+    hits = pr.records(doc["hits"])
+    assert [h["t"] for h in hits] == [2.0, 2.8, 3.6, 7.0]
+    assert hits[2]["xy"] is None and hits[2]["stroke"] == "unknown"
+    assert hits[0]["provenance"] == "measured"
+    assert hits[1]["side"] == "backhand" and hits[2]["side"] is None
     assert doc["skeleton"] == {"available": False}
     assert doc["stroke_share"]["unknown"] == 1 and doc["stroke_share"]["total"] == 4
 
@@ -651,3 +661,54 @@ def test_a_window_holds_the_ball_and_the_pose_just_beyond_its_ends():
 def test_a_bad_window_is_refused(start, end):
     with pytest.raises(pr.PracticeReviewError):
         pr.track_window(fixture_session(), None, start, end)
+
+
+def test_more_wall_mark_refusals_and_a_malformed_marks_file_in_a_review():
+    session = synthetic_session(1)
+    bad = {"corners": _corners_on_screen(), "width_m": 3, "height_m": 2, "bottom_m": "low"}
+    with pytest.raises(pr.PracticeReviewError, match="bottom"):
+        pr.wall_plane(bad, session)
+    doc = pr.review_document(session, video_url="/v.mp4", wall_marks=[1, 2])
+    assert doc["wall"]["space"] == "image"
+    assert "object" in doc["wall"]["marks_problem"]
+
+
+def test_rallies_close_together_are_posed_as_one_stretch():
+    session = fixture_session()
+    session["rallies"][1]["start"] = 4.5
+    assert pr.pose_spans(session, "rallies") == [(1.0, 8.5)]
+    assert pr.pose_spans(session, "all") == [(0.0, 10.0)]
+
+
+class _Closing:
+    """A frame source that skips frames unevenly and must be closed."""
+
+    def __init__(self, times):
+        self.times = times
+        self.closed = False
+
+    def __call__(self, _video, start, end, _width):
+        from tests.outputs.practice_fixtures import Frame
+
+        self.frames = iter(
+            Frame(t, np.full((PROCESSED[1], PROCESSED[0], 3), 90, np.uint8))
+            for t in self.times
+            if start <= t <= end
+        )
+        return self
+
+    def __iter__(self):
+        return self.frames
+
+    def close(self):
+        self.closed = True
+
+
+def test_an_uneven_frame_source_is_posed_at_the_next_frame_due_and_closed():
+    session = fixture_session()
+    source = _Closing([0.0, 0.03, 0.25, 0.26, 0.41, 0.5])
+    track = pr.build_pose_track(session, source, FakePose(), "v", pose_hz=10.0,
+                                scope="all")  # fmt: skip
+    # Due at 0.0, 0.1 (taken at 0.25, which also covers 0.2), 0.3 (0.41), 0.5.
+    assert list(track.pts) == [0.0, 0.25, 0.41, 0.5]
+    assert source.closed
