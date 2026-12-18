@@ -966,9 +966,18 @@ def create_api_blueprint(
         Returns:
             The staged JSON's path.
         """
+        # Exports named only in another script ("セット一.xlsx") all sanitize
+        # to "export.xlsx": numbered by part then, or each would overwrite
+        # the one before it.
+        names = [upload_filename(part.xlsx.filename, fallback="export") for part in pairing.parts]
+        numbered = len(set(names)) < len(names)
         xlsx_paths = [
             save_uploaded_xlsx(
-                part.xlsx, date=date, opponent=opponent, uploads_dir=webapp_config.uploads_dir
+                part.xlsx,
+                date=date,
+                opponent=opponent,
+                uploads_dir=webapp_config.uploads_dir,
+                prefix=f"part{part.index:02d}__" if numbered else "",
             )
             for part in pairing.parts
         ]

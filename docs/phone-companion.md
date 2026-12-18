@@ -635,7 +635,15 @@ into `frontend/dist/mobile/` (`npm run build` does both):
   validator: a refusal comes back as its own sentence on the form. What has
   been typed is kept as a draft across reloads.
 - Picks the SwingVision export from Files and the video from the camera
-  roll. A consent checkbox ("the other player agreed to being recorded")
+  roll. Several exports are one interrupted recording, paired with their
+  footage by filename (`webapp/uploads.part_key`, the same rule as
+  `frontend/src/partKey.ts`, both tested against
+  `tests/webapp/part_key_cases.json`); letters of every script count, so
+  `セット一.xlsx` pairs with `セット一.MOV`. A name the laptop cannot store
+  as typed (nothing ASCII in it) is sent as `file-N` plus its extension,
+  with one N per part, numbered in the laptop's own sort of the original
+  names (`files.slotNames`), so the parts still pair and keep their order.
+  A consent checkbox ("the other player agreed to being recorded")
   must be ticked before *Upload* is enabled. The tick travels in the
   submission's metadata (`recording_consent`, submission record only - no
   schema change) and **the laptop checks it**: `/complete` and *Stage now*
