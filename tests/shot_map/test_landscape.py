@@ -444,3 +444,23 @@ def test_wilson_is_symmetric():
     low, high = wilson(3, 10)
     low2, high2 = wilson(7, 10)
     assert math.isclose(low, 1 - high2) and math.isclose(high, 1 - low2)
+
+
+def test_a_point_marked_not_played_is_not_drawn(tmp_path: Path):
+    """Games & sets "not played" leaves a point out of the match and SQL; the
+    landscape must leave it out too, and out of the score replay."""
+    pending = tmp_path / "pending"
+    record = _tracked_record("2026-01-03", confirmed_by="human", won=[True, True, True, True])
+    record.games_review = {
+        "target": None,
+        "decisions": [{"id": 1, "action": "not_played", "point": 2}],
+        "audit": [],
+    }
+    save_pending(record, pending)
+
+    found = collect(
+        pending, tmp_path / "missing.db", SwingVisionParser(ImportConfig()), LandscapeConfig()
+    )
+
+    assert sorted(s.point_number for s in found.samples) == [1, 3, 4]
+    assert found.matches[0].points == 3
