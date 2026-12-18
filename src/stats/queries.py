@@ -535,10 +535,10 @@ def all_match_ids(conn: sqlite3.Connection) -> list[int]:
         conn: An open SQLite connection.
 
     Returns:
-        match_id for every row in `match`, ordered by date. Empty if no
+        match_id for every row in `match`, ordered by date, then id. Empty if no
         match has been finalized yet.
     """
-    rows = conn.execute("SELECT match_id FROM match ORDER BY date").fetchall()
+    rows = conn.execute("SELECT match_id FROM match ORDER BY date, match_id").fetchall()
     return [row[0] for row in rows]
 
 
@@ -611,7 +611,8 @@ def career_stats_from_matches(stats: list[MatchStats]) -> CareerStats:
     total = len(stats)
     wins = sum(1 for m in stats if m.result == "W")
 
-    by_date = sorted(stats, key=lambda m: m.date)
+    # Same-day matches: the one loaded later (higher id) is the later one.
+    by_date = sorted(stats, key=lambda m: (m.date, m.match_id))
     current_streak_result = by_date[-1].result
     current_streak_count = 0
     for m in reversed(by_date):
