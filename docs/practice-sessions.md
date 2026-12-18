@@ -301,6 +301,16 @@ test.
       reopen the page and pick the same video - it carries on (iOS may
       give it another name on the second pick; the same size is enough,
       and the SHA-256 checks still apply).
+- [ ] **Check the size the phone page shows** under the picked video against
+      the size in Photos (swipe up on the video). If the page's is smaller,
+      iOS compressed a copy for Safari - and may compress it differently
+      after a reload, which a resumed upload refuses as "its size has
+      changed". To send the original and keep resume working, save the video
+      to Files first (Share > Save to Files) and pick it with *Choose File*.
+      Not tried on a real iPhone yet.
+- [ ] **The phone:** plugged in, Auto-Lock set to *Never* for the upload
+      (Settings > Display & Brightness > Auto-Lock): a locked phone pauses
+      it, and Safari may drop the page while locked.
 - [ ] **The laptop:** plugged in, lid open. While chunks keep arriving the
       web app resets Windows' idle-sleep timer (`webapp/awake.py`), so an
       untouched laptop no longer sleeps mid-upload; it does nothing about a
