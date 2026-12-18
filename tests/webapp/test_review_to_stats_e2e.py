@@ -658,3 +658,41 @@ def test_a_stray_point_marked_not_played_reaches_no_statistic(server):
         assert {k: stats[section][k] for k in figures} == figures, section
     status, document = _json("GET", f"{server}/api/matches/{match_id}/export?format=json")
     assert len(document["points"]) == len(truth)
+
+
+def test_confirmations_sent_at_once_are_all_kept(server):
+    """Many confirm-point requests in flight together (a fast reviewer, two
+    tabs): each is a read-modify-write of one file, and none may be lost."""
+    from concurrent.futures import ThreadPoolExecutor
+
+    sets = build_match()
+    truth = [p for games in sets for g in games for p in g.points]
+    filename = _stage(server, sets)
+    status, pending = _json("GET", f"{server}/api/pending/{filename}")
+    staged = sorted(
+        pending["points"], key=lambda p: (p["set_number"], p["game_number"], p["point_number"])
+    )
+
+    def confirm(pair):
+        point, true = pair
+        return _json(
+            "POST",
+            f"{server}/api/pending/{filename}/confirm-point",
+            {
+                "set_number": point["set_number"],
+                "game_number": point["game_number"],
+                "point_number": point["point_number"],
+                "point_end_type": true.end,
+                "point_won": true.won,
+                "net_approach": true.net,
+            },
+        )[0]
+
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        statuses = list(pool.map(confirm, zip(staged, truth, strict=True)))
+
+    assert set(statuses) == {200}
+    status, pending = _json("GET", f"{server}/api/pending/{filename}")
+    assert pending["points"] == []
+    status, body = _json("POST", f"{server}/api/pending/{filename}/finalize")
+    assert status == 200, body
