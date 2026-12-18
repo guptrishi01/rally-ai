@@ -53,6 +53,8 @@ from pathlib import Path
 import cv2
 import numpy as np
 
+from tracking.practice.positions import IMAGE_SPACE, positions_statement
+
 from . import media
 from .overlay import _dashed, _panel, _text, marker, styled, text_size
 from .render import even_size, output_ticks, paced, render_title_segment
@@ -1122,9 +1124,15 @@ def render_practice_overlay(
     finally:
         shutil.rmtree(workdir, ignore_errors=True)
     stats = run.stats
+    positions = positions_statement(session)
     notes = [
         "Ball speed is not measured in practice mode, so none is shown.",
-        "Positions are image space: the overlay is drawn on the picture, not on a court.",
+        (
+            "Positions are image space: the overlay is drawn on the picture, not on a court."
+            if positions == IMAGE_SPACE
+            else "The overlay is drawn on the picture; the session's positions are in "
+            f"{positions}."
+        ),
     ]
     if stats.runs and not stats.found:
         notes.append("The pose model found nobody in any frame it was run on; no skeleton drawn.")
@@ -1148,6 +1156,7 @@ def render_practice_overlay(
         "staged_session": session_name,
         "data_source": "rally-ai-practice-tracker",
         "clock": "video_pts",
+        "positions": positions,
         "output_fps": config.output_fps,
         "frames_written": run.written,
         "seconds_per_frame": round(render_seconds / run.written, 4) if run.written else None,

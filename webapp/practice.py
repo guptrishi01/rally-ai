@@ -52,6 +52,7 @@ from typing import Protocol
 from werkzeug.utils import secure_filename
 
 from swingvision_import.review import retry_while_busy
+from tracking.practice.positions import positions_statement
 
 from .integrity import sha256_file
 from .tracking_jobs import Process, pid_alive, process_started, tracker_env
@@ -212,9 +213,9 @@ def session_summary(session: dict) -> dict:
         "hit_to_wall_seconds": stats.get("hit_to_wall_seconds"),
         "position_m": stats.get("position_m"),
         "calibrated": calibration.get("plane") is not None,
-        "positions": (
-            "metres on the floor" if calibration.get("plane") is not None else "image space"
-        ),
+        # One statement, shared with the overlay's manifest, naming the
+        # calibration that placed the positions (or "image space").
+        "positions": positions_statement(session),
         "range_seconds": video.get("range"),
         "video_duration": video.get("duration"),
         "ball_rally_coverage": (session.get("ball") or {}).get("rally_coverage"),
