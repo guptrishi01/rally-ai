@@ -193,7 +193,7 @@ def test_cached_report_returns_only_a_report_made_from_these_stats(tmp_path):
     assert cached_report(reports, match_stats(connection, match_id)) is None
 
 
-def test_a_report_cached_before_fingerprints_is_not_trusted(tmp_path):
+def test_a_report_cached_before_fingerprints_is_kept_and_marked(tmp_path):
     import json
 
     from ai.pipeline import cached_report
@@ -209,7 +209,15 @@ def test_a_report_cached_before_fingerprints_is_not_trusted(tmp_path):
     legacy.pop("stats_fingerprint")
     path.write_text(json.dumps(legacy), encoding="utf-8")
 
-    assert cached_report(reports, match_stats(connection, match_id)) is None
+    # S21: kept and marked, never silently regenerated at a cost.
+    kept = cached_report(reports, match_stats(connection, match_id))
+    assert kept is not None and kept.made_from_earlier_stats is True
+    client = FakeAnthropicClient()
+    pipeline = AICoachPipeline(config=AICoachConfig(reports_dir=reports))
+    assert pipeline.generate(connection, client, match_id).made_from_earlier_stats is True
+    assert client.messages.calls == []
+    assert pipeline.generate(connection, client, match_id, force=True).made_from_earlier_stats is False
+    assert client.messages.calls
 
 
 def test_editing_the_journal_keeps_the_cached_report(tmp_path):

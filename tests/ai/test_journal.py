@@ -136,15 +136,24 @@ def test_feedback_cached_for_another_match_with_the_same_id_is_not_reused(
     assert len(client.messages.calls) == 2
 
 
-def test_feedback_cached_before_fingerprints_is_regenerated(tmp_path, sample_match_stats):
+def test_feedback_cached_before_fingerprints_is_kept_and_marked(tmp_path, sample_match_stats):
+    """S21: a reflection saved before fingerprints existed is shown, marked as
+    made from earlier stats - never silently paid for again."""
     client = _FakeJournalClient()
     config = AICoachConfig(journal_feedback_dir=tmp_path / "journal_feedback")
-    generate_journal_feedback(sample_match_stats, client, "x", config=config)
+    made = generate_journal_feedback(sample_match_stats, client, "x", config=config)
+    assert made.made_from_earlier_stats is False
     path = tmp_path / "journal_feedback" / f"{sample_match_stats.match_id}.json"
     legacy = json.loads(path.read_text(encoding="utf-8"))
     legacy.pop("stats_fingerprint", None)
     path.write_text(json.dumps(legacy), encoding="utf-8")
 
-    generate_journal_feedback(sample_match_stats, client, "x", config=config)
+    kept = generate_journal_feedback(sample_match_stats, client, "x", config=config)
 
+    assert len(client.messages.calls) == 1
+    assert kept.made_from_earlier_stats is True
+    assert kept.to_dict()["made_from_earlier_stats"] is True
+    # Asking again explicitly still makes a fresh one.
+    fresh = generate_journal_feedback(sample_match_stats, client, "x", config=config, force=True)
     assert len(client.messages.calls) == 2
+    assert fresh.made_from_earlier_stats is False

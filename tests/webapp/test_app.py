@@ -1062,6 +1062,7 @@ def test_report_shows_no_tips_cached_for_another_match_with_the_same_id(
                 "high",
             )
         ],
+        stats_fingerprint="made from another match's figures",
     )
     (reports / f"{finalized_match_id}.json").write_text(
         json.dumps(stale.to_dict()), encoding="utf-8"
@@ -1071,6 +1072,36 @@ def test_report_shows_no_tips_cached_for_another_match_with_the_same_id(
 
     assert response.status_code == 200
     assert b"ZZ stale" not in response.data
+
+
+def test_report_keeps_tips_cached_before_fingerprints_and_says_so(
+    client, finalized_match_id, webapp_config
+):
+    """S21: tips saved before Rally AI recorded which stats they came from
+    are still shown (nothing is regenerated), marked as such."""
+    from ai.records import CoachingItem, CoachingReport, SupportingStat
+
+    reports = webapp_config.coach.reports_dir
+    reports.mkdir(parents=True)
+    older = CoachingReport(
+        match_id=finalized_match_id,
+        generated_at="2026-11-01T00:00:00+00:00",
+        model="m",
+        strategy=[
+            CoachingItem(
+                "strategy", "ZZ older observation", "ZZ older tip", SupportingStat("FS%", 12.5),
+                "high",
+            )
+        ],
+    )
+    (reports / f"{finalized_match_id}.json").write_text(
+        json.dumps(older.to_dict()), encoding="utf-8"
+    )
+
+    page = client.get(f"/report/{finalized_match_id}").get_data(as_text=True)
+
+    assert "ZZ older tip" in page
+    assert "made before Rally AI recorded which stats" in page
 
 
 @pytest.mark.parametrize(
@@ -1258,3 +1289,25 @@ def test_a_review_write_to_an_unreadable_staged_file_says_so(client, import_conf
 
     assert response.status_code == 422
     assert response.get_json()["error"] == "broken.json could not be read as a staged match."
+
+
+def test_a_reflection_cached_before_fingerprints_is_returned_marked_without_a_key(
+    client, finalized_match_id, webapp_config, monkeypatch
+):
+    """S21: an older reflection for the same text is shown, marked, with no
+    API call (and so no key needed) - asking again by name still can."""
+    monkeypatch.setattr("webapp.api.get_anthropic_client", lambda: _FakeCoachClient())
+    client.post(f"/api/matches/{finalized_match_id}/coach", json={"journal_text": "x"})
+    path = webapp_config.coach.journal_feedback_dir / f"{finalized_match_id}.json"
+    older = json.loads(path.read_text(encoding="utf-8"))
+    older.pop("stats_fingerprint", None)
+    path.write_text(json.dumps(older), encoding="utf-8")
+
+    def no_key():
+        raise RuntimeError("ANTHROPIC_API_KEY is not set.")
+
+    monkeypatch.setattr("webapp.api.get_anthropic_client", no_key)
+    response = client.post(f"/api/matches/{finalized_match_id}/coach", json={"journal_text": "x"})
+
+    assert response.status_code == 200
+    assert response.get_json()["made_from_earlier_stats"] is True
