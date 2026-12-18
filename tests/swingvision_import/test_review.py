@@ -755,3 +755,39 @@ def test_a_staged_file_changed_on_disk_is_read_again(tmp_path):
 
     assert review_module.pending_path_for_match(7, "2026-08-01", "Alex", pending) is None
     assert review_module.pending_path_for_match(9, "2026-08-01", "Alex", pending) == path
+
+
+def test_a_staged_file_that_vanishes_mid_scan_is_skipped(tmp_path, monkeypatch):
+    from swingvision_import import review as review_module
+    from swingvision_import.records import MatchRecord as Record
+
+    pending = tmp_path / "pending"
+    record = Record(date="2026-08-01", opponent="Alex", result="W", sets=[])
+    record.loaded_match_id = 4
+    gone = review_module.save_pending(record, pending)
+    real_stat = Path.stat
+
+    def stat(self, *args, **kwargs):
+        if self == gone:
+            raise FileNotFoundError(self)
+        return real_stat(self, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "stat", stat)
+    assert review_module.claimed_match_ids(pending) == set()
+
+
+def test_a_loaded_record_that_cannot_be_read_back_is_none(tmp_path, monkeypatch):
+    from swingvision_import import review as review_module
+    from swingvision_import.records import MatchRecord as Record
+
+    pending = tmp_path / "pending"
+    record = Record(date="2026-08-01", opponent="Alex", result="W", sets=[])
+    record.loaded_match_id = 5
+    review_module.save_pending(record, pending)
+    assert review_module.claimed_match_ids(pending) == {5}  # remembered
+
+    def broken(path):
+        raise ValueError("changed under us")
+
+    monkeypatch.setattr(review_module, "load_pending", broken)
+    assert review_module.find_loaded_pending(5, pending) is None

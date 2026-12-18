@@ -409,6 +409,62 @@ def review_progress(record: MatchRecord) -> str | None:
     return None
 
 
+# What each staged file says it became, keyed by its path and remembered
+# with the file's (mtime_ns, size): a tracked match's file is megabytes, and
+# the shot map, placement and export ask once per match, so re-parsing every
+# file on every question cost (matches x files) full parses. A file changed on
+# disk (every save is an atomic replace) has a new stamp and is read again.
+_UNREADABLE = object()
+_loaded_ids_cache: dict[str, tuple[tuple[int, int], object, str | None]] = {}
+_loaded_ids_lock = threading.Lock()
+
+
+def _loaded_ids(pending_dir: Path) -> list[tuple[Path, int | None, str | None]]:
+    """(path, loaded_match_id, pending_name) for every readable staged file.
+
+    Each file is parsed only when it is new or has changed since it was
+    last parsed; unreadable files are left out (and not re-read until they
+    change).
+
+    Args:
+        pending_dir: Where staged matches live.
+
+    Returns:
+        One entry per readable file, in name order.
+    """
+    if not pending_dir.is_dir():
+        return []
+    found = []
+    for path in sorted(pending_dir.glob("*.json")):
+        try:
+            info = path.stat()
+        except OSError:
+            continue
+        stamp = (info.st_mtime_ns, info.st_size)
+        key = str(path.resolve())
+        with _loaded_ids_lock:
+            cached = _loaded_ids_cache.get(key)
+        if cached is None or cached[0] != stamp:
+            try:
+                record = load_pending(path)
+                cached = (stamp, record.loaded_match_id, record.pending_name)
+            except (OSError, ValueError):
+                cached = (stamp, _UNREADABLE, None)
+            with _loaded_ids_lock:
+                _loaded_ids_cache[key] = cached
+        if cached[1] is not _UNREADABLE:
+            found.append((path, cached[1], cached[2]))
+    return found
+
+
+def _loaded_id_of(path: Path) -> object:
+    """One file's loaded_match_id through the same cache, or _UNREADABLE."""
+    for found, loaded, _ in _loaded_ids(path.parent):
+        if found == path:
+            return loaded
+    return _UNREADABLE
+
+
 def find_loaded_pending(match_id: int, pending_dir: Path) -> MatchRecord | None:
     """Finds the staged record that became a given `match` row.
 
@@ -420,9 +476,12 @@ def find_loaded_pending(match_id: int, pending_dir: Path) -> MatchRecord | None:
         The record whose loaded_match_id is match_id, or None (a match
         finalized before loaded_match_id existed, or whose file is gone).
     """
-    for record in _staged_records(pending_dir):
-        if record.loaded_match_id == match_id:
-            return record
+    for path, loaded, _ in _loaded_ids(pending_dir):
+        if loaded == match_id:
+            try:
+                return load_pending(path)
+            except (OSError, ValueError):
+                return None
     return None
 
 
@@ -446,20 +505,14 @@ def pending_path_for_match(
     Returns:
         The path, or None when no staged file belongs to this row.
     """
-    if pending_dir.is_dir():
-        for path in sorted(pending_dir.glob("*.json")):
-            try:
-                record = load_pending(path)
-            except (OSError, ValueError):
-                continue
-            if record.loaded_match_id == match_id:
-                return path
+    for path, loaded, _ in _loaded_ids(pending_dir):
+        if loaded == match_id:
+            return path
     path = find_pending_path(date, opponent, pending_dir)
     if path is None:
         return None
-    try:
-        claimed = load_pending(path).loaded_match_id
-    except (OSError, ValueError):
+    claimed = _loaded_id_of(path)
+    if claimed is _UNREADABLE:
         return path  # unreadable: the caller reports it as it always has
     return path if claimed is None else None
 
@@ -475,28 +528,10 @@ def claimed_match_ids(pending_dir: Path, *, excluding: str | None = None) -> set
         Every loaded_match_id recorded in pending_dir, except excluding's.
     """
     return {
-        record.loaded_match_id
-        for record in _staged_records(pending_dir)
-        if record.loaded_match_id is not None and record.pending_name != excluding
+        loaded
+        for _, loaded, name in _loaded_ids(pending_dir)
+        if loaded is not None and name != excluding
     }
-
-
-def _staged_records(pending_dir: Path):
-    """Yields every readable staged record directly inside pending_dir.
-
-    Args:
-        pending_dir: Where staged matches live.
-
-    Yields:
-        Each record that loads; unreadable files are skipped.
-    """
-    if not pending_dir.is_dir():
-        return
-    for path in sorted(pending_dir.glob("*.json")):
-        try:
-            yield load_pending(path)
-        except (OSError, ValueError):
-            continue
 
 
 class ConfirmationError(ValueError):
