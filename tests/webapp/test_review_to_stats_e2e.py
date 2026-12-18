@@ -736,3 +736,25 @@ def test_a_loaded_match_cannot_be_reviewed_again_behind_its_stats(server):
 
     status, document = _json("GET", f"{server}/api/pending/{filename}/export?format=json")
     assert document["points"][0]["tracked_player_won"] is first.won
+
+
+def test_a_double_clicked_finalize_loads_the_match_once(server):
+    from concurrent.futures import ThreadPoolExecutor
+
+    sets = build_match()
+    truth = [p for games in sets for g in games for p in g.points]
+    filename = _stage(server, sets)
+    _review_everything(server, filename, truth)
+
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        answers = list(
+            pool.map(
+                lambda _: _json("POST", f"{server}/api/pending/{filename}/finalize"),
+                range(4),
+            )
+        )
+
+    statuses = sorted(status for status, _ in answers)
+    assert statuses[0] == 200 and statuses.count(200) == 1, answers
+    status, matches = _json("GET", f"{server}/api/matches")
+    assert len(matches) == 1
