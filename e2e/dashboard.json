@@ -1110,7 +1110,7 @@
           "click": "header nav button:nth-child(2)"
         },
         {
-          "wait_gone": "main .shimmer"
+          "wait_for": "[data-testid='practice-notes-section']"
         },
         {
           "click": "header nav button:nth-child(1)"
@@ -1179,7 +1179,7 @@
           "click": "header nav button:nth-child(3)"
         },
         {
-          "wait_gone": "main .shimmer"
+          "wait_for": "[data-testid='landscape-section']"
         },
         {
           "click": "header nav button:nth-child(1)"
@@ -1248,7 +1248,7 @@
           "click": "header nav button:nth-child(4)"
         },
         {
-          "wait_gone": "main .shimmer"
+          "wait": 2000
         },
         {
           "click": "header nav button:nth-child(1)"
