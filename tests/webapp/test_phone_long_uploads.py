@@ -91,3 +91,55 @@ def test_over_the_cap_is_said_in_gigabytes(tmp_path):
 
     assert "12.0 GB" in str(refused.value)
     assert "10.0 GB" in str(refused.value)
+
+
+def _free(monkeypatch, free_bytes):
+    def fake_disk_usage(path):
+        return shutil._ntuple_diskusage(1000 * _GB, 1000 * _GB - free_bytes, free_bytes)
+
+    monkeypatch.setattr(submissions_module.shutil, "disk_usage", fake_disk_usage)
+
+
+@pytest.mark.parametrize(
+    ("metadata", "accepted"),
+    [
+        ({"kind": "practice", "date": "2026-12-18"}, True),
+        ({"date": "2026-12-18", "opponent": "Alex", "result": "W"}, False),
+    ],
+    ids=["practice-is-moved", "match-is-copied"],
+)
+def test_a_practice_video_needs_its_size_free_once_not_twice(
+    client, token, monkeypatch, metadata, accepted
+):
+    """A practice video is moved into its session, never copied, so the
+    laptop needs its size free once (plus the margin); a match is still
+    copied while staging and needs it twice."""
+    size = 12 * _GB
+    _free(monkeypatch, int(1.5 * size) + submissions_module.DISK_MARGIN_BYTES)
+    created = client.post(
+        "/api/submissions",
+        json={"idempotency_key": "disk-1", "metadata": metadata},
+        headers=_auth(token),
+    )
+    submission_id = created.get_json()["submission_id"]
+
+    response = _first_chunk(client, token, submission_id, "IMG_0002.MOV", size)
+
+    if accepted:
+        assert response.status_code == 200, response.get_json()
+    else:
+        assert response.status_code == 409
+        assert response.get_json()["disk"] == "insufficient"
+
+
+def test_a_practice_video_still_needs_its_own_size_free(client, token, monkeypatch):
+    size = 12 * _GB
+    _free(monkeypatch, size)  # no margin left
+    created = client.post(
+        "/api/submissions",
+        json={"idempotency_key": "disk-2", "metadata": {"kind": "practice", "date": "2026-12-18"}},
+        headers=_auth(token),
+    )
+    response = _first_chunk(client, token, created.get_json()["submission_id"], "a.mov", size)
+    assert response.status_code == 409
+    assert "13.0 GB" in response.get_json()["error"]

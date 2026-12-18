@@ -922,11 +922,13 @@ class SubmissionStore:
         Staging copies every file out of the submission's directory while
         the submission's own copy still exists, so at the peak each file is
         on disk twice: the space needed is twice the declared total plus
-        DISK_MARGIN_BYTES. Bytes already received are already on disk (no
-        longer free), so they are taken off what is still needed - which is
-        why the same rule gives "the files once more, plus the margin" at
-        /complete. The disk measured is the one holding the submissions
-        directory; the staging folders are assumed to share it.
+        DISK_MARGIN_BYTES - except a wall-practice video, which is moved into
+        its session rather than copied and so needs its size once. Bytes
+        already received are already on disk (no longer free), so they are
+        taken off what is still needed - which is why the same rule gives
+        "the files once more, plus the margin" at /complete. The disk
+        measured is the one holding the submissions directory; the staging
+        folders are assumed to share it.
 
         Args:
             submission: The submission as it stands.
@@ -940,7 +942,10 @@ class SubmissionStore:
         slots = submission.slots.values()
         declared = new_slot_bytes + sum(state.total_bytes for state in slots)
         already_here = sum(state.received_bytes for state in slots)
-        needed = 2 * declared + self.disk_margin_bytes - already_here
+        # A wall-practice video is moved into its session, not copied
+        # (webapp/practice.py adopt), so it is on disk once at the peak.
+        copies = 1 if submission.metadata.get("kind") == "practice" else 2
+        needed = copies * declared + self.disk_margin_bytes - already_here
         where = self.root
         while not where.exists() and where.parent != where:
             where = where.parent
