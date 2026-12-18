@@ -809,6 +809,40 @@ def test_a_lost_job_record_with_a_session_on_disk_still_shows_done(webapp_config
     assert status["summary"]["hits"] == 212
 
 
+def test_polling_does_not_re_read_unchanged_session_files(webapp_config, monkeypatch):
+    """Critic T2: a tracked hour is ~11 MB of JSON; the laptop polls every few
+    seconds. An unchanged session file is read once, not on every poll."""
+    jobs = PracticeJobs(webapp_config.media_dir / "practice", FakeLauncher())
+    paths = []
+    for session_id in ("2026-12-18_wall_0123abcd", "2026-12-18_wall_4567cdef"):
+        folder = jobs.folder(session_id)
+        folder.mkdir(parents=True)
+        (folder / "item.json").write_text(
+            json.dumps({"session_id": session_id, "video": "wall.mov", "jobs": {}}),
+            encoding="utf-8",
+        )
+        paths.append(_write_session(jobs.root, session_id))
+    reads = []
+    real = Path.read_text
+
+    def counting(self, *args, **kwargs):
+        if self.name.endswith(".practice.json"):
+            reads.append(self.name)
+        return real(self, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "read_text", counting)
+    first = jobs.list()
+    assert len(reads) == 2 and all(s["summary"]["hits"] == 212 for s in first)
+    reads.clear()
+    assert jobs.list() == first
+    assert reads == []
+    session = json.loads(real(paths[0], encoding="utf-8"))
+    session["stats"]["hits"] = 7
+    paths[0].write_text(json.dumps(session) + " ", encoding="utf-8")
+    hits = sorted(s["summary"]["hits"] for s in jobs.list())
+    assert hits == [7, 212] and len(reads) == 1
+
+
 def test_adopt_copies_and_rehashes_when_a_move_fails(tmp_path, monkeypatch):
     jobs = PracticeJobs(tmp_path / "practice", FakeLauncher())
     source = tmp_path / "slot.mov"
