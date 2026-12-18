@@ -423,18 +423,25 @@ async function declare(
  * minute or two, and a locked phone suspends the page. Browsers only
  * offer this over HTTPS, so on the laptop's plain-HTTP address it is
  * usually unavailable and the page says to keep the screen on instead.
+ *
+ * @returns How to let the screen go again, and whether it is held at all
+ *   (false: the page must ask the person to turn Auto-Lock off).
  */
-export async function keepAwake(): Promise<() => void> {
+export async function keepAwake(): Promise<{ release: () => void; held: boolean }> {
+  const none = { release: () => {}, held: false }
   const wakeLock = (navigator as Navigator & {
     wakeLock?: { request: (type: 'screen') => Promise<{ release: () => Promise<void> }> }
   }).wakeLock
-  if (!wakeLock || !window.isSecureContext) return () => {}
+  if (!wakeLock || !window.isSecureContext) return none
   try {
     const sentinel = await wakeLock.request('screen')
-    return () => {
-      sentinel.release().catch(() => {})
+    return {
+      release: () => {
+        sentinel.release().catch(() => {})
+      },
+      held: true,
     }
   } catch {
-    return () => {}
+    return none
   }
 }

@@ -267,6 +267,9 @@ export default function MobileApp() {
   )
   // true: waiting for the network; 'reading': re-reading a file from the phone.
   const [waiting, setWaiting] = useState<boolean | 'reading'>(false)
+  // Whether the page holds the screen on (a wake lock needs HTTPS; the
+  // laptop's address is plain HTTP, so usually it cannot).
+  const [screenHeld, setScreenHeld] = useState(true)
   const [sendError, setSendError] = useState<string | null>(null)
   // The file that failed verification, offered to be sent again from zero.
   const [failedSlot, setFailedSlot] = useState<string | null>(null)
@@ -506,7 +509,8 @@ export default function MobileApp() {
     // While sending, the waiting banner is the one that speaks for the network.
     setUnreachable(false)
     setScreen('sending')
-    const release = await keepAwake()
+    const { release, held } = await keepAwake()
+    setScreenHeld(held)
     let current = upload
     try {
       if (!current.submissionId) {
@@ -1047,6 +1051,13 @@ export default function MobileApp() {
                   Keep this page open and the screen on until it finishes. If the phone locks or
                   the Wi-Fi drops, it picks up where it stopped.
                 </p>
+                {!screenHeld && (
+                  <p className="m-banner text-[13px] leading-relaxed" data-testid="screen-lock-note">
+                    This page can&rsquo;t keep the screen on over the laptop&rsquo;s Wi-Fi link,
+                    and a locked phone pauses the upload. For a long video, set Auto-Lock to
+                    Never until it finishes: Settings &gt; Display &amp; Brightness &gt; Auto-Lock.
+                  </p>
+                )}
                 <button
                   type="button"
                   className="btn btn-ghost w-full"

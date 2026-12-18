@@ -3906,6 +3906,84 @@
       }
     },
     {
+      "name": "phone-screen-lock-note",
+      "viewports": [
+        "phone"
+      ],
+      "goto": "/api/practice",
+      "settle": 600,
+      "expected_console": [
+        "the server responded with a status of 401 (UNAUTHORIZED)"
+      ],
+      "actions": [
+        {
+          "eval": "async () => { const p = await (await fetch('/api/practice')).json(); for (const s of p.sessions) { if (s.note === 'e2e autolock') await fetch('/api/practice/' + s.session_id, { method: 'DELETE' }) } const j = await (await fetch('/api/companion')).json(); for (const s of j.submissions) { if (s.metadata.kind === 'practice' && s.metadata.note === 'e2e autolock') await fetch('/api/companion/submissions/' + s.submission_id, { method: 'DELETE' }) } for (const d of j.devices) { if (d.name === 'e2e autolock') await fetch('/api/companion/devices/' + d.id, { method: 'DELETE' }) } }"
+        },
+        {
+          "goto_eval": "async () => { try { localStorage.clear() } catch {} const r = await fetch('/api/companion/pairing', { method: 'POST' }); const j = await r.json(); return '/mobile?chunk=32768&pace=250#code=' + j.code }"
+        },
+        {
+          "fill": [
+            "[data-testid='device-name']",
+            "e2e autolock"
+          ]
+        },
+        {
+          "click": "[data-testid='pair-button']"
+        },
+        {
+          "expect_text": "How did it go?"
+        },
+        {
+          "click": "[data-testid='mode-practice']"
+        },
+        {
+          "fill": [
+            "[data-testid='practice-note']",
+            "e2e autolock"
+          ]
+        },
+        {
+          "files": [
+            "[data-testid='practice-video-input']",
+            [
+              "e2e/output/seed/phone/IMG_0007.MOV"
+            ]
+          ]
+        },
+        {
+          "eval": "() => { Object.defineProperty(window, 'isSecureContext', { value: false, configurable: true }) }"
+        },
+        {
+          "click": "[data-testid='practice-upload-button']"
+        },
+        {
+          "wait_for": "[data-testid='screen-lock-note']"
+        },
+        {
+          "eval": "() => { const t = document.querySelector(\"[data-testid='screen-lock-note']\").innerText; if (!/Auto-Lock/.test(t)) throw new Error('the note does not say what to change: ' + t); window.__lockNote = t }"
+        },
+        {
+          "expect_text": "never counts towards your",
+          "timeout": 60000
+        },
+        {
+          "eval": "async () => { const p = await (await fetch('/api/practice')).json(); for (const s of p.sessions) { if (s.note === 'e2e autolock') await fetch('/api/practice/' + s.session_id, { method: 'DELETE' }) } const j = await (await fetch('/api/companion')).json(); for (const s of j.submissions) { if (s.metadata.kind === 'practice' && s.metadata.note === 'e2e autolock') await fetch('/api/companion/submissions/' + s.submission_id, { method: 'DELETE' }) } for (const d of j.devices) { if (d.name === 'e2e autolock') await fetch('/api/companion/devices/' + d.id, { method: 'DELETE' }) } }"
+        }
+      ],
+      "assert": {
+        "eval_true": [
+          "typeof window.__lockNote === 'string'"
+        ],
+        "text_absent": [
+          "undefined",
+          "NaN",
+          "[object Object]"
+        ],
+        "no_horizontal_scroll": true
+      }
+    },
+    {
       "name": "dashboard-practice-inbox",
       "engines": [
         "chromium"
