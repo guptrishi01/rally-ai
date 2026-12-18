@@ -226,3 +226,52 @@ def test_a_corrupt_staged_file_is_treated_as_gone(import_config):
     (import_config.pending_dir / "2026-08-21_Alex.json").write_text("{not json", "utf-8")
     result = placement.match_placement(import_config.db_path, import_config.pending_dir, match_id)
     assert not result.available
+
+
+def test_a_point_marked_not_played_has_no_bounces_drawn(parser, monkeypatch):
+    """A stray ball the reviewer marked not played is not part of the match."""
+    shots = [
+        _shot(1, 1, "Tamsin", "first_serve", "Serve", "In", hit_side="near",
+              bounce_x=1.5, bounce_y=17.0),
+        _shot(2, 1, "Tamsin", "first_serve", "Serve", "In", hit_side="near",
+              bounce_x=-1.5, bounce_y=17.0),
+    ]
+    export = RawMatchExport(settings=RawSettings("Tamsin", "Alex"), shots=shots)
+    monkeypatch.setattr(placement.sources, "parse_sources", lambda record, p: [export])
+    record = _record(source_file="x.xlsx")
+    record.games_review = {
+        "target": None,
+        "decisions": [{"id": 1, "action": "not_played", "point": 2}],
+        "audit": [],
+    }
+
+    result = placement.placement_from_record(3, record, parser)
+
+    assert [b.point_number for b in result.bounces] == [1]
+    assert result.shots == 1
+
+
+def test_a_split_recording_is_numbered_as_one_match(parser, monkeypatch):
+    """Each part's Point counter restarts; the staged match (and every
+    decision about its points) numbers them as one continuous sequence."""
+    part1 = RawMatchExport(
+        settings=RawSettings("Tamsin", "Alex"),
+        shots=[_shot(1, 1, "Tamsin", "first_serve", "Serve", "In", hit_side="near",
+                     bounce_x=1.0, bounce_y=17.0)],
+    )
+    part2 = RawMatchExport(
+        settings=RawSettings("Tamsin", "Alex"),
+        shots=[_shot(1, 1, "Tamsin", "first_serve", "Serve", "In", hit_side="near",
+                     bounce_x=2.0, bounce_y=17.0)],
+    )
+    monkeypatch.setattr(placement.sources, "parse_sources", lambda record, p: [part1, part2])
+    record = _record(source_files=["a.xlsx", "b.xlsx"])
+    record.games_review = {
+        "target": None,
+        "decisions": [{"id": 1, "action": "not_played", "point": 2}],
+        "audit": [],
+    }
+
+    result = placement.placement_from_record(3, record, parser)
+
+    assert [(b.point_number, b.x) for b in result.bounces] == [(1, 1.0)]
