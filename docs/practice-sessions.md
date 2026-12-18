@@ -405,8 +405,6 @@ interpolated across.
   the body told). Stroke naming was not changed for this page: there was no
   cheap, defensible improvement to make without a real wall session to
   check it against.
-- The still behind the image-space impact map comes out blank in WebKit
-  (marks still drawn).
 
 ## 7. What practice mode does not do (yet)
 

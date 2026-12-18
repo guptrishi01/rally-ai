@@ -182,14 +182,27 @@ export default function PracticeReview({ sessionId }: Props) {
       check()
       redraw()
       if (stillTaken.current || !video.videoWidth) return
-      stillTaken.current = true
       const copy = document.createElement('canvas')
       copy.width = 640
       copy.height = Math.round((640 * video.videoHeight) / video.videoWidth)
-      copy.getContext('2d')?.drawImage(video, 0, 0, copy.width, copy.height)
+      const g = copy.getContext('2d')
+      if (!g) return
+      g.drawImage(video, 0, 0, copy.width, copy.height)
+      // WebKit can hand back an empty copy before a frame is presented:
+      // keep it only if it holds a picture, else try again on the next seek.
+      const sample = g.getImageData(0, 0, copy.width, copy.height).data
+      let lit = false
+      for (let i = 3; i < sample.length && !lit; i += 4 * 97) lit = sample[i] > 0
+      if (!lit) return
+      stillTaken.current = true
       setStill(copy)
     }
-    video.addEventListener('seeked', redraw)
+    const seeked = () => {
+      redraw()
+      if (!stillTaken.current) snapshot()
+    }
+    video.addEventListener('seeked', seeked)
+    video.addEventListener('canplay', snapshot)
     // A backstop for when no frame is presented (an undecodable picture).
     const tickle = () => {
       if (!video.videoWidth) draw(video.currentTime)
@@ -206,7 +219,8 @@ export default function PracticeReview({ sessionId }: Props) {
       cancelAnimationFrame(early)
       if (withFrames) video.cancelVideoFrameCallback(handle)
       else cancelAnimationFrame(handle)
-      video.removeEventListener('seeked', redraw)
+      video.removeEventListener('seeked', seeked)
+      video.removeEventListener('canplay', snapshot)
       video.removeEventListener('timeupdate', tickle)
       video.removeEventListener('loadeddata', snapshot)
       video.removeEventListener('error', check)
