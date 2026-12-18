@@ -326,10 +326,29 @@ export interface FootageCheck {
   verdict: 'agrees' | 'disagrees' | 'inconclusive' | 'not_in_footage'
   point_end_type: string
   point_won: boolean | null
+  /** The reading's own word for the winner; absent on older records. */
+  winner?: 'tracked' | 'opponent' | 'unclear'
   confidence: string
   reasoning: string
   at_net: string
   server_seen: string
+  /** What the first reading saw; set only when a second reading exists. */
+  evidence?: FootageEvidence
+  /** A second reading of the same point from the stills alone, taken when
+   *  the first was medium confidence. Absent on older records. */
+  second_reading?: FootageReading
+}
+
+export type FootageEvidence = 'stills_and_ball_path' | 'stills'
+
+/** One more reading of a point, from different images of the same video. */
+export interface FootageReading {
+  point_end_type: string
+  point_won: boolean | null
+  winner?: 'tracked' | 'opponent' | 'unclear'
+  confidence: string
+  reasoning: string
+  evidence?: FootageEvidence
 }
 
 /** What a footage run did. Every coverage figure here must be shown with
@@ -383,6 +402,15 @@ export interface FootageStatus {
   backend: 'api' | 'claude-code' | null
   model: string
   job: FootageJob | null
+  /** Offered only when the video is a rallies-only cut (too short for the
+   *  sheet's times): rallies are found by their shots first, never by
+   *  seeking the sheet's times. Null otherwise; absent from older servers. */
+  condensed?: {
+    available: boolean
+    estimate_usd: number | null
+    list_price_usd: number | null
+    estimate_minutes: number | null
+  } | null
 }
 
 export interface FlaggedPoint {

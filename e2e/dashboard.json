@@ -369,6 +369,55 @@
       }
     },
     {
+      "name": "review-footage-readings",
+      "goto": "/",
+      "settle": 1200,
+      "actions": [
+        {
+          "click": "[data-testid='resume-2026-09-09_Morgan.json']"
+        },
+        {
+          "wait_for": "[data-testid='footage-reading']"
+        },
+        {
+          "wait_for": "[data-testid='footage-condensed']"
+        },
+        {
+          "wait": 600
+        }
+      ],
+      "assert": {
+        "selector_present": [
+          "[data-testid='footage-check']",
+          "[data-testid='footage-reading']:nth-of-type(2)",
+          "[data-testid='footage-readings-together']",
+          "[data-testid='footage-condensed']",
+          "[data-testid='footage-condensed-estimate']",
+          "[data-testid='footage-start-condensed']"
+        ],
+        "text_present": [
+          "STILLS + BALL-PATH IMAGE",
+          "STILLS ALONE",
+          "Winner unclear",
+          "medium confidence",
+          "Too unclear to compare with the record",
+          "At least one reading could not tell how the point ended",
+          "a consistency check, not two independent sources",
+          "hidden behind the net tape",
+          "CHECK THE RALLIES-ONLY VIDEO INSTEAD",
+          "stay flagged for you, marked",
+          "not in this footage",
+          "rally by rally"
+        ],
+        "text_absent": [
+          "undefined",
+          "NaN",
+          "[object Object]"
+        ],
+        "no_horizontal_scroll": true
+      }
+    },
+    {
       "name": "label-list",
       "goto": "/#/label",
       "settle": 1200,
@@ -674,7 +723,7 @@
         ],
         "text_present": [
           "Point landscape",
-          "points from 4 matches are drawn",
+          "points from 5 matches are drawn",
           "the ones whose winner you confirmed",
           "not coaching",
           "TENDS TO GO WITH WINNING",
@@ -718,7 +767,7 @@
         ],
         "text_present": [
           "Point landscape",
-          "points from 6 matches are drawn",
+          "points from 7 matches are drawn",
           "the ones whose winner you confirmed",
           "not coaching",
           "TENDS TO GO WITH WINNING",

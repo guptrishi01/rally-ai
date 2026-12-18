@@ -922,6 +922,23 @@ def test_the_estimate_counts_the_ball_path_image():
     )
 
 
+def test_a_rallies_only_estimate_counts_one_search_and_one_judgement():
+    """No second reading on the rallies-only path: a retrieval call over the
+    search frames takes its place."""
+    single = footage.estimate_cost(10, footage.FootageConfig(corroborate=False))
+    condensed = footage.estimate_cost(
+        10, footage.FootageConfig(source="condensed_rallies")
+    )
+    config = footage.FootageConfig()
+
+    assert condensed.output_tokens_per_point == 2 * single.output_tokens_per_point
+    assert condensed.input_tokens_per_point - single.input_tokens_per_point == (
+        config.retrieval_frames * footage.frame_tokens(1280, 720)
+        + config.retrieval_frames * 12
+        + 900
+    )
+
+
 def test_the_estimate_assumes_every_point_needs_its_second_reading():
     one = footage.estimate_cost(10, footage.FootageConfig(corroborate=False))
     two = footage.estimate_cost(10, footage.FootageConfig())
