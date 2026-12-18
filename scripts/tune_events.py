@@ -202,14 +202,35 @@ def linked_chunks(work_dir: Path, cache: Path, log=print) -> list[replay.LinkedC
     out = []
     for index in indexes:
         path = cache / LINKED_NAME.format(index)
-        if path.is_file():
-            out.append(pickle.loads(path.read_bytes()))  # noqa: S301 - written just below
-            continue
-        linked = replay.link_chunk(work_dir, index, TrackerConfig())
-        path.write_bytes(pickle.dumps(linked, protocol=pickle.HIGHEST_PROTOCOL))
-        log(f"Linked chunk {index}.")
+        key = _source_key(work_dir, index)
+        linked = _cached(path, key)
+        if linked is None:
+            linked = replay.link_chunk(work_dir, index, TrackerConfig())
+            path.write_bytes(pickle.dumps((key, linked), protocol=pickle.HIGHEST_PROTOCOL))
+            log(f"Linked chunk {index}.")
         out.append(linked)
     return out
+
+
+def _source_key(work_dir: Path, index: int) -> tuple:
+    """What a cached linked chunk was made from: the run's folder and its sidecar's version.
+
+    A cache pointed at another run, or at this run tracked again, must not
+    hand back the old run's tracks under the same chunk number.
+    """
+    sidecar = replay.candidates_path(work_dir, index)
+    stat = sidecar.stat()
+    return (str(Path(work_dir).resolve()), index, stat.st_size, stat.st_mtime_ns)
+
+
+def _cached(path: Path, key: tuple) -> replay.LinkedChunk | None:
+    """The cached linked chunk at `path` if it was made from `key`, else None."""
+    if not path.is_file():
+        return None
+    stored = pickle.loads(path.read_bytes())  # noqa: S301 - written by linked_chunks
+    if isinstance(stored, tuple) and len(stored) == 2 and stored[0] == key:
+        return stored[1]
+    return None
 
 
 # --------------------------------------------------------------------------
@@ -576,7 +597,7 @@ class _Job:
 def _replay_job(job: _Job) -> Found:
     """Replays one setting from the cache (runs in a worker process)."""
     chunks = [
-        pickle.loads((job.cache / LINKED_NAME.format(i)).read_bytes())  # noqa: S301
+        pickle.loads((job.cache / LINKED_NAME.format(i)).read_bytes())[1]  # noqa: S301
         for i in job.indexes
     ]
     return run_events(chunks, job.settings)
