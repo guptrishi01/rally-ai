@@ -80,7 +80,14 @@ export default function PracticeReview({ sessionId }: Props) {
     const video = videoRef.current
     const canvas = canvasRef.current
     const current = docRef.current
-    if (!video || !canvas || !current || !current.frame_size || !video.videoWidth) return
+    if (!video || !current) return
+    // Counters follow the video's clock - even when this browser cannot
+    // decode the picture - and a seek lands on exactly its own time.
+    if (fromSeek || Math.abs(now - shownT.current) >= 0.05) {
+      shownT.current = now
+      setT(now)
+    }
+    if (!canvas || !current.frame_size || !video.videoWidth) return
     const ratio = window.devicePixelRatio || 1
     const width = Math.round(canvas.clientWidth * ratio)
     const height = Math.round(canvas.clientHeight * ratio)
@@ -126,11 +133,6 @@ export default function PracticeReview({ sessionId }: Props) {
       if (marks.length === 4) ctx.closePath()
       ctx.stroke()
       ctx.restore()
-    }
-    // Counters follow the picture; a seek lands on exactly its own time.
-    if (fromSeek || Math.abs(now - shownT.current) >= 0.05) {
-      shownT.current = now
-      setT(now)
     }
     if (!video.paused) {
       const f = frames.current
@@ -188,6 +190,11 @@ export default function PracticeReview({ sessionId }: Props) {
       setStill(copy)
     }
     video.addEventListener('seeked', redraw)
+    // A backstop for when no frame is presented (an undecodable picture).
+    const tickle = () => {
+      if (!video.videoWidth) draw(video.currentTime)
+    }
+    video.addEventListener('timeupdate', tickle)
     video.addEventListener('loadeddata', snapshot)
     video.addEventListener('error', check)
     // Already loaded (a remount): take the still on the next frame, not inside the effect.
@@ -200,6 +207,7 @@ export default function PracticeReview({ sessionId }: Props) {
       if (withFrames) video.cancelVideoFrameCallback(handle)
       else cancelAnimationFrame(handle)
       video.removeEventListener('seeked', redraw)
+      video.removeEventListener('timeupdate', tickle)
       video.removeEventListener('loadeddata', snapshot)
       video.removeEventListener('error', check)
       observer.disconnect()

@@ -3695,6 +3695,54 @@
         ],
         "no_horizontal_scroll": true
       }
+    },
+    {
+      "name": "webkit-practice-review",
+      "goto": "/#/practice-review/2026-12-18_wall_5eed0a01",
+      "settle": 800,
+      "actions": [
+        {
+          "wait_for": "[data-testid='review-video']"
+        },
+        {
+          "eval": "async () => { const sleep = (ms) => new Promise((r) => setTimeout(r, ms)); const v = document.querySelector(\"[data-testid='review-video']\"); for (let i = 0; i < 150 && (v.readyState < 2 || !v.videoWidth); i++) await sleep(100); if (!v.videoWidth) throw new Error('the seeded video did not decode (readyState ' + v.readyState + ')'); for (let k = 0; k < 10 && Math.abs(v.currentTime - 2.5) > 0.05; k++) { await new Promise((resolve) => { v.addEventListener('seeked', resolve, { once: true }); v.currentTime = 2.5; setTimeout(resolve, 3000); }); await sleep(150); } const page = document.querySelector(\"[data-testid='practice-review']\"); for (let i = 0; i < 50 && Math.abs(Number(page.dataset.t) - 2.5) > 0.01; i++) await sleep(100); const c = document.querySelector(\"[data-testid='review-canvas']\"); for (let i = 0; i < 80 && c.dataset.skeleton !== 'drawn'; i++) await sleep(100); }"
+        }
+      ],
+      "assert": {
+        "selector_present": [
+          "[data-testid='practice-review']",
+          "[data-testid='impact-map']",
+          "[data-testid='skeleton-panel']"
+        ],
+        "text_present": [
+          "Footage review",
+          "Experimental",
+          "image pixels"
+        ],
+        "eval_true": [
+          "document.querySelector(\"[data-testid='stat-hits']\").textContent.trim() === \"2\"",
+          "document.querySelector(\"[data-testid='stat-rally']\").textContent.trim() === \"2 hits\"",
+          "document.querySelector(\"[data-testid='stat-rallies']\").textContent.trim() === \"1\"",
+          "document.querySelector(\"[data-testid='stat-longest']\").textContent.trim() === \"2 hits\"",
+          "document.querySelector(\"[data-testid='stat-tempo']\").textContent.trim() === \"1.00 s median (IQR 0.00 s, n 1)\"",
+          "document.querySelector(\"[data-testid='stat-active']\").textContent.trim() === \"0:01\"",
+          "document.querySelector(\"[data-testid='stat-impacts']\").textContent.trim() === \"2 impacts drawn · 2 rebounds staged\"",
+          "document.querySelector(\"[data-testid='stat-strokes']\").textContent.trim() === \"forehand 1 · backhand 1 · volley 0 · overhead 0 · unknown 0\"",
+          "document.querySelector(\"[data-testid='stat-sides']\").textContent.trim() === \"forehand 1 · backhand 1 · not told 0\"",
+          "document.querySelector(\"[data-testid='review-canvas']\").dataset.skeleton === 'drawn'",
+          "(() => { const c = document.querySelector(\"[data-testid='review-canvas']\"); const d = c.getContext('2d').getImageData(0, 0, c.width, c.height).data; let n = 0; for (let i = 3; i < d.length; i += 4) if (d[i] > 0) n++; return n > 200 })()",
+          "document.querySelector(\"[data-testid='impact-canvas']\").dataset.impacts === '2'",
+          "document.querySelector(\"[data-testid='impact-count']\").textContent.includes('2 impacts drawn so far, of 3 with a position')"
+        ],
+        "text_absent": [
+          "km/h",
+          "mph",
+          "undefined",
+          "NaN",
+          "[object Object]"
+        ],
+        "no_horizontal_scroll": true
+      }
     }
   ]
 }
