@@ -302,6 +302,39 @@ def test_a_finished_run_is_staged_and_listed_for_review(client, launcher, import
     assert status["loaded_match_id"] is None
 
 
+def test_polling_the_job_list_does_not_re_read_an_unchanged_staged_match(
+    client, launcher, import_config, webapp_config, monkeypatch
+):
+    """A staged whole match is ~10-15 MB of JSON and Overview polls the job list
+    every 5-15 s, for every staged job kept; each poll parsed it twice (the
+    loaded id and the journal carry). Unchanged, it is read once."""
+    assert _start(client, pros="Served well").status_code == 202
+    launcher.processes[0].returncode = 0
+    video = webapp_config.media_dir / "2026-08-21_Alex" / "Match_Day.MP4"
+    save_pending(_tracked_record(str(video)), import_config.pending_dir)
+    first = client.get("/api/tracking").get_json()
+    assert first[0]["state"] == "staged"
+    # The first look carries the journal into the staged file (a write); the
+    # next one reads the file as it now is. From then on nothing changes.
+    assert client.get("/api/tracking").get_json() == first
+    assert json.loads((import_config.pending_dir / STAGED).read_text("utf-8"))["pros"]
+    reads = []
+    real = Path.read_text
+
+    def counting(self, *args, **kwargs):
+        if self.name == STAGED:
+            reads.append(self.name)
+        return real(self, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "read_text", counting)
+    assert client.get("/api/tracking").get_json() == first
+    assert reads == []
+    record = json.loads(real(import_config.pending_dir / STAGED, encoding="utf-8"))
+    record["loaded_match_id"] = 3
+    (import_config.pending_dir / STAGED).write_text(json.dumps(record), encoding="utf-8")
+    assert client.get("/api/tracking").get_json()[0]["loaded_match_id"] == 3
+
+
 def test_a_staged_job_says_when_its_match_is_already_loaded(client, launcher, import_config,
                                                             webapp_config):
     _start(client)
