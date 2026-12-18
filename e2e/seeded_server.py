@@ -81,6 +81,7 @@ IPHONE_CLIP = "IMG_4821_Saturday_singles_full_match_back_fence_recording.MOV"
 PRACTICE_CLIP = "IMG_0007.MOV"
 PRACTICE_CLIP_REPICKED = "trim.4F2A9C1E-77B0-4D1A-9E2B-0C5D7A13F6E2.MOV"
 UNICODE_CLIP = "壁打ち練習.MOV"
+PRACTICE_CLIP_IMPOSTOR = "IMG_0099.MOV"
 
 
 class _NoProcess:
@@ -482,6 +483,8 @@ def _phone_fixtures(folder: Path) -> None:
     (folder / PRACTICE_CLIP_REPICKED).write_bytes(practice_bytes)
     # A name with nothing ASCII in its stem: the phone must keep the extension.
     (folder / UNICODE_CLIP).write_bytes(practice_bytes[:200_000])
+    # Same size as the practice clip, other bytes: a re-pick must not pass as it.
+    (folder / PRACTICE_CLIP_IMPOSTOR).write_bytes(bytes(b ^ 0x5A for b in practice_bytes))
 
 
 def _settle_games(record: MatchRecord) -> None:

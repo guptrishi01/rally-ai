@@ -676,12 +676,17 @@ export default function MobileApp() {
         // on a second pick (a temporary copy's name). A recording's exact
         // byte count is as good as unique among the files picked, and
         // nothing is trusted on it alone: every chunk and the whole file
-        // are still checked by SHA-256, so a different file is refused.
+        // are still checked by SHA-256 (see below), so a different file is refused.
         const sameSize = picked.filter((f) => !taken.has(f) && f.size === want.size)
         if (sameSize.length === 1) {
           const [found] = sameSize
-          // Carries the original name, so the saved hash progress (kept
-          // under that name) still applies. No bytes are copied.
+          // Taken under the original name (no bytes are copied). Its saved
+          // hash progress is dropped, though: carrying it on would hash the
+          // laptop's earlier bytes as if they were this file's, so a
+          // different video of the same size could pass. Read from the start
+          // instead (only the missing bytes are sent), the laptop's
+          // whole-file check proves it is the same file.
+          if (pending.submissionId) storage.saveHash(pending.submissionId, want.slot, null)
           file = new File([found], want.name, {
             type: found.type,
             lastModified: found.lastModified,

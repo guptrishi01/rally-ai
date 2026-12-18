@@ -3736,6 +3736,97 @@
       }
     },
     {
+      "name": "phone-practice-reload-impostor",
+      "viewports": [
+        "phone"
+      ],
+      "goto": "/api/practice",
+      "settle": 600,
+      "expected_console": [
+        "the server responded with a status of 401 (UNAUTHORIZED)",
+        "the server responded with a status of 409 (CONFLICT)",
+        "the server responded with a status of 422 (UNPROCESSABLE ENTITY)"
+      ],
+      "actions": [
+        {
+          "eval": "async () => { const p = await (await fetch('/api/practice')).json(); for (const s of p.sessions) { if (s.note === 'e2e impostor') await fetch('/api/practice/' + s.session_id, { method: 'DELETE' }) } const j = await (await fetch('/api/companion')).json(); for (const s of j.submissions) { if (s.metadata.kind === 'practice' && s.metadata.note === 'e2e impostor') await fetch('/api/companion/submissions/' + s.submission_id, { method: 'DELETE' }) } for (const d of j.devices) { if (d.name === 'e2e impostor') await fetch('/api/companion/devices/' + d.id, { method: 'DELETE' }) } }"
+        },
+        {
+          "goto_eval": "async () => { try { localStorage.clear() } catch {} const r = await fetch('/api/companion/pairing', { method: 'POST' }); const j = await r.json(); return '/mobile?chunk=32768&pace=250#code=' + j.code }"
+        },
+        {
+          "fill": [
+            "[data-testid='device-name']",
+            "e2e impostor"
+          ]
+        },
+        {
+          "click": "[data-testid='pair-button']"
+        },
+        {
+          "expect_text": "How did it go?"
+        },
+        {
+          "click": "[data-testid='mode-practice']"
+        },
+        {
+          "fill": [
+            "[data-testid='practice-note']",
+            "e2e impostor"
+          ]
+        },
+        {
+          "files": [
+            "[data-testid='practice-video-input']",
+            [
+              "e2e/output/seed/phone/IMG_0007.MOV"
+            ]
+          ]
+        },
+        {
+          "click": "[data-testid='practice-upload-button']"
+        },
+        {
+          "eval": "async () => { const t0 = Date.now(); for (;;) { const screen = document.querySelector(\"[data-testid='sending-screen']\"); const m = screen && screen.innerText.match(/IMG_0007\\.MOV\\s+([\\d.]+)\\s*(B|KB)\\s*\\//); if (m && Number(m[1]) >= 64 && m[2] === 'KB') return; if (Date.now() - t0 > 30000) throw new Error('no part of the video reached the laptop within 30 s'); await new Promise((r) => setTimeout(r, 100)) } }"
+        },
+        {
+          "reload": true
+        },
+        {
+          "expect_text": "pick the same ones again"
+        },
+        {
+          "files": [
+            "[data-testid='resume-input']",
+            [
+              "e2e/output/seed/phone/IMG_0099.MOV"
+            ]
+          ]
+        },
+        {
+          "expect_text": "did not verify",
+          "timeout": 60000
+        },
+        {
+          "eval": "async () => { if (!document.querySelector(\"[data-testid='resend-file']\")) throw new Error('no way to send the file again'); if (document.querySelector(\"[data-testid='upload-done']\")) throw new Error('a different video passed as the one started'); const p = await (await fetch('/api/practice')).json(); if (p.sessions.some((x) => x.note === 'e2e impostor')) throw new Error('a different video was kept as the session'); window.__impostorRefused = true }"
+        },
+        {
+          "eval": "async () => { const p = await (await fetch('/api/practice')).json(); for (const s of p.sessions) { if (s.note === 'e2e impostor') await fetch('/api/practice/' + s.session_id, { method: 'DELETE' }) } const j = await (await fetch('/api/companion')).json(); for (const s of j.submissions) { if (s.metadata.kind === 'practice' && s.metadata.note === 'e2e impostor') await fetch('/api/companion/submissions/' + s.submission_id, { method: 'DELETE' }) } for (const d of j.devices) { if (d.name === 'e2e impostor') await fetch('/api/companion/devices/' + d.id, { method: 'DELETE' }) } }"
+        }
+      ],
+      "assert": {
+        "eval_true": [
+          "window.__impostorRefused === true"
+        ],
+        "text_absent": [
+          "undefined",
+          "NaN",
+          "[object Object]"
+        ],
+        "no_horizontal_scroll": true
+      }
+    },
+    {
       "name": "phone-practice-unicode-name",
       "viewports": [
         "phone"
