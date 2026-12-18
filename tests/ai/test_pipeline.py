@@ -109,6 +109,46 @@ def test_generate_folds_in_shot_pattern_summary_from_the_matching_pending_json(t
     assert all("avg_rally_length" in call["system"] for call in client.messages.calls)
 
 
+def test_staged_rally_lengths_are_left_out_once_review_set_points_aside(tmp_path):
+    """The staged average counted every point; one the review marked not
+    played is not part of the match, so the staged figure is not passed on."""
+    connection, match_id = _seed_match(tmp_path)
+    pending_dir = tmp_path / "pending"
+    record = MatchRecord(
+        date="2026-08-06",
+        opponent="Alex",
+        result="W",
+        sets=[
+            SetRecord(
+                set_number=1,
+                games_won=1,
+                games_lost=0,
+                points=[
+                    PointRecord(1, 1, True, True, "ace", source_point_number=1),
+                    PointRecord(1, 2, True, True, "ace", source_point_number=2),
+                ],
+            )
+        ],
+        shot_pattern_summary={"avg_rally_length": 4.75},
+    )
+    record.games_review = {
+        "target": None,
+        "decisions": [{"id": 1, "action": "not_played", "point": 2}],
+        "audit": [],
+    }
+    record.loaded_match_id = match_id
+    save_pending(record, pending_dir)
+    client = FakeAnthropicClient()
+    pipeline = AICoachPipeline(
+        config=AICoachConfig(reports_dir=tmp_path / "reports", pending_dir=pending_dir)
+    )
+
+    pipeline.generate(connection, client, match_id)
+
+    assert client.messages.calls
+    assert all("avg_rally_length" not in call["system"] for call in client.messages.calls)
+
+
 def test_generate_degrades_cleanly_when_the_matching_pending_json_is_corrupt(tmp_path):
     connection, match_id = _seed_match(tmp_path)
     pending_dir = tmp_path / "pending"
