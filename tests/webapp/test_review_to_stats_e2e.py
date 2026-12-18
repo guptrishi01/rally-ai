@@ -619,3 +619,42 @@ def test_a_game_missing_a_point_is_decided_in_review_and_counted_by_every_surfac
     row = next(g for g in document["games"] if (g["set_number"], g["game_number"]) == (1, 3))
     assert (row["winner"], row["winner_basis"]) == ("tracked_player", "decision")
     assert [(s["games_won"], s["games_lost"]) for s in document["sets"]] == [(6, 4), (7, 6)]
+
+
+def test_a_stray_point_marked_not_played_reaches_no_statistic(server):
+    """A stray ball served by the other player inside set 1 game 2 is read as
+    a point: the step lists a game served by both, the reviewer marks it not
+    played, it needs no confirmation and is in no figure afterwards."""
+    sets = build_match()
+    stray = Pt(True, True, "ace", set_number=1, game_number=2)
+    sets[0][1].points.insert(2, stray)
+    truth = [p for games in sets for g in games for p in g.points if p is not stray]
+    filename = _stage(server, sets)
+
+    status, games = _json("GET", f"{server}/api/pending/{filename}/games")
+    mixed = [d for d in games["discrepancies"] if d["kind"] == "mixed_server"]
+    assert [(d["set_number"], d["games"]) for d in mixed] == [(1, [2])]
+    stray_number = next(
+        p["source_point_number"]
+        for g in mixed[0]["details"]
+        for p in g["points"]
+        if p["server"] == "host"
+    )
+    status, body = _json(
+        "POST",
+        f"{server}/api/pending/{filename}/games",
+        {"action": "not_played", "point": stray_number},
+    )
+    assert status == 200, body
+
+    _review_everything(server, filename, truth)
+    status, body = _json("POST", f"{server}/api/pending/{filename}/finalize")
+    assert status == 200, body
+    match_id = body["match_id"]
+
+    want = expected(truth)
+    status, stats = _json("GET", f"{server}/api/matches/{match_id}")
+    for section, figures in want.items():
+        assert {k: stats[section][k] for k in figures} == figures, section
+    status, document = _json("GET", f"{server}/api/matches/{match_id}/export?format=json")
+    assert len(document["points"]) == len(truth)
