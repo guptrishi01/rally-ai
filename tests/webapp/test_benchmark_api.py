@@ -572,3 +572,18 @@ def test_a_loaded_match_takes_no_more_corrections(setup):
     assert response.status_code == 409
     assert "already loaded" in response.get_json()["error"]
     assert path.read_bytes() == before
+
+
+@pytest.mark.parametrize(
+    "url",
+    [
+        "/api/pending/m.json/shots/1",
+        "/api/label/m.json/start",
+        "/api/label/m.json/ball",
+        "/api/label/m.json/window",
+    ],
+)
+def test_a_body_that_is_not_an_object_is_a_400(setup, url):
+    response = setup.client.post(url, json=["operations"])
+    assert response.status_code == 400
+    assert "JSON object" in response.get_json()["error"]
