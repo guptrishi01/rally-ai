@@ -1,4 +1,4 @@
-import { lazy, Suspense, useEffect, useMemo, useRef, useState } from 'react'
+import { Suspense, useEffect, useMemo, useRef, useState } from 'react'
 import { AnimatePresence, motion, useInView } from 'motion/react'
 import {
   Bar,
@@ -14,6 +14,7 @@ import {
 import { api } from '../api'
 import type { MatchStats, SetScope } from '../types'
 import LoadFailure from '../components/LoadFailure'
+import { lazySection } from '../components/lazySection'
 import Skeleton from '../components/Skeleton'
 import StatTile from '../components/StatTile'
 import Reveal from '../components/Reveal'
@@ -23,8 +24,8 @@ import type { StatsScope } from '../components/statsScope'
 
 // Lazy: three.js/@react-three/fiber only load once someone actually views
 // the Statistics tab, keeping the rest of the app's bundle unaffected.
-const ShotMap = lazy(() => import('../components/ShotMap'))
-const PointLandscape = lazy(() => import('../components/PointLandscape'))
+const ShotMap = lazySection(() => import('../components/ShotMap'))
+const PointLandscape = lazySection(() => import('../components/PointLandscape'))
 
 /** Read from staged files, not finalized matches, so it renders even before
  *  the first match is finalized - with its own honest counts. */
