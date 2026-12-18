@@ -228,6 +228,14 @@ def test_a_corrupt_staged_file_is_treated_as_gone(import_config):
     assert not result.available
 
 
+def _reconstructed(record: MatchRecord, numbers: list[int]) -> None:
+    """Gives the record one point per source point number, as a Shots
+    reconstruction stages it (games review applies only then)."""
+    record.sets[0].points = [
+        PointRecord(1, n, True, True, "ace", source_point_number=n) for n in numbers
+    ]
+
+
 def test_a_point_marked_not_played_has_no_bounces_drawn(parser, monkeypatch):
     """A stray ball the reviewer marked not played is not part of the match."""
     shots = [
@@ -239,6 +247,7 @@ def test_a_point_marked_not_played_has_no_bounces_drawn(parser, monkeypatch):
     export = RawMatchExport(settings=RawSettings("Tamsin", "Alex"), shots=shots)
     monkeypatch.setattr(placement.sources, "parse_sources", lambda record, p: [export])
     record = _record(source_file="x.xlsx")
+    _reconstructed(record, [1, 2])
     record.games_review = {
         "target": None,
         "decisions": [{"id": 1, "action": "not_played", "point": 2}],
@@ -266,6 +275,7 @@ def test_a_split_recording_is_numbered_as_one_match(parser, monkeypatch):
     )
     monkeypatch.setattr(placement.sources, "parse_sources", lambda record, p: [part1, part2])
     record = _record(source_files=["a.xlsx", "b.xlsx"])
+    _reconstructed(record, [1, 2])
     record.games_review = {
         "target": None,
         "decisions": [{"id": 1, "action": "not_played", "point": 2}],
