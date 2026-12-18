@@ -304,6 +304,110 @@ test.
 - [ ] Score it: `python scripts/eval_practice.py <session>.practice.json
       truth.json` (the session file is under `data/media/practice/<id>/session/`).
 
+## Footage review in the browser (experimental)
+
+A second way to watch a tracked session back, with nothing rendered: open the
+dashboard, find the session on the practice card (Overview) and press
+**Footage review (experimental)** (shown once tracking is done), or go to
+`http://127.0.0.1:5000/#/practice-review/<session id>`. The page plays the
+original recording and draws over it on a canvas, in time with the video's
+own clock (`requestVideoFrameCallback`, or `requestAnimationFrame` on
+browsers without it), whether playing, paused or scrubbing:
+
+- **Skeleton**, **ball** (a 0.5 s trail; filled where seen, dashed where
+  bridged), **each hit** with its stroke for 0.8 s, and the **wall impacts so
+  far**. Each layer can be switched off.
+- **The session's statistics up to the moment on screen**: hits so far (with
+  how many were inferred), the current rally's length (or "between
+  rallies"), rallies so far, the longest rally, time between hits (median,
+  IQR, n), active time in rallies, the stroke mix (forehand, backhand,
+  volley, overhead and **unknown**, which is its own count and never
+  guessed) and the side of the body. They are the same definitions as the
+  session summary (`tracking.practice.session.session_stats`), computed
+  incrementally by `outputs.practice_review`; a test checks them against
+  `session_stats` on the events up to every hit, and at the end they equal
+  the staged summary exactly (synthetic sessions and the real one).
+- **A wall impact map** that builds up as the video plays: each impact
+  appears at its own moment, shaped by the stroke that produced it (circle
+  forehand, square backhand, triangle volley, diamond overhead, grey ring
+  unknown or no linked hit) and drawn with the provenance rule (filled
+  measured, dashed interpolated, dotted inferred), or as a density once
+  there are five or more.
+
+**Where the ball struck the wall is only where the tracker placed a wall
+rebound**, mostly *inferred* (at the ball's slowest point in the picture).
+A rebound staged with no position is counted, never drawn; nothing is
+interpolated or invented. Without wall marks the map is in **image pixels**
+over a still of the recording. With **wall marks** - a measured rectangle
+on the wall (tape, a painted target), its four corners clicked on a paused
+frame (bottom-left, bottom-right, top-right, top-left) plus its width,
+height and the height of its bottom edge above the ground - impacts are
+placed through a homography in metres along the wall and height above the
+ground, with the fit's residual shown and the same checks as floor marks
+(`ground.plane_from_floor_marks`). An impact the marks' plane cannot place
+is counted as not drawn.
+
+**No ball speed** is shown anywhere, as everywhere in practice mode, and a
+practice session never enters match statistics.
+
+### The skeleton is a separate step
+
+The staged session holds the player's box per frame but no pose. Press
+**Compute skeleton** on the page (rallies only, or the whole range), or run:
+
+```
+python scripts/practice_skeleton.py <session>.practice.json wall.mp4 --scope rallies --pose-hz 15
+```
+
+It runs the pose model (YOLO pose, the same one as the burned-in overlay)
+inside the tracked box about 15 times a second and writes
+`review/skeleton.npz` beside the session (from the web app, inside the
+session's folder). It is the laptop's one heavy job while it runs: the web
+app refuses to start it while a practice or match tracking job runs, and
+the reverse. A frame with no player box, or where nobody was found, is kept
+as "nothing found", so the skeleton disappears there rather than being
+interpolated across.
+
+### Routes (laptop only, like every practice route)
+
+- `GET /api/practice/<id>/review` - the review document: hits, running
+  statistics, impacts and their counts, wall calibration, skeleton summary
+  and the skeleton job. Gzipped when the browser accepts it.
+- `GET /api/practice/<id>/review/window?start=&end=` - ball and pose for up
+  to 120 s (the page fetches 30 s at a time, one window ahead).
+- `GET /api/practice/<id>/review/video` - the recording, with HTTP range
+  requests (206), so seeking does not download the file.
+- `POST /api/practice/<id>/review/skeleton` `{scope, pose_hz}`;
+  `PUT`/`DELETE /api/practice/<id>/review/wall-marks`.
+
+### Measured
+
+- Payload: the real 20 s session's document is 2,992 bytes (1,210 gzipped);
+  a synthetic hour-long session (2,100 hits) is 501,348 bytes (72,133
+  gzipped). Ball and pose travel separately by window.
+- Drawing rate: about 51 frames a second while playing the real 60 fps clip
+  in Chrome on this laptop (`window.__practiceReviewFps`).
+
+### Weak spots, stated
+
+- **The picture needs a browser that decodes the recording.** iPhone video
+  is often HEVC: Chrome and Edge on this laptop decode it, Playwright's
+  bundled Chromium and WebKit do not. Without a picture the page says so,
+  and the statistics and impact map still follow the video's clock.
+- **The real clip tracked so far is serve practice on a tennis court, not
+  wall practice.** Its three "wall rebounds" are the ball's slowest points
+  in the picture - at the player's chest, in a shadow on the court, and at
+  the top of the toss - none of which is a wall. The page draws them as the
+  tracker staged them (all inferred); they are not impacts. No real wall
+  session has been checked yet, so the impact map is unverified on real
+  footage.
+- **Strokes**: on that clip all 3 hits are "unknown" (one with the side of
+  the body told). Stroke naming was not changed for this page: there was no
+  cheap, defensible improvement to make without a real wall session to
+  check it against.
+- The still behind the image-space impact map comes out blank in WebKit
+  (marks still drawn).
+
 ## 7. What practice mode does not do (yet)
 
 - **No ball speed** with or without calibration: the ball is in the air between
