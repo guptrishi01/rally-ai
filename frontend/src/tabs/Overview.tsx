@@ -57,6 +57,7 @@ export default function Overview({ onMatchFinalized }: OverviewProps) {
   // Matches staged by an earlier upload that still need reviewing - without
   // this they'd be reachable only in the browser session that staged them.
   const [staged, setStaged] = useState<StagedMatch[]>([])
+  const [stagedError, setStagedError] = useState<unknown>(null)
   // Mirrors of what's currently selected in the two dropzones, purely so
   // the pairing preview can react as files are picked - the inputs
   // themselves still own the files, and FormData still reads them.
@@ -83,10 +84,13 @@ export default function Overview({ onMatchFinalized }: OverviewProps) {
   function loadStaged() {
     return api
       .pendingMatches()
-      .then((fresh) => setStaged(fresh))
-      .catch(() => {
-        setStaged([]) // a listing failure shouldn't block the upload form
+      .then((fresh) => {
+        setStaged(fresh)
+        setStagedError(null)
       })
+      // A listing failure does not block the upload form, and it is not "no
+      // staged matches": the last list stays, with the reason and a retry.
+      .catch((err: unknown) => setStagedError(err))
   }
 
   useEffect(() => {
@@ -367,6 +371,23 @@ export default function Overview({ onMatchFinalized }: OverviewProps) {
       <PhoneCompanion onReview={resumeReview} onStaged={loadStaged} />
 
       <PracticeInbox />
+
+      {stagedError !== null && (
+        <div data-testid="staged-failure">
+          <LoadFailure
+            what={
+              staged.length > 0
+                ? 'the latest list of matches awaiting review (the list below may be out of date)'
+                : 'the matches awaiting review'
+            }
+            error={stagedError}
+            onRetry={() => {
+              setStagedError(null)
+              loadStaged()
+            }}
+          />
+        </div>
+      )}
 
       {staged.length > 0 && (
         <Reveal>
