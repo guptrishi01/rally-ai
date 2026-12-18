@@ -772,3 +772,70 @@ def test_the_real_launcher_runs_the_script_detached(tmp_path, monkeypatch):
         flags = seen["options"]["creationflags"]
         assert flags & subprocess.DETACHED_PROCESS
     assert time.time() > 0
+
+
+def test_adopt_finishes_a_move_the_laptop_stopped_in_the_middle_of(tmp_path):
+    """The server stopped after the video was moved but before the session's
+    record was written: the slot file is gone and the video sits in the
+    session folder. Sending /complete again must keep that video (checked
+    against the phone's SHA-256), not answer "a disk error" for ever."""
+    jobs = PracticeJobs(tmp_path / "practice", FakeLauncher())
+    session_id = "2026-12-18_wall_0123abcd"
+    folder = jobs.root / session_id
+    folder.mkdir(parents=True)
+    (folder / "wall.mov").write_bytes(VIDEO)
+    source = tmp_path / "slot.mov"  # already moved away
+
+    status = jobs.adopt(
+        session_id, source, filename="wall.mov",
+        sha256=hashlib.sha256(VIDEO).hexdigest(), total_bytes=len(VIDEO),
+        metadata=PRACTICE, submission_id="0" * 32,
+    )
+
+    assert status["track"]["state"] == "ready"
+    assert status["video"] == "wall.mov"
+    assert (folder / "wall.mov").read_bytes() == VIDEO
+
+
+def test_adopt_does_not_keep_a_left_over_video_that_does_not_match(tmp_path):
+    jobs = PracticeJobs(tmp_path / "practice", FakeLauncher())
+    session_id = "2026-12-18_wall_0123abcd"
+    folder = jobs.root / session_id
+    folder.mkdir(parents=True)
+    (folder / "wall.mov").write_bytes(VIDEO[:-1])
+
+    with pytest.raises(PracticeError):
+        jobs.adopt(
+            session_id, tmp_path / "slot.mov", filename="wall.mov",
+            sha256=hashlib.sha256(VIDEO).hexdigest(), total_bytes=len(VIDEO),
+            metadata=PRACTICE, submission_id="0" * 32,
+        )
+    assert jobs.status(session_id) is None
+
+
+def test_a_lost_slot_file_is_asked_for_again_rather_than_failing_for_ever(
+    client, token, webapp_config
+):
+    """The verified video vanished from the submission before it was kept (a
+    move cut short with nothing left to recover). /complete must reopen the
+    file so the phone sends it again - the phone skips a file the laptop
+    calls verified, so "a disk error" here could never be fixed from it."""
+    created = _create(client, token)
+    submission_id = created.get_json()["submission_id"]
+    _send(client, token, submission_id, "wall.mov", VIDEO, chunk=500)
+    (webapp_config.submissions_dir / submission_id / "wall.mov").unlink()
+
+    refused = _complete(client, token, submission_id)
+
+    assert refused.status_code == 409, refused.get_json()
+    assert "wall.mov" in refused.get_json()["error"]
+    listed = client.get("/api/submissions", headers=_auth(token), environ_base=_LAN).get_json()
+    [slot] = [s for s in listed if s["submission_id"] == submission_id][0]["files"] or [None]
+    assert slot is None or slot["missing_ranges"] == [[0, len(VIDEO) - 1]]
+    assert [s for s in listed if s["submission_id"] == submission_id][0]["state"] != "failed"
+
+    _send(client, token, submission_id, "wall.mov", VIDEO, chunk=500)
+    done = _complete(client, token, submission_id)
+    assert done.status_code == 200, done.get_json()
+    session = _only_session(client)
+    assert session["track"]["state"] == "ready"

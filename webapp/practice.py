@@ -432,20 +432,20 @@ class PracticeJobs:
         folder = self.folder(session_id)
         folder.mkdir(parents=True, exist_ok=True)
         target = folder / name
-        try:
-            os.replace(source, target)
-            how = "moved"
-        except OSError:
-            shutil.copyfile(source, target)
+        if not source.exists() and target.exists():
+            # A move that finished just before the laptop stopped, its record
+            # never written: keep the moved video only if it is still the
+            # phone's file, byte for byte.
             digest, size = sha256_file(target)
             if digest != sha256 or size != total_bytes:
                 target.unlink(missing_ok=True)
                 raise PracticeError(
-                    f"{name}'s copy on the laptop did not match the phone's SHA-256; "
-                    "nothing was kept. Send it again."
-                ) from None
-            source.unlink(missing_ok=True)
-            how = "copied and verified again"
+                    f"{name} on the laptop is not the file the phone sent; nothing was kept. "
+                    "Send it again."
+                )
+            how = "moved (finished after a restart)"
+        else:
+            how = self._move_or_copy(source, target, sha256, total_bytes, name)
         item = {
             "session_id": session_id,
             "kind": PRACTICE_KIND,
@@ -463,6 +463,40 @@ class PracticeJobs:
         self._write(item)
         logger.info("Practice session %s received (%s, %d bytes)", session_id, how, total_bytes)
         return self.status(session_id)
+
+    @staticmethod
+    def _move_or_copy(source: Path, target: Path, sha256: str, total_bytes: int, name: str) -> str:
+        """Moves a verified video into its session, or copies and re-hashes it.
+
+        Args:
+            source: The submission's slot file.
+            target: Where it goes in the session folder.
+            sha256: The phone's SHA-256 of it.
+            total_bytes: Its size.
+            name: Its file name, for messages.
+
+        Returns:
+            How it was received, for the record.
+
+        Raises:
+            PracticeError: If a copy does not hash to the phone's SHA-256.
+            OSError: If the source cannot be read.
+        """
+        try:
+            os.replace(source, target)
+            how = "moved"
+        except OSError:
+            shutil.copyfile(source, target)
+            digest, size = sha256_file(target)
+            if digest != sha256 or size != total_bytes:
+                target.unlink(missing_ok=True)
+                raise PracticeError(
+                    f"{name}'s copy on the laptop did not match the phone's SHA-256; "
+                    "nothing was kept. Send it again."
+                ) from None
+            source.unlink(missing_ok=True)
+            how = "copied and verified again"
+        return how
 
     # --- reading state ----------------------------------------------------
 
