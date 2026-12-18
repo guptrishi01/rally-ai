@@ -550,6 +550,7 @@ export default function PointReplay3D({ jsonFilename, sourcePointNumber, version
   const fine = useMedia('(pointer: fine)')
   const [replay, setReplay] = useState<PointReplay | null>(null)
   const [error, setError] = useState<string | null>(null)
+  const [attempt, setAttempt] = useState(0)
   const [index, setIndex] = useState<number | null>(null)
   const [playing, setPlaying] = useState(false)
   const [view, setView] = useState<View>(narrow ? 'top' : 'camera')
@@ -582,7 +583,7 @@ export default function PointReplay3D({ jsonFilename, sourcePointNumber, version
     return () => {
       live = false
     }
-  }, [jsonFilename, sourcePointNumber, version])
+  }, [jsonFilename, sourcePointNumber, version, attempt])
 
   const shots = useMemo(() => replay?.shots ?? [], [replay])
   const shot = index === null ? null : shots[index] ?? null
@@ -645,9 +646,22 @@ export default function PointReplay3D({ jsonFilename, sourcePointNumber, version
 
   if (error)
     return (
-      <p className="mt-3 text-[13px] text-[var(--color-dim)]" data-testid="replay-error">
-        No replay for this point: {error}
-      </p>
+      <div className="mt-3">
+        <p className="text-[13px] text-[var(--color-dim)]" data-testid="replay-error">
+          No replay for this point: {error}
+        </p>
+        <button
+          type="button"
+          className="btn btn-ghost btn-sm mt-2"
+          data-testid="replay-retry"
+          onClick={() => {
+            setError(null)
+            setAttempt((n) => n + 1)
+          }}
+        >
+          Try again
+        </button>
+      </div>
     )
   if (!replay) return <Skeleton className="mt-3 h-[280px] w-full" />
 

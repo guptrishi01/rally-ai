@@ -147,6 +147,7 @@ function Court() {
 export default function PlacementCourt({ matchId }: { matchId: number }) {
   const [placement, setPlacement] = useState<Placement | null>(null)
   const [error, setError] = useState<string | null>(null)
+  const [attempt, setAttempt] = useState(0)
   const [who, setWho] = useState<Who>('me')
   const [kind, setKind] = useState<Kind>('all')
   const [hover, setHover] = useState<Bounce | null>(null)
@@ -167,7 +168,7 @@ export default function PlacementCourt({ matchId }: { matchId: number }) {
     return () => {
       live = false
     }
-  }, [matchId])
+  }, [matchId, attempt])
 
   const shown = useMemo(
     () =>
@@ -179,9 +180,22 @@ export default function PlacementCourt({ matchId }: { matchId: number }) {
 
   if (error) {
     return (
-      <p className="text-[14px]" style={{ color: 'var(--color-loss)' }}>
-        {error}
-      </p>
+      <div>
+        <p className="text-[14px]" style={{ color: 'var(--color-loss)' }}>
+          {error}
+        </p>
+        <button
+          type="button"
+          className="btn btn-ghost btn-sm mt-3"
+          data-testid="placement-retry"
+          onClick={() => {
+            setError(null)
+            setAttempt((n) => n + 1)
+          }}
+        >
+          Try again
+        </button>
+      </div>
     )
   }
   if (!placement) return <Skeleton className="h-96" />
