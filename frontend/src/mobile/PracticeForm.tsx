@@ -25,6 +25,7 @@ export default function PracticeForm({ draft, error, onDraft, onSubmit }: Practi
   const formRef = useRef<HTMLFormElement>(null)
   const [video, setVideo] = useState<File | null>(null)
   const [problem, setProblem] = useState<string | null>(null)
+  const [consent, setConsent] = useState(false)
   const d = draft ?? {}
 
   function collect(): Metadata {
@@ -50,9 +51,11 @@ export default function PracticeForm({ draft, error, onDraft, onSubmit }: Practi
     if (!metadata.date) local = 'Add the date of the session.'
     else if (!video) local = 'Add the practice video.'
     else if (video.size === 0) local = 'That video file is empty.'
+    if (!local && !consent) local = 'Tick the box: only you are in the video, or anyone else agreed.'
     setProblem(local)
     if (local || !video) return
-    onSubmit(metadata, [], [video])
+    // The laptop checks this too (webapp/submissions.py consent_refusal).
+    onSubmit({ ...metadata, recording_consent: 'yes' }, [], [video])
   }
 
   const shown = problem ?? error
@@ -127,13 +130,31 @@ export default function PracticeForm({ draft, error, onDraft, onSubmit }: Practi
         Only you should be in frame &mdash; practice films just the player at the wall.
       </p>
 
+      <label className="m-consent" data-testid="practice-consent">
+        <input
+          type="checkbox"
+          name="consent"
+          checked={consent}
+          onChange={(e) => setConsent(e.target.checked)}
+        />
+        <span>
+          <strong className="font-medium">Only I am in the video</strong>, or anyone else
+          filmed agreed to being recorded.
+        </span>
+      </label>
+
       {shown && (
         <p className="text-[15px]" style={{ color: 'var(--color-loss)' }} role="alert">
           {shown}
         </p>
       )}
 
-      <button type="submit" className="btn w-full" data-testid="practice-upload-button">
+      <button
+        type="submit"
+        className="btn w-full"
+        data-testid="practice-upload-button"
+        disabled={!consent}
+      >
         Send to the laptop
       </button>
       <p className="text-[12px] leading-relaxed text-[var(--color-dim)]">

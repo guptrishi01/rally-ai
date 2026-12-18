@@ -175,6 +175,30 @@ class PracticeRoutes:
                 metadata=submission.metadata,
                 submission_id=submission_id,
             )
+        except FileNotFoundError:
+            if self.submissions.slot_path(submission_id, slot_name).exists():
+                raise
+            # The verified file is gone from the submission and nothing of it
+            # could be kept. The phone skips a file the laptop calls verified,
+            # so reopen it: the phone's next look sees the bytes missing and
+            # sends them again (it asks /complete again on this 409).
+            logger.warning(
+                "Practice submission %s: %s vanished before it was kept; asking for it again",
+                submission_id,
+                slot_name,
+            )
+            self.submissions.reset_slot(submission_id, slot_name)
+            return (
+                jsonify(
+                    {
+                        "error": (
+                            f"Still waiting on bytes for: {slot_name} (the laptop lost its copy "
+                            "before keeping it; the phone sends it again)."
+                        )
+                    }
+                ),
+                409,
+            )
         except (PracticeError, OSError) as exc:
             logger.exception("Keeping practice submission %s failed", submission_id)
             reason = str(exc) if isinstance(exc, PracticeError) else (

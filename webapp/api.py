@@ -68,6 +68,7 @@ from swingvision_import.review import (
 )
 from swingvision_import.sources import source_names
 
+from . import awake
 from .companion import is_loopback, laptop_only, register_companion_routes
 from .config import WebAppConfig
 from .integrity import (
@@ -77,6 +78,7 @@ from .integrity import (
     UploadIntegrityError,
     VerifiedUpload,
     now,
+    sha256_file,
     verify_zip_member,
     write_manifest,
 )
@@ -102,6 +104,8 @@ from .submissions import (
     SubmissionStore,
     assembled_uploads,
     check_final_score,
+    consent_given,
+    consent_refusal,
     parse_content_range,
     validate_metadata,
 )
@@ -121,6 +125,7 @@ from .uploads import (
     save_paired_videos,
     save_uploaded_videos,
     save_uploaded_xlsx,
+    upload_filename,
 )
 
 logger = logging.getLogger(__name__)
@@ -242,6 +247,28 @@ STAGING_OS_ERROR = (
     "The laptop could not read or write one of this match's files - another upload of "
     "the same match may have been using them. Nothing was staged; try again in a minute."
 )
+
+
+def _json_object() -> dict | None:
+    """The request's JSON body when it is an object, else None.
+
+    `request.get_json(...) or {}` lets a list, string, number or true
+    through (each is truthy), and the route's `.get` then raised - a 500
+    with no words. A route calls this and answers `_not_a_json_object()`.
+
+    Returns:
+        The body as a dict ({} when there is no body at all, as before),
+        or None when it is unreadable or any other JSON value.
+    """
+    if not request.get_data(cache=True):
+        return {}
+    body = request.get_json(force=True, silent=True)
+    return body if isinstance(body, dict) else None
+
+
+def _not_a_json_object():
+    """The 400 for a body that is not a JSON object."""
+    return jsonify({"error": "The request body must be a JSON object."}), 400
 
 
 def _staging_failure_reason(exc: BaseException) -> str:
@@ -594,7 +621,7 @@ def create_api_blueprint(
     api = Blueprint("api", __name__)
     submissions = SubmissionStore(
         webapp_config.submissions_dir,
-        max_submission_bytes=webapp_config.max_content_length,
+        max_submission_bytes=webapp_config.max_submission_bytes,
         max_chunk_bytes=webapp_config.max_chunk_bytes,
     )
     pairings = PairingStore(
@@ -1006,9 +1033,18 @@ def create_api_blueprint(
         Returns:
             The staged JSON's path.
         """
+        # Exports named only in another script ("セット一.xlsx") all sanitize
+        # to "export.xlsx": numbered by part then, or each would overwrite
+        # the one before it.
+        names = [upload_filename(part.xlsx.filename, fallback="export") for part in pairing.parts]
+        numbered = len(set(names)) < len(names)
         xlsx_paths = [
             save_uploaded_xlsx(
-                part.xlsx, date=date, opponent=opponent, uploads_dir=webapp_config.uploads_dir
+                part.xlsx,
+                date=date,
+                opponent=opponent,
+                uploads_dir=webapp_config.uploads_dir,
+                prefix=f"part{part.index:02d}__" if numbered else "",
             )
             for part in pairing.parts
         ]
@@ -1085,7 +1121,7 @@ def create_api_blueprint(
         # and that must be refused rather than reset every confirmation.
         slug = match_slug(date, opponent)
         upload_names = [
-            f"{slug}_{secure_filename(part.xlsx.filename or '') or 'match.xlsx'}"
+            f"{slug}_{upload_filename(part.xlsx.filename, fallback='export') or 'match.xlsx'}"
             for part in pairing.parts
         ]
         probe = MatchRecord(
@@ -1249,7 +1285,7 @@ def create_api_blueprint(
                 refused: it is a distinct match under the next suffixed
                 staged name.
         """
-        filename = secure_filename(videos[0].filename)
+        filename = upload_filename(videos[0].filename, fallback="video")
         if not filename:
             raise _TrackRefused(400, "That video's filename has nothing usable in it.")
 
@@ -1539,6 +1575,33 @@ def create_api_blueprint(
         owner = pairings.submission_owner(submission_id)
         return owner is not None and owner == pairings.owner_of(_bearer_token())
 
+    def _phone_sending() -> bool:
+        """A paired phone sending something (never a refused stranger)."""
+        return (
+            request.path.startswith("/api/submissions")
+            and request.method != "GET"
+            and pairings.is_paired(_bearer_token())
+        )
+
+    @api.before_request
+    def keep_awake_while_a_phone_sends():
+        """Resets the laptop's idle-sleep timer as each phone request arrives.
+
+        Network traffic does not count as use, so a laptop left alone
+        while a phone sends an hour-long video would sleep part-way
+        through (webapp/awake.py). Reset again when the request ends, so a
+        long whole-file check or staging is covered at both ends.
+        """
+        if _phone_sending():
+            awake.stay_awake()
+
+    @api.after_request
+    def keep_awake_after_a_phone_request(response):
+        """The second half of keep_awake_while_a_phone_sends."""
+        if _phone_sending():
+            awake.stay_awake()
+        return response
+
     @api.before_request
     def require_paired_device():
         """Rejects any /submissions call that isn't from a paired device.
@@ -1593,8 +1656,10 @@ def create_api_blueprint(
         when the code is valid, so this route cannot be used to revoke
         anything without both.
         """
-        body = request.get_json(force=True, silent=True)
-        body = body if isinstance(body, dict) else {}
+        body = _json_object()
+        if body is None:
+            # Not a guess at a code: refused before the guess limits count it.
+            return _not_a_json_object()
         replaces = body.get("replaces")
         replaced = (_bearer_token(), replaces.strip() if isinstance(replaces, str) else "")
         # Wrong guesses are limited per address and in total
@@ -1768,7 +1833,9 @@ def create_api_blueprint(
         ownership was kept) is claimed by the first device to send its key;
         another device sending a key already owned gets 409 and nothing.
         """
-        body = request.get_json(force=True, silent=True) or {}
+        body = _json_object()
+        if body is None:
+            return _not_a_json_object()
         try:
             if is_practice_metadata(body.get("metadata")):
                 # A wall-practice video: a date and a note, never a match.
@@ -2080,6 +2147,31 @@ def create_api_blueprint(
         """
         return f"{', '.join(names[:-1])} and {names[-1]}"
 
+    @api.post("/submissions/<submission_id>/consent")
+    def confirm_consent(submission_id: str):
+        """Records the uploader's recording-consent tick on their upload.
+
+        For an upload already on the laptop that was sent without it (an
+        older phone page): /complete refuses it with ``consent: "missing"``
+        and the phone confirms here, then completes - nothing is sent
+        again. Ownership and the staging lock are enforced by
+        require_paired_device, as for every route under a submission.
+        """
+        body = _json_object()
+        if body is None:
+            return _not_a_json_object()
+        if not consent_given(body.get("recording_consent")):
+            return jsonify(
+                {"error": "Tick the box to confirm everyone filmed agreed to being recorded."}
+            ), 400
+        try:
+            confirmed = submissions.record_consent(submission_id)
+        except SubmissionConflict as exc:
+            return jsonify({"error": str(exc)}), 409
+        if confirmed is None:
+            return _unknown_submission()
+        return jsonify(confirmed.phone_view())
+
     @api.post("/submissions/<submission_id>/complete")
     def complete_submission(submission_id: str):
         submission = submissions.get(submission_id)
@@ -2092,6 +2184,11 @@ def create_api_blueprint(
             # when iOS suspended the page mid-staging, and would otherwise
             # report no flags).
             return jsonify(_already_staged(submission))
+        refusal = consent_refusal(submission.metadata)
+        if refusal is not None:
+            # Checked by the laptop, not only by the phone's form. Nothing is
+            # changed: the phone confirms (POST .../consent) and asks again.
+            return jsonify({"error": refusal, "consent": "missing"}), 409
         # Staging a 10 GB recording takes minutes (hash, copy, re-read). A
         # phone that timed out and retried, or the laptop's "Stage now"
         # pressed meanwhile, must not start a second copy over the first.
@@ -2137,6 +2234,10 @@ def create_api_blueprint(
             if live is not None:
                 payload["tracking"] = _tracking_summary(live)
         json_path = _resolve_pending_path(str(submission.json_filename))
+        if json_path is None and "tracking" in payload:
+            # Waiting for (or in) tracking: the tracker writes the staged
+            # file, so there is none yet - nothing is missing.
+            return payload
         if json_path is None:
             logger.warning(
                 "Submission %s: staged file %s is gone", submission.submission_id,
@@ -2157,7 +2258,14 @@ def create_api_blueprint(
             return practice_routes.complete(submission_id, submission)
         if submission.incomplete_slots:
             waiting = ", ".join(submission.incomplete_slots)
-            return jsonify({"error": f"Still waiting on bytes for: {waiting}"}), 409
+            return jsonify(
+                {
+                    "error": (
+                        f"The laptop is still missing part of {waiting}. Press Try again on "
+                        "the phone: only the missing part is sent."
+                    )
+                }
+            ), 409
         track_fields = None
         if not submission.export_slots:
             # No export: a single video is tracked on the laptop instead.
@@ -2205,7 +2313,14 @@ def create_api_blueprint(
             return jsonify({"error": "Unknown submission."}), 404
         if submission.unverified_slots:
             waiting = ", ".join(submission.unverified_slots)
-            return jsonify({"error": f"Not verified yet: {waiting}. Send again."}), 409
+            return jsonify(
+                {
+                    "error": (
+                        f"{waiting} not checked yet. Press Try again on the phone: only what "
+                        "is missing is sent."
+                    )
+                }
+            ), 409
         # Staging copies every file while the submission's copy still
         # exists. Refused here, the submission stays as it is (not failed):
         # once space is freed, /complete is simply sent again.
@@ -2244,9 +2359,6 @@ def create_api_blueprint(
                 body["export"] = "unreadable"
             return jsonify(body), 400
 
-        # The files now live in data/uploads/ (archived) and data/media/,
-        # where the existing rules own them, so the staging copies go.
-        submissions.clear_files(submission_id)
         payload["upload_notes"] = [
             *payload["upload_notes"],
             *_same_export_notes(manifest, json_path),
@@ -2258,6 +2370,12 @@ def create_api_blueprint(
         staged = submissions.mark_staged(
             submission_id, payload["json_filename"], manifest, staged_summary
         )
+        # The files now live in data/uploads/ (archived) and data/media/,
+        # where the existing rules own them, so the staging copies go - only
+        # once the submission says staged: if the laptop stops before that,
+        # a repeat /complete needs them to stage it again (the phone skips
+        # files the laptop has verified, so it would never resend them).
+        submissions.clear_files(submission_id)
         return jsonify(staged.phone_view() | payload)
 
     def _tracking_summary(status: dict) -> dict[str, object]:
@@ -2295,6 +2413,60 @@ def create_api_blueprint(
         for path in saved:
             path.unlink(missing_ok=True)
 
+    def _interrupted_registration(
+        submission: Submission, upload: VerifiedUpload, refused: "_TrackRefused"
+    ) -> tuple[dict, list[Path]] | None:
+        """A tracking registration this submission made before the laptop stopped.
+
+        /complete prepares the job and saves the video, then marks the
+        submission staged. If the web app died in between (Ctrl+C, a crash,
+        the laptop shut down), the job waits as "ready" while the
+        submission still says uploading, and every repeat /complete was
+        refused as "already waiting" - the phone could never finish. It is
+        taken as this submission's own only when the job has never been
+        started, names this video, no other submission is staged as it, and
+        the saved copy hashes to this submission's SHA-256 (re-read from
+        disk now).
+
+        Args:
+            submission: The submission being completed.
+            upload: Its video, as assembled_uploads opened it.
+            refused: The refusal _register_tracking gave.
+
+        Returns:
+            (the job's status, [the saved video]) - with ``upload`` marked
+            as saved there, verified - or None when it is not this
+            submission's (the refusal then stands).
+        """
+        json_filename = refused.body.get("json_filename")
+        if refused.status != 409 or not json_filename:
+            return None
+        status = tracking_jobs.status(str(json_filename))
+        if status is None or status.get("state") != "ready":
+            return None
+        name = secure_filename(str(upload.filename))
+        video = webapp_config.media_dir / Path(str(json_filename)).stem / name
+        if status.get("video") != name or not video.is_file():
+            return None
+        if any(
+            other.json_filename == json_filename
+            and other.submission_id != submission.submission_id
+            for other in submissions.list()
+        ):
+            return None
+        digest, size = sha256_file(video)
+        if digest != upload.expected_sha256 or size != upload.expected_bytes:
+            return None
+        upload.saved_to = video
+        upload.staged_sha256 = digest
+        upload.staged_verified_at = now()
+        logger.info(
+            "Submission %s: finishing a tracking registration cut off before it was staged (%s)",
+            submission.submission_id,
+            json_filename,
+        )
+        return status, [video]
+
     def _register_submission_for_tracking(
         submission_id: str, submission: Submission, fields: dict
     ):
@@ -2316,10 +2488,19 @@ def create_api_blueprint(
         registered: tuple[str, list[Path]] | None = None
         try:
             with assembled_uploads(submissions, submission) as (_, video_files):
-                status, saved = _register_tracking(
-                    video_files, fields, start_now=False, prepared_by="phone"
-                )
-                registered = (status["json_filename"], saved)
+                try:
+                    status, saved = _register_tracking(
+                        video_files, fields, start_now=False, prepared_by="phone"
+                    )
+                    registered = (status["json_filename"], saved)
+                except _TrackRefused as refused:
+                    resumed = _interrupted_registration(submission, video_files[0], refused)
+                    if resumed is None:
+                        raise
+                    # This very submission's registration, cut off before it
+                    # was marked staged (the laptop stopped): finish it. Not
+                    # undone on a later failure - it was not made by this call.
+                    status, saved = resumed
                 uploads = list(video_files)
             manifest_path, manifest = _write_upload_manifest(
                 submission,

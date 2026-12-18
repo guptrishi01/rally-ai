@@ -15,6 +15,7 @@ not the order the browser happened to hand them over in.
 from __future__ import annotations
 
 import re
+import unicodedata
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -23,8 +24,11 @@ from werkzeug.utils import secure_filename
 
 from swingvision_import.review import slugify_filename
 
-_DIGITS = re.compile(r"(\d+)")
-_NON_ALNUM = re.compile(r"[^a-z0-9]+")
+_DIGITS = re.compile(r"([0-9]+)")
+# Letters and digits of any script: a name written wholly in Japanese,
+# Cyrillic, ... must still pair ("セット一.xlsx" with "セット一.MOV").
+_UNSAFE = re.compile(r"[^\w.-]")
+_NON_ALNUM = re.compile(r"[\W_]+")
 
 
 def part_key(filename: str) -> str:
@@ -32,7 +36,12 @@ def part_key(filename: str) -> str:
 
     The sanitized stem, lowercased, with every run of anything but a letter
     or digit made one "_": "Set 2.xlsx", "set-2.MP4" and "set.2.mov" all
-    reduce to "set_2" and so belong to the same part. Extension and case
+    reduce to "set_2" and so belong to the same part. Sanitizing is
+    secure_filename's, step for step, except that letters and digits of
+    every script are kept (accents are still folded: "café" is "cafe"):
+    the key only pairs files and never names one on disk, and dropping
+    every non-ASCII letter made "セット一.xlsx" and "セット二.xlsx" both
+    "xlsx". Extension and case
     are dropped because the two files come off different devices (the
     SwingVision app and a phone's camera roll) and rarely agree on either.
     The browser's preview (frontend/src/partKey.ts) applies the same rule;
@@ -44,8 +53,13 @@ def part_key(filename: str) -> str:
     Returns:
         The pairing key, or "" if nothing survived sanitizing.
     """
-    stem = Path(secure_filename(filename or "")).stem.lower()
-    return _NON_ALNUM.sub("_", stem).strip("_")
+    text = unicodedata.normalize("NFKD", filename or "")
+    text = "".join(c for c in text if not unicodedata.category(c).startswith("M"))
+    text = "_".join(text.replace("/", " ").replace("\\", " ").split())
+    text = _UNSAFE.sub("", text).strip("._")
+    dot = text.rfind(".")
+    stem = text[:dot] if dot > 0 else text
+    return _NON_ALNUM.sub("_", stem.lower()).strip("_")
 
 
 def _natural_key(key: str) -> tuple[object, ...]:
@@ -61,7 +75,9 @@ def _natural_key(key: str) -> tuple[object, ...]:
     Returns:
         A tuple of alternating text/number segments, safe to sort.
     """
-    return tuple(int(part) if part.isdigit() else part for part in _DIGITS.split(key))
+    return tuple(
+        int(part) if part.isascii() and part.isdigit() else part for part in _DIGITS.split(key)
+    )
 
 
 @dataclass(frozen=True)
@@ -164,6 +180,31 @@ def pair_uploads(
     return UploadPairing(parts=parts, unpaired_videos=unpaired, notes=notes)
 
 
+def upload_filename(name: str | None, fallback: str = "upload") -> str:
+    """An uploaded file's name made safe for disk, keeping its extension.
+
+    werkzeug's secure_filename drops every non-ASCII character, so a name
+    whose stem is all non-ASCII ("練習.mov") came out as "mov": no
+    extension, so Film Review (which lists videos by extension) did not
+    show the video, and an export was not recognisably an .xlsx. Such a
+    file is named ``<fallback>.<extension>`` instead. A name with nothing
+    usable and no extension is still "" (the caller's own rule applies).
+
+    Args:
+        name: The filename the browser sent.
+        fallback: The stem to use when sanitizing loses the extension.
+
+    Returns:
+        A name secure_filename leaves unchanged, or "".
+    """
+    cleaned = secure_filename(name or "")
+    suffix = Path(name or "").suffix
+    extension = re.sub(r"[^A-Za-z0-9]", "", suffix[1:])
+    if extension and not cleaned.lower().endswith(f".{extension.lower()}"):
+        return secure_filename(f"{fallback}.{extension}")
+    return cleaned
+
+
 def match_slug(date: str, opponent: str) -> str:
     """Builds the same filesystem-safe match identifier the savers below use.
 
@@ -185,7 +226,7 @@ def match_slug(date: str, opponent: str) -> str:
 
 
 def save_uploaded_xlsx(
-    file: FileStorage, *, date: str, opponent: str, uploads_dir: Path
+    file: FileStorage, *, date: str, opponent: str, uploads_dir: Path, prefix: str = ""
 ) -> Path:
     """Saves an uploaded SwingVision export to uploads_dir.
 
@@ -194,13 +235,15 @@ def save_uploaded_xlsx(
         date: The match date, used to namespace the saved filename.
         opponent: The opponent's name, used to namespace the saved filename.
         uploads_dir: Directory to save into; created if it doesn't exist.
+        prefix: Optional sanitized prefix for the saved name ("part02__"),
+            for exports of one match whose names sanitize alike.
 
     Returns:
         Path to the saved file, safe to pass to SwingVisionParser.parse.
     """
     uploads_dir.mkdir(parents=True, exist_ok=True)
-    filename = secure_filename(file.filename or "") or "match.xlsx"
-    dest = uploads_dir / f"{match_slug(date, opponent)}_{filename}"
+    filename = upload_filename(file.filename, fallback="export") or "match.xlsx"
+    dest = uploads_dir / f"{match_slug(date, opponent)}_{prefix}{filename}"
     file.save(dest)
     return dest
 
@@ -240,7 +283,7 @@ def save_uploaded_videos(
     for file in files:
         if not file or not file.filename:
             continue
-        filename = secure_filename(file.filename)
+        filename = upload_filename(file.filename, fallback="video")
         if not filename:
             continue
         match_dir.mkdir(parents=True, exist_ok=True)

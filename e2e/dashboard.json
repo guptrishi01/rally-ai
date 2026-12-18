@@ -4229,7 +4229,7 @@
       "settle": 600,
       "actions": [
         {
-          "eval": "async () => { const t0 = await (await fetch('/api/tracking')).json(); for (const job of t0) { if (job.opponent === 'Rowan') await fetch('/api/tracking/' + encodeURIComponent(job.json_filename), { method: 'DELETE' }) } const code = (await (await fetch('/api/companion/pairing', { method: 'POST' })).json()).code; const token = (await (await fetch('/api/pair', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ code, device_name: 'e2e laptop-made' }) })).json()).token; const auth = { Authorization: 'Bearer ' + token }; const meta = { date: '2026-09-27', opponent: 'Rowan', result: 'W', host_name: 'Test Player', host_starts: 'near', host_hand: 'right', guest_hand: 'right' }; const s = await (await fetch('/api/submissions', { method: 'POST', headers: { ...auth, 'Content-Type': 'application/json' }, body: JSON.stringify({ idempotency_key: 'e2e-rowan-' + Date.now(), metadata: meta }) })).json(); const bytes = new TextEncoder().encode('not really a video, but bytes all the same'); const put = await fetch('/api/submissions/' + s.submission_id + '/files/rowan.mp4', { method: 'PUT', headers: { ...auth, 'Content-Range': 'bytes 0-' + (bytes.length - 1) + '/' + bytes.length }, body: bytes }); if (!put.ok) throw new Error('chunk ' + put.status); const hex = [...new Uint8Array(await crypto.subtle.digest('SHA-256', bytes))].map((b) => b.toString(16).padStart(2, '0')).join(''); await fetch('/api/submissions/' + s.submission_id + '/files/rowan.mp4/sha256', { method: 'POST', headers: { ...auth, 'Content-Type': 'application/json' }, body: JSON.stringify({ sha256: hex }) }); const done = await fetch('/api/submissions/' + s.submission_id + '/complete', { method: 'POST', headers: auth }); if (!done.ok) throw new Error('complete ' + done.status + ' ' + await done.text()); }"
+          "eval": "async () => { const t0 = await (await fetch('/api/tracking')).json(); for (const job of t0) { if (job.opponent === 'Rowan') await fetch('/api/tracking/' + encodeURIComponent(job.json_filename), { method: 'DELETE' }) } const code = (await (await fetch('/api/companion/pairing', { method: 'POST' })).json()).code; const token = (await (await fetch('/api/pair', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ code, device_name: 'e2e laptop-made' }) })).json()).token; const auth = { Authorization: 'Bearer ' + token }; const meta = { date: '2026-09-27', opponent: 'Rowan', result: 'W', host_name: 'Test Player', host_starts: 'near', host_hand: 'right', guest_hand: 'right', recording_consent: 'yes' }; const s = await (await fetch('/api/submissions', { method: 'POST', headers: { ...auth, 'Content-Type': 'application/json' }, body: JSON.stringify({ idempotency_key: 'e2e-rowan-' + Date.now(), metadata: meta }) })).json(); const bytes = new TextEncoder().encode('not really a video, but bytes all the same'); const put = await fetch('/api/submissions/' + s.submission_id + '/files/rowan.mp4', { method: 'PUT', headers: { ...auth, 'Content-Range': 'bytes 0-' + (bytes.length - 1) + '/' + bytes.length }, body: bytes }); if (!put.ok) throw new Error('chunk ' + put.status); const hex = [...new Uint8Array(await crypto.subtle.digest('SHA-256', bytes))].map((b) => b.toString(16).padStart(2, '0')).join(''); await fetch('/api/submissions/' + s.submission_id + '/files/rowan.mp4/sha256', { method: 'POST', headers: { ...auth, 'Content-Type': 'application/json' }, body: JSON.stringify({ sha256: hex }) }); const done = await fetch('/api/submissions/' + s.submission_id + '/complete', { method: 'POST', headers: auth }); if (!done.ok) throw new Error('complete ' + done.status + ' ' + await done.text()); }"
         },
         {
           "reload": true
@@ -4586,6 +4586,9 @@
           "expect_text": "400 KB"
         },
         {
+          "click": "[data-testid='practice-consent']"
+        },
+        {
           "click": "[data-testid='practice-upload-button']"
         },
         {
@@ -4644,7 +4647,7 @@
           "eval": "async () => { const p = await (await fetch('/api/practice')).json(); for (const s of p.sessions) { if (s.note === 'e2e wall desk') await fetch('/api/practice/' + s.session_id, { method: 'DELETE' }) } const j = await (await fetch('/api/companion')).json(); for (const s of j.submissions) { if (s.metadata.kind === 'practice' && s.metadata.note === 'e2e wall desk') await fetch('/api/companion/submissions/' + s.submission_id, { method: 'DELETE' }) } for (const d of j.devices) { if (d.name === 'e2e practice desk') await fetch('/api/companion/devices/' + d.id, { method: 'DELETE' }) } }"
         },
         {
-          "eval": "async () => { const code = (await (await fetch('/api/companion/pairing', { method: 'POST' })).json()).code; const token = (await (await fetch('/api/pair', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ code, device_name: 'e2e practice desk' }) })).json()).token; const auth = { Authorization: 'Bearer ' + token }; const s = await (await fetch('/api/submissions', { method: 'POST', headers: { ...auth, 'Content-Type': 'application/json' }, body: JSON.stringify({ idempotency_key: 'e2e-wall-' + Date.now(), metadata: { kind: 'practice', date: '2026-12-18', note: 'e2e wall desk' } }) })).json(); const bytes = new TextEncoder().encode('not really a practice video, but bytes all the same'); const put = await fetch('/api/submissions/' + s.submission_id + '/files/wall.mp4', { method: 'PUT', headers: { ...auth, 'Content-Range': 'bytes 0-' + (bytes.length - 1) + '/' + bytes.length }, body: bytes }); if (!put.ok) throw new Error('chunk ' + put.status); const hex = [...new Uint8Array(await crypto.subtle.digest('SHA-256', bytes))].map((b) => b.toString(16).padStart(2, '0')).join(''); await fetch('/api/submissions/' + s.submission_id + '/files/wall.mp4/sha256', { method: 'POST', headers: { ...auth, 'Content-Type': 'application/json' }, body: JSON.stringify({ sha256: hex }) }); const done = await fetch('/api/submissions/' + s.submission_id + '/complete', { method: 'POST', headers: auth }); if (!done.ok) throw new Error('complete ' + done.status + ' ' + await done.text()) }"
+          "eval": "async () => { const code = (await (await fetch('/api/companion/pairing', { method: 'POST' })).json()).code; const token = (await (await fetch('/api/pair', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ code, device_name: 'e2e practice desk' }) })).json()).token; const auth = { Authorization: 'Bearer ' + token }; const s = await (await fetch('/api/submissions', { method: 'POST', headers: { ...auth, 'Content-Type': 'application/json' }, body: JSON.stringify({ idempotency_key: 'e2e-wall-' + Date.now(), metadata: { kind: 'practice', date: '2026-12-18', note: 'e2e wall desk', recording_consent: 'yes' } }) })).json(); const bytes = new TextEncoder().encode('not really a practice video, but bytes all the same'); const put = await fetch('/api/submissions/' + s.submission_id + '/files/wall.mp4', { method: 'PUT', headers: { ...auth, 'Content-Range': 'bytes 0-' + (bytes.length - 1) + '/' + bytes.length }, body: bytes }); if (!put.ok) throw new Error('chunk ' + put.status); const hex = [...new Uint8Array(await crypto.subtle.digest('SHA-256', bytes))].map((b) => b.toString(16).padStart(2, '0')).join(''); await fetch('/api/submissions/' + s.submission_id + '/files/wall.mp4/sha256', { method: 'POST', headers: { ...auth, 'Content-Type': 'application/json' }, body: JSON.stringify({ sha256: hex }) }); const done = await fetch('/api/submissions/' + s.submission_id + '/complete', { method: 'POST', headers: auth }); if (!done.ok) throw new Error('complete ' + done.status + ' ' + await done.text()) }"
         },
         {
           "reload": true
@@ -4654,6 +4657,9 @@
         },
         {
           "expect_text": "e2e wall desk"
+        },
+        {
+          "eval": "async () => { const j = await (await fetch('/api/companion')).json(); const s = j.submissions.find((x) => x.metadata.kind === 'practice' && x.metadata.note === 'e2e wall desk'); if (!s) throw new Error('not in the inbox'); const li = document.querySelector(\"[data-testid='inbox-\" + s.submission_id + \"']\"); if (!li) throw new Error('no inbox row'); const t = li.innerText.toLowerCase(); if (t.includes('sent to tracking')) throw new Error('a kept practice video reads Sent to tracking: ' + li.innerText); if (!t.includes('kept as practice')) throw new Error('no Kept as practice label: ' + li.innerText) }"
         },
         {
           "expect_text": "READY TO TRACK"
@@ -4684,6 +4690,615 @@
         "text_absent": [
           "km/h",
           "mph",
+          "undefined",
+          "NaN",
+          "[object Object]"
+        ],
+        "no_horizontal_scroll": true
+      }
+    },
+    {
+      "name": "phone-wait-says-how-long",
+      "viewports": [
+        "phone"
+      ],
+      "goto": "/mobile",
+      "settle": 600,
+      "expected_console": [],
+      "actions": [
+        {
+          "goto_eval": "async () => { const r = await fetch('/api/companion/pairing', { method: 'POST' }); const j = await r.json(); return '/mobile?chunk=262144#code=' + j.code }"
+        },
+        {
+          "expect_text": "from Rally AI on your laptop"
+        },
+        {
+          "click": "[data-testid='pair-button']"
+        },
+        {
+          "expect_text": "How did it go?"
+        },
+        {
+          "fill": [
+            "input[name='date']",
+            "2026-09-15"
+          ]
+        },
+        {
+          "fill": [
+            "input[name='opponent']",
+            "Casey"
+          ]
+        },
+        {
+          "fill": [
+            "[data-testid='final-score']",
+            ""
+          ]
+        },
+        {
+          "click": ".m-segmented label:has(input[name='result'][value='L'])"
+        },
+        {
+          "click": ".m-segmented label:has(input[name='energy_rating'][value='3'])"
+        },
+        {
+          "files": [
+            "[data-testid='export-input']",
+            [
+              "e2e/output/seed/phone/slow_export.xlsx"
+            ]
+          ]
+        },
+        {
+          "files": [
+            "[data-testid='video-input']",
+            [
+              "e2e/output/seed/phone/match_clip.mp4"
+            ]
+          ]
+        },
+        {
+          "click": "[data-testid='consent'] input"
+        },
+        {
+          "click": "[data-testid='upload-button']"
+        },
+        {
+          "expect_text": "Verifying and staging on the laptop",
+          "timeout": 20000
+        },
+        {
+          "expect_text": "Keep this page open",
+          "timeout": 20000
+        },
+        {
+          "eval": "() => { const real = Date.now.bind(Date); Date.now = () => real() + 3 * 60_000 }"
+        },
+        {
+          "wait_for": "[data-testid='wait-elapsed']",
+          "timeout": 15000
+        },
+        {
+          "expect_text": "3 min so far"
+        },
+        {
+          "expect_text": "Open Overview there",
+          "timeout": 60000
+        }
+      ],
+      "assert": {
+        "selector_present": [
+          "[data-testid='upload-done']"
+        ],
+        "text_present": [
+          "Casey"
+        ],
+        "text_absent": [
+          "Nothing was flagged",
+          "unknown - check the laptop",
+          "undefined",
+          "NaN",
+          "[object Object]",
+          "Invalid Date"
+        ],
+        "no_horizontal_scroll": true
+      }
+    },
+    {
+      "name": "phone-practice-reload-renamed",
+      "viewports": [
+        "phone"
+      ],
+      "goto": "/api/practice",
+      "settle": 600,
+      "expected_console": [
+        "the server responded with a status of 401 (UNAUTHORIZED)"
+      ],
+      "actions": [
+        {
+          "eval": "async () => { const p = await (await fetch('/api/practice')).json(); for (const s of p.sessions) { if (s.note === 'e2e renamed') await fetch('/api/practice/' + s.session_id, { method: 'DELETE' }) } const j = await (await fetch('/api/companion')).json(); for (const s of j.submissions) { if (s.metadata.kind === 'practice' && s.metadata.note === 'e2e renamed') await fetch('/api/companion/submissions/' + s.submission_id, { method: 'DELETE' }) } for (const d of j.devices) { if (d.name === 'e2e renamed') await fetch('/api/companion/devices/' + d.id, { method: 'DELETE' }) } }"
+        },
+        {
+          "goto_eval": "async () => { try { localStorage.clear() } catch {} const r = await fetch('/api/companion/pairing', { method: 'POST' }); const j = await r.json(); return '/mobile?chunk=32768&pace=250#code=' + j.code }"
+        },
+        {
+          "fill": [
+            "[data-testid='device-name']",
+            "e2e renamed"
+          ]
+        },
+        {
+          "click": "[data-testid='pair-button']"
+        },
+        {
+          "expect_text": "How did it go?"
+        },
+        {
+          "click": "[data-testid='mode-practice']"
+        },
+        {
+          "fill": [
+            "[data-testid='practice-note']",
+            "e2e renamed"
+          ]
+        },
+        {
+          "files": [
+            "[data-testid='practice-video-input']",
+            [
+              "e2e/output/seed/phone/IMG_0007.MOV"
+            ]
+          ]
+        },
+        {
+          "click": "[data-testid='practice-consent']"
+        },
+        {
+          "click": "[data-testid='practice-upload-button']"
+        },
+        {
+          "eval": "async () => { const t0 = Date.now(); for (;;) { const screen = document.querySelector(\"[data-testid='sending-screen']\"); const m = screen && screen.innerText.match(/IMG_0007\\.MOV\\s+([\\d.]+)\\s*(B|KB)\\s*\\//); if (m && Number(m[1]) >= 64 && m[2] === 'KB') return; if (Date.now() - t0 > 30000) throw new Error('no part of the video reached the laptop within 30 s'); await new Promise((r) => setTimeout(r, 100)) } }"
+        },
+        {
+          "reload": true
+        },
+        {
+          "expect_text": "pick the same ones again"
+        },
+        {
+          "files": [
+            "[data-testid='resume-input']",
+            [
+              "e2e/output/seed/phone/trim.4F2A9C1E-77B0-4D1A-9E2B-0C5D7A13F6E2.MOV"
+            ]
+          ]
+        },
+        {
+          "expect_text": "never counts towards your",
+          "timeout": 60000
+        },
+        {
+          "eval": "async () => { const p = await (await fetch('/api/practice')).json(); const s = p.sessions.find((x) => x.note === 'e2e renamed'); if (!s) throw new Error('the practice video is not on the laptop'); if (s.bytes !== 360000) throw new Error('bytes ' + s.bytes); if (s.video !== 'IMG_0007.MOV') throw new Error('kept as ' + s.video); window.__renamedSession = s.session_id }"
+        },
+        {
+          "eval": "async () => { const p = await (await fetch('/api/practice')).json(); for (const s of p.sessions) { if (s.note === 'e2e renamed') await fetch('/api/practice/' + s.session_id, { method: 'DELETE' }) } const j = await (await fetch('/api/companion')).json(); for (const s of j.submissions) { if (s.metadata.kind === 'practice' && s.metadata.note === 'e2e renamed') await fetch('/api/companion/submissions/' + s.submission_id, { method: 'DELETE' }) } for (const d of j.devices) { if (d.name === 'e2e renamed') await fetch('/api/companion/devices/' + d.id, { method: 'DELETE' }) } }"
+        }
+      ],
+      "assert": {
+        "selector_present": [
+          "[data-testid='upload-done']",
+          "[data-testid='practice-on-laptop']"
+        ],
+        "selector_absent": [
+          "[data-testid='send-error']"
+        ],
+        "eval_true": [
+          "typeof window.__renamedSession === 'string'"
+        ],
+        "text_present": [
+          "was already on the laptop",
+          "verified: "
+        ],
+        "text_absent": [
+          "undefined",
+          "NaN",
+          "[object Object]",
+          "Still need the same"
+        ],
+        "no_horizontal_scroll": true
+      }
+    },
+    {
+      "name": "phone-practice-reload-impostor",
+      "viewports": [
+        "phone"
+      ],
+      "goto": "/api/practice",
+      "settle": 600,
+      "expected_console": [
+        "the server responded with a status of 401 (UNAUTHORIZED)",
+        "the server responded with a status of 409 (CONFLICT)",
+        "the server responded with a status of 422 (UNPROCESSABLE ENTITY)"
+      ],
+      "actions": [
+        {
+          "eval": "async () => { const p = await (await fetch('/api/practice')).json(); for (const s of p.sessions) { if (s.note === 'e2e impostor') await fetch('/api/practice/' + s.session_id, { method: 'DELETE' }) } const j = await (await fetch('/api/companion')).json(); for (const s of j.submissions) { if (s.metadata.kind === 'practice' && s.metadata.note === 'e2e impostor') await fetch('/api/companion/submissions/' + s.submission_id, { method: 'DELETE' }) } for (const d of j.devices) { if (d.name === 'e2e impostor') await fetch('/api/companion/devices/' + d.id, { method: 'DELETE' }) } }"
+        },
+        {
+          "goto_eval": "async () => { try { localStorage.clear() } catch {} const r = await fetch('/api/companion/pairing', { method: 'POST' }); const j = await r.json(); return '/mobile?chunk=32768&pace=250#code=' + j.code }"
+        },
+        {
+          "fill": [
+            "[data-testid='device-name']",
+            "e2e impostor"
+          ]
+        },
+        {
+          "click": "[data-testid='pair-button']"
+        },
+        {
+          "expect_text": "How did it go?"
+        },
+        {
+          "click": "[data-testid='mode-practice']"
+        },
+        {
+          "fill": [
+            "[data-testid='practice-note']",
+            "e2e impostor"
+          ]
+        },
+        {
+          "files": [
+            "[data-testid='practice-video-input']",
+            [
+              "e2e/output/seed/phone/IMG_0007.MOV"
+            ]
+          ]
+        },
+        {
+          "click": "[data-testid='practice-consent']"
+        },
+        {
+          "click": "[data-testid='practice-upload-button']"
+        },
+        {
+          "eval": "async () => { const t0 = Date.now(); for (;;) { const screen = document.querySelector(\"[data-testid='sending-screen']\"); const m = screen && screen.innerText.match(/IMG_0007\\.MOV\\s+([\\d.]+)\\s*(B|KB)\\s*\\//); if (m && Number(m[1]) >= 64 && m[2] === 'KB') return; if (Date.now() - t0 > 30000) throw new Error('no part of the video reached the laptop within 30 s'); await new Promise((r) => setTimeout(r, 100)) } }"
+        },
+        {
+          "reload": true
+        },
+        {
+          "expect_text": "pick the same ones again"
+        },
+        {
+          "files": [
+            "[data-testid='resume-input']",
+            [
+              "e2e/output/seed/phone/IMG_0099.MOV"
+            ]
+          ]
+        },
+        {
+          "expect_text": "did not verify",
+          "timeout": 60000
+        },
+        {
+          "eval": "async () => { if (!document.querySelector(\"[data-testid='resend-file']\")) throw new Error('no way to send the file again'); if (document.querySelector(\"[data-testid='upload-done']\")) throw new Error('a different video passed as the one started'); const p = await (await fetch('/api/practice')).json(); if (p.sessions.some((x) => x.note === 'e2e impostor')) throw new Error('a different video was kept as the session'); window.__impostorRefused = true }"
+        },
+        {
+          "eval": "async () => { const p = await (await fetch('/api/practice')).json(); for (const s of p.sessions) { if (s.note === 'e2e impostor') await fetch('/api/practice/' + s.session_id, { method: 'DELETE' }) } const j = await (await fetch('/api/companion')).json(); for (const s of j.submissions) { if (s.metadata.kind === 'practice' && s.metadata.note === 'e2e impostor') await fetch('/api/companion/submissions/' + s.submission_id, { method: 'DELETE' }) } for (const d of j.devices) { if (d.name === 'e2e impostor') await fetch('/api/companion/devices/' + d.id, { method: 'DELETE' }) } }"
+        }
+      ],
+      "assert": {
+        "eval_true": [
+          "window.__impostorRefused === true"
+        ],
+        "text_absent": [
+          "undefined",
+          "NaN",
+          "[object Object]"
+        ],
+        "no_horizontal_scroll": true
+      }
+    },
+    {
+      "name": "phone-practice-unicode-name",
+      "viewports": [
+        "phone"
+      ],
+      "goto": "/api/practice",
+      "settle": 600,
+      "expected_console": [
+        "the server responded with a status of 401 (UNAUTHORIZED)"
+      ],
+      "actions": [
+        {
+          "eval": "async () => { const p = await (await fetch('/api/practice')).json(); for (const s of p.sessions) { if (s.note === 'e2e unicode') await fetch('/api/practice/' + s.session_id, { method: 'DELETE' }) } const j = await (await fetch('/api/companion')).json(); for (const s of j.submissions) { if (s.metadata.kind === 'practice' && s.metadata.note === 'e2e unicode') await fetch('/api/companion/submissions/' + s.submission_id, { method: 'DELETE' }) } for (const d of j.devices) { if (d.name === 'e2e unicode') await fetch('/api/companion/devices/' + d.id, { method: 'DELETE' }) } }"
+        },
+        {
+          "goto_eval": "async () => { try { localStorage.clear() } catch {} const r = await fetch('/api/companion/pairing', { method: 'POST' }); const j = await r.json(); return '/mobile?chunk=65536#code=' + j.code }"
+        },
+        {
+          "fill": [
+            "[data-testid='device-name']",
+            "e2e unicode"
+          ]
+        },
+        {
+          "click": "[data-testid='pair-button']"
+        },
+        {
+          "expect_text": "How did it go?"
+        },
+        {
+          "click": "[data-testid='mode-practice']"
+        },
+        {
+          "fill": [
+            "[data-testid='practice-note']",
+            "e2e unicode"
+          ]
+        },
+        {
+          "files": [
+            "[data-testid='practice-video-input']",
+            [
+              "e2e/output/seed/phone/壁打ち練習.MOV"
+            ]
+          ]
+        },
+        {
+          "click": "[data-testid='practice-consent']"
+        },
+        {
+          "click": "[data-testid='practice-upload-button']"
+        },
+        {
+          "expect_text": "never counts towards your",
+          "timeout": 60000
+        },
+        {
+          "eval": "async () => { const p = await (await fetch('/api/practice')).json(); const s = p.sessions.find((x) => x.note === 'e2e unicode'); if (!s) throw new Error('the practice video is not on the laptop'); if (!/\\.mov$/i.test(s.video)) throw new Error('kept without its extension, as ' + s.video); if (s.bytes !== 200000) throw new Error('bytes ' + s.bytes); window.__unicodeVideo = s.video }"
+        },
+        {
+          "eval": "async () => { const p = await (await fetch('/api/practice')).json(); for (const s of p.sessions) { if (s.note === 'e2e unicode') await fetch('/api/practice/' + s.session_id, { method: 'DELETE' }) } const j = await (await fetch('/api/companion')).json(); for (const s of j.submissions) { if (s.metadata.kind === 'practice' && s.metadata.note === 'e2e unicode') await fetch('/api/companion/submissions/' + s.submission_id, { method: 'DELETE' }) } for (const d of j.devices) { if (d.name === 'e2e unicode') await fetch('/api/companion/devices/' + d.id, { method: 'DELETE' }) } }"
+        }
+      ],
+      "assert": {
+        "selector_present": [
+          "[data-testid='upload-done']",
+          "[data-testid='practice-on-laptop']"
+        ],
+        "selector_absent": [
+          "[data-testid='send-error']"
+        ],
+        "eval_true": [
+          "typeof window.__unicodeVideo === 'string'"
+        ],
+        "text_absent": [
+          "undefined",
+          "NaN",
+          "[object Object]"
+        ],
+        "no_horizontal_scroll": true
+      }
+    },
+    {
+      "name": "phone-consent-confirm-old-upload",
+      "viewports": [
+        "phone"
+      ],
+      "goto": "/api/practice",
+      "settle": 600,
+      "expected_console": [
+        "the server responded with a status of 401 (UNAUTHORIZED)",
+        "the server responded with a status of 409 (CONFLICT)"
+      ],
+      "actions": [
+        {
+          "eval": "async () => { const p = await (await fetch('/api/practice')).json(); for (const s of p.sessions) { if (s.note === 'e2e old consent') await fetch('/api/practice/' + s.session_id, { method: 'DELETE' }) } const j = await (await fetch('/api/companion')).json(); for (const s of j.submissions) { if (s.metadata.kind === 'practice' && s.metadata.note === 'e2e old consent') await fetch('/api/companion/submissions/' + s.submission_id, { method: 'DELETE' }) } for (const d of j.devices) { if (d.name === 'e2e old consent') await fetch('/api/companion/devices/' + d.id, { method: 'DELETE' }) } }"
+        },
+        {
+          "goto_eval": "async () => { try { localStorage.clear() } catch {} const r = await fetch('/api/companion/pairing', { method: 'POST' }); const j = await r.json(); return '/mobile?chunk=65536#code=' + j.code }"
+        },
+        {
+          "fill": [
+            "[data-testid='device-name']",
+            "e2e old consent"
+          ]
+        },
+        {
+          "click": "[data-testid='pair-button']"
+        },
+        {
+          "expect_text": "How did it go?"
+        },
+        {
+          "click": "[data-testid='mode-practice']"
+        },
+        {
+          "fill": [
+            "[data-testid='practice-note']",
+            "e2e old consent"
+          ]
+        },
+        {
+          "files": [
+            "[data-testid='practice-video-input']",
+            [
+              "e2e/output/seed/phone/IMG_0007.MOV"
+            ]
+          ]
+        },
+        {
+          "click": "[data-testid='practice-consent']"
+        },
+        {
+          "eval": "() => { const real = window.fetch.bind(window); window.fetch = (url, init) => { if (String(url).endsWith('/api/submissions') && init && init.method === 'POST' && typeof init.body === 'string') { const body = JSON.parse(init.body); if (body.metadata) delete body.metadata.recording_consent; init = { ...init, body: JSON.stringify(body) } } return real(url, init) } }"
+        },
+        {
+          "click": "[data-testid='practice-upload-button']"
+        },
+        {
+          "wait_for": "[data-testid='consent-late']"
+        },
+        {
+          "expect_text": "nothing has to be sent again"
+        },
+        {
+          "eval": "async () => { const p = await (await fetch('/api/practice')).json(); if (p.sessions.some((s) => s.note === 'e2e old consent')) throw new Error('kept before the tick') }"
+        },
+        {
+          "click": "[data-testid='consent-late'] input"
+        },
+        {
+          "click": "[data-testid='consent-confirm']"
+        },
+        {
+          "expect_text": "never counts towards your",
+          "timeout": 60000
+        },
+        {
+          "eval": "async () => { const p = await (await fetch('/api/practice')).json(); const s = p.sessions.find((x) => x.note === 'e2e old consent'); if (!s) throw new Error('not kept after the tick'); window.__oldConsent = s.video }"
+        },
+        {
+          "eval": "async () => { const p = await (await fetch('/api/practice')).json(); for (const s of p.sessions) { if (s.note === 'e2e old consent') await fetch('/api/practice/' + s.session_id, { method: 'DELETE' }) } const j = await (await fetch('/api/companion')).json(); for (const s of j.submissions) { if (s.metadata.kind === 'practice' && s.metadata.note === 'e2e old consent') await fetch('/api/companion/submissions/' + s.submission_id, { method: 'DELETE' }) } for (const d of j.devices) { if (d.name === 'e2e old consent') await fetch('/api/companion/devices/' + d.id, { method: 'DELETE' }) } }"
+        }
+      ],
+      "assert": {
+        "eval_true": [
+          "typeof window.__oldConsent === 'string'"
+        ],
+        "text_absent": [
+          "undefined",
+          "NaN",
+          "[object Object]"
+        ],
+        "no_horizontal_scroll": true
+      }
+    },
+    {
+      "name": "phone-screen-lock-note",
+      "viewports": [
+        "phone"
+      ],
+      "goto": "/api/practice",
+      "settle": 600,
+      "expected_console": [
+        "the server responded with a status of 401 (UNAUTHORIZED)"
+      ],
+      "actions": [
+        {
+          "eval": "async () => { const p = await (await fetch('/api/practice')).json(); for (const s of p.sessions) { if (s.note === 'e2e autolock') await fetch('/api/practice/' + s.session_id, { method: 'DELETE' }) } const j = await (await fetch('/api/companion')).json(); for (const s of j.submissions) { if (s.metadata.kind === 'practice' && s.metadata.note === 'e2e autolock') await fetch('/api/companion/submissions/' + s.submission_id, { method: 'DELETE' }) } for (const d of j.devices) { if (d.name === 'e2e autolock') await fetch('/api/companion/devices/' + d.id, { method: 'DELETE' }) } }"
+        },
+        {
+          "goto_eval": "async () => { try { localStorage.clear() } catch {} const r = await fetch('/api/companion/pairing', { method: 'POST' }); const j = await r.json(); return '/mobile?chunk=32768&pace=250#code=' + j.code }"
+        },
+        {
+          "fill": [
+            "[data-testid='device-name']",
+            "e2e autolock"
+          ]
+        },
+        {
+          "click": "[data-testid='pair-button']"
+        },
+        {
+          "expect_text": "How did it go?"
+        },
+        {
+          "click": "[data-testid='mode-practice']"
+        },
+        {
+          "fill": [
+            "[data-testid='practice-note']",
+            "e2e autolock"
+          ]
+        },
+        {
+          "files": [
+            "[data-testid='practice-video-input']",
+            [
+              "e2e/output/seed/phone/IMG_0007.MOV"
+            ]
+          ]
+        },
+        {
+          "eval": "() => { Object.defineProperty(window, 'isSecureContext', { value: false, configurable: true }) }"
+        },
+        {
+          "click": "[data-testid='practice-consent']"
+        },
+        {
+          "click": "[data-testid='practice-upload-button']"
+        },
+        {
+          "wait_for": "[data-testid='screen-lock-note']"
+        },
+        {
+          "eval": "() => { const t = document.querySelector(\"[data-testid='screen-lock-note']\").innerText; if (!/Auto-Lock/.test(t)) throw new Error('the note does not say what to change: ' + t); window.__lockNote = t }"
+        },
+        {
+          "expect_text": "never counts towards your",
+          "timeout": 60000
+        },
+        {
+          "eval": "async () => { const p = await (await fetch('/api/practice')).json(); for (const s of p.sessions) { if (s.note === 'e2e autolock') await fetch('/api/practice/' + s.session_id, { method: 'DELETE' }) } const j = await (await fetch('/api/companion')).json(); for (const s of j.submissions) { if (s.metadata.kind === 'practice' && s.metadata.note === 'e2e autolock') await fetch('/api/companion/submissions/' + s.submission_id, { method: 'DELETE' }) } for (const d of j.devices) { if (d.name === 'e2e autolock') await fetch('/api/companion/devices/' + d.id, { method: 'DELETE' }) } }"
+        }
+      ],
+      "assert": {
+        "eval_true": [
+          "typeof window.__lockNote === 'string'"
+        ],
+        "text_absent": [
+          "undefined",
+          "NaN",
+          "[object Object]"
+        ],
+        "no_horizontal_scroll": true
+      }
+    },
+    {
+      "name": "dashboard-inbox-quiet-upload",
+      "viewports": [
+        "desktop",
+        "phone"
+      ],
+      "goto": "/",
+      "settle": 600,
+      "actions": [
+        {
+          "eval": "async () => { const j = await (await fetch('/api/companion')).json(); for (const s of j.submissions) { if (s.metadata.note === 'e2e quiet') await fetch('/api/companion/submissions/' + s.submission_id, { method: 'DELETE' }) } for (const d of j.devices) { if (d.name === 'e2e quiet') await fetch('/api/companion/devices/' + d.id, { method: 'DELETE' }) } }"
+        },
+        {
+          "eval": "async () => { const code = (await (await fetch('/api/companion/pairing', { method: 'POST' })).json()).code; const token = (await (await fetch('/api/pair', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ code, device_name: 'e2e quiet' }) })).json()).token; const auth = { Authorization: 'Bearer ' + token }; const s = await (await fetch('/api/submissions', { method: 'POST', headers: { ...auth, 'Content-Type': 'application/json' }, body: JSON.stringify({ idempotency_key: 'e2e-quiet-' + Date.now(), metadata: { kind: 'practice', date: '2026-12-18', note: 'e2e quiet', recording_consent: 'yes' } }) })).json(); const bytes = new Uint8Array(1000).fill(7); const put = await fetch('/api/submissions/' + s.submission_id + '/files/quiet.mov', { method: 'PUT', headers: { ...auth, 'Content-Range': 'bytes 0-999/4000' }, body: bytes }); if (!put.ok) throw new Error('chunk ' + put.status); window.__quietId = s.submission_id }"
+        },
+        {
+          "eval": "async () => { const t0 = Date.now(); for (;;) { if (document.querySelector(\"[data-testid='inbox-\" + window.__quietId + \"']\")) break; if (Date.now() - t0 > 20000) throw new Error('the upload is not in the inbox'); await new Promise((r) => setTimeout(r, 200)) } if (document.querySelector(\"[data-testid='inbox-quiet-\" + window.__quietId + \"']\")) throw new Error('a fresh upload is called quiet') }"
+        },
+        {
+          "eval": "() => { const real = Date.now.bind(Date); Date.now = () => real() + 5 * 60 * 1000 }"
+        },
+        {
+          "wait_for": "[data-testid^='inbox-quiet-']"
+        },
+        {
+          "expect_text": "it may be locked"
+        },
+        {
+          "eval": "() => { window.__quietText = document.querySelector(\"[data-testid='inbox-quiet-\" + window.__quietId + \"']\").innerText }"
+        },
+        {
+          "eval": "async () => { const j = await (await fetch('/api/companion')).json(); for (const s of j.submissions) { if (s.metadata.note === 'e2e quiet') await fetch('/api/companion/submissions/' + s.submission_id, { method: 'DELETE' }) } for (const d of j.devices) { if (d.name === 'e2e quiet') await fetch('/api/companion/devices/' + d.id, { method: 'DELETE' }) } }"
+        }
+      ],
+      "assert": {
+        "eval_true": [
+          "/Nothing new from the phone for [5-6] min/.test(window.__quietText || '')"
+        ],
+        "text_absent": [
           "undefined",
           "NaN",
           "[object Object]"

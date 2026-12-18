@@ -28,7 +28,7 @@ from webapp.integrity import (
 from webapp.pairing import PairingStore
 from webapp.submissions import IntegrityMismatch, SubmissionError, SubmissionStore
 
-_METADATA = {"date": "2026-08-06", "opponent": "Alex", "result": "W"}
+_METADATA = {"date": "2026-08-06", "opponent": "Alex", "result": "W", "recording_consent": True}
 _VIDEO = bytes(range(256)) * 64  # 16 KB of "footage"
 
 

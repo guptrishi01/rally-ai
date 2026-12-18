@@ -23,6 +23,7 @@ _LAN = {"REMOTE_ADDR": "192.168.1.50"}
 STAGED = "2026-08-21_Alex.json"
 VIDEO = b"fake video bytes, the phone's own" * 50
 TRACK_METADATA = {
+    "recording_consent": True,
     "date": "2026-08-21",
     "opponent": "Alex",
     "result": "W",
@@ -228,7 +229,7 @@ def test_the_tracker_answers_are_checked_when_the_phone_creates_the_submission(c
 def test_a_video_alone_without_the_tracker_answers_is_refused_in_words(
     client, token, launcher, webapp_config
 ):
-    metadata = {"date": "2026-08-21", "opponent": "Alex", "result": "W"}
+    metadata = {"date": "2026-08-21", "opponent": "Alex", "result": "W", "recording_consent": True}
     submission_id = _video_submission(client, token, metadata)
     assert client.get("/api/companion").get_json()["submissions"][0]["ready"] is False
 
@@ -775,3 +776,49 @@ def test_a_start_body_that_is_not_an_object_is_a_plain_400(client, token, launch
     assert refused.status_code == 400
     assert "JSON object" in refused.get_json()["error"]
     assert launcher.launches == []
+
+
+class _Killed(BaseException):
+    """The laptop's process dying mid-request: no except-Exception cleanup runs."""
+
+
+def test_a_laptop_killed_mid_complete_lets_the_phone_finish_after_a_restart(
+    client, token, launcher, import_config, webapp_config, monkeypatch
+):
+    """The web app died after the video was registered for tracking but
+    before the submission was marked staged. After a restart the phone asks
+    /complete again; it must end staged and waiting for Start, not refused
+    for ever as 'already waiting'."""
+    from webapp import submissions as submissions_module
+
+    submission_id = _video_submission(client, token)
+
+    def killed(*args, **kwargs):
+        raise _Killed
+
+    monkeypatch.setattr(submissions_module.SubmissionStore, "mark_staged", killed)
+    with pytest.raises(_Killed):
+        _complete(client, token, submission_id)
+    monkeypatch.undo()
+    monkeypatch.setattr(companion, "lan_addresses", lambda: ["192.168.1.23"])
+
+    restarted = create_app(import_config, webapp_config, tracking_launcher=launcher)
+    again = _complete(restarted.test_client(), token, submission_id)
+
+    assert again.status_code == 200, again.get_json()
+    assert again.get_json()["tracking"]["state"] == "ready"
+    assert launcher.launches == []
+
+
+def test_a_repeated_complete_before_tracking_does_not_warn_the_file_is_gone(
+    client, token, launcher, caplog
+):
+    """A video waiting to be tracked has no staged file yet - the tracker
+    writes it. A repeat /complete (a phone that timed out, the 12 GiB soak's
+    retry) logged 'staged file ... is gone' as a WARNING for every one."""
+    submission_id = _video_submission(client, token)
+    assert _complete(client, token, submission_id).status_code == 200
+    with caplog.at_level("WARNING"):
+        again = _complete(client, token, submission_id)
+    assert again.status_code == 200
+    assert not [r for r in caplog.records if "is gone" in r.getMessage()]

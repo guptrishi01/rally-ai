@@ -55,6 +55,7 @@ from swingvision_import.review import retry_while_busy
 from tracking.practice.positions import positions_statement
 
 from .integrity import sha256_file
+from .submissions import CONSENT_FIELD, consent_given
 from .tracking_jobs import (
     Process,
     pid_alive,
@@ -117,14 +118,17 @@ def is_practice_metadata(raw: object) -> bool:
 def validate_practice_metadata(raw: object) -> dict[str, object]:
     """Validates a practice session's metadata: a date and an optional note.
 
-    Nothing a match asks for (opponent, result, score, consent) is read or
-    kept: a practice session films only the player and is never scored.
+    Nothing a match asks for (opponent, result, score) is read or kept: a
+    practice session films only the player and is never scored. The
+    recording-consent tick is kept (``recording_consent``), since /complete
+    checks it.
 
     Args:
         raw: The submitted metadata, a JSON object with kind "practice".
 
     Returns:
-        {"kind": "practice", "date": ..., "note": ... (only when given)}.
+        {"kind": "practice", "date": ..., "note": ... (only when given),
+        "recording_consent": True (only when ticked)}.
 
     Raises:
         PracticeError: If the date is missing or not a real ISO date, or the
@@ -142,6 +146,10 @@ def validate_practice_metadata(raw: object) -> dict[str, object]:
     except ValueError as exc:
         raise PracticeError(f"date is not a real date: {date}.") from exc
     cleaned: dict[str, object] = {"kind": PRACTICE_KIND, "date": date}
+    # Only the player should be in frame; the tick is their word that anyone
+    # else filmed agreed (checked at /complete, webapp/submissions.py).
+    if consent_given(raw.get(CONSENT_FIELD)):
+        cleaned[CONSENT_FIELD] = True
     note = raw.get("note")
     if note not in (None, ""):
         if not isinstance(note, str):
@@ -442,20 +450,20 @@ class PracticeJobs:
         folder = self.folder(session_id)
         folder.mkdir(parents=True, exist_ok=True)
         target = folder / name
-        try:
-            os.replace(source, target)
-            how = "moved"
-        except OSError:
-            shutil.copyfile(source, target)
+        if not source.exists() and target.exists():
+            # A move that finished just before the laptop stopped, its record
+            # never written: keep the moved video only if it is still the
+            # phone's file, byte for byte.
             digest, size = sha256_file(target)
             if digest != sha256 or size != total_bytes:
                 target.unlink(missing_ok=True)
                 raise PracticeError(
-                    f"{name}'s copy on the laptop did not match the phone's SHA-256; "
-                    "nothing was kept. Send it again."
-                ) from None
-            source.unlink(missing_ok=True)
-            how = "copied and verified again"
+                    f"{name} on the laptop is not the file the phone sent; nothing was kept. "
+                    "Send it again."
+                )
+            how = "moved (finished after a restart)"
+        else:
+            how = self._move_or_copy(source, target, sha256, total_bytes, name)
         item = {
             "session_id": session_id,
             "kind": PRACTICE_KIND,
@@ -473,6 +481,40 @@ class PracticeJobs:
         self._write(item)
         logger.info("Practice session %s received (%s, %d bytes)", session_id, how, total_bytes)
         return self.status(session_id)
+
+    @staticmethod
+    def _move_or_copy(source: Path, target: Path, sha256: str, total_bytes: int, name: str) -> str:
+        """Moves a verified video into its session, or copies and re-hashes it.
+
+        Args:
+            source: The submission's slot file.
+            target: Where it goes in the session folder.
+            sha256: The phone's SHA-256 of it.
+            total_bytes: Its size.
+            name: Its file name, for messages.
+
+        Returns:
+            How it was received, for the record.
+
+        Raises:
+            PracticeError: If a copy does not hash to the phone's SHA-256.
+            OSError: If the source cannot be read.
+        """
+        try:
+            os.replace(source, target)
+            how = "moved"
+        except OSError:
+            shutil.copyfile(source, target)
+            digest, size = sha256_file(target)
+            if digest != sha256 or size != total_bytes:
+                target.unlink(missing_ok=True)
+                raise PracticeError(
+                    f"{name}'s copy on the laptop did not match the phone's SHA-256; "
+                    "nothing was kept. Send it again."
+                ) from None
+            source.unlink(missing_ok=True)
+            how = "copied and verified again"
+        return how
 
     # --- reading state ----------------------------------------------------
 

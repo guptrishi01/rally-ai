@@ -33,6 +33,7 @@ from webapp.submissions import (
 )
 
 _METADATA = {
+    "recording_consent": True,
     "date": "2026-08-06",
     "opponent": "Alex",
     "result": "W",

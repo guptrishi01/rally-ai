@@ -229,7 +229,10 @@ def submission_view(submission: Submission) -> dict[str, object]:
         and not submission.undeclared_slots
         and (bool(submission.export_slots) or trackable)
     )
-    view["track_video"] = not submission.export_slots and bool(submission.video_slots)
+    # A practice video is kept, not sent to tracking as a match.
+    view["track_video"] = (
+        not practice and not submission.export_slots and bool(submission.video_slots)
+    )
     view["practice"] = practice
     view["practice_session"] = (submission.staged_summary or {}).get("practice_session")
     return view

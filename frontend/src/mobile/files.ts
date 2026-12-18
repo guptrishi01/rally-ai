@@ -8,6 +8,8 @@
  * its Windows rule, since the laptop runs Windows.
  */
 
+import { partKey } from '../partKey.ts'
+
 const WINDOWS_DEVICES = new Set([
   'CON', 'PRN', 'AUX', 'NUL',
   ...Array.from({ length: 9 }, (_, i) => `COM${i + 1}`),
@@ -34,19 +36,63 @@ function extension(name: string): string {
 }
 
 /**
+ * The laptop's natural sort (webapp/uploads._natural_key): numbers by value,
+ * everything else by code point - not localeCompare, which orders scripts
+ * the laptop does not.
+ */
+function compareNatural(a: string, b: string): number {
+  const pa = a.split(/([0-9]+)/)
+  const pb = b.split(/([0-9]+)/)
+  for (let i = 0; i < Math.min(pa.length, pb.length); i += 1) {
+    if (pa[i] === pb[i]) continue
+    if (i % 2 === 1) return Number(pa[i]) - Number(pb[i]) || (pa[i] < pb[i] ? -1 : 1)
+    return pa[i] < pb[i] ? -1 : 1
+  }
+  return pa.length - pb.length
+}
+
+/**
  * Picks a slot name for each file: its sanitized name, made unique, and
  * never one of the store's own reserved names.
+ *
+ * A name sanitizing would empty ("セット一.xlsx" keeps only "xlsx") becomes
+ * "file-N" plus its extension, and N is shared by the files the laptop
+ * would pair by name (partKey: "セット一.xlsx" and "セット一.MOV" are both
+ * file-1) and counts up in the laptop's own sort of those names - so a
+ * multi-part match named wholly in another script still pairs, in play
+ * order. A name with no letter or digit to pair on gets a number of its own.
  *
  * @param files The files in the order picked.
  * @returns One slot name per file, same order.
  */
-export function slotNames(files: File[]): string[] {
+export function slotNames(files: { name: string }[]): string[] {
   const used = new Set<string>()
+  const lost = files.map((file) => {
+    const name = secureFilename(file.name)
+    const ext = extension(file.name)
+    const lower = name.toLowerCase()
+    return !name || (ext.length > 1 && !lower.endsWith(ext))
+  })
+  // One group per pairing key among the renamed files; a key that is only
+  // the extension ("🎾.mov" -> "mov") pairs nothing, so it is its own group
+  // ("#<index>": a key never holds "#").
+  const group = files.map((file, index) => {
+    if (!lost[index]) return ''
+    const key = partKey(file.name)
+    return key && key !== extension(file.name).slice(1) ? key : `#${index}`
+  })
+  const groups = [...new Set(group.filter((_g, i) => lost[i]))].sort((a, b) =>
+    a.startsWith('#') || b.startsWith('#')
+      ? Number(a.startsWith('#')) - Number(b.startsWith('#')) ||
+        Number(a.slice(1)) - Number(b.slice(1))
+      : compareNatural(a, b),
+  )
   return files.map((file, index) => {
     let name = secureFilename(file.name)
     const lower = name.toLowerCase()
-    if (!name || lower.startsWith('submission.json') || lower.endsWith('.tmp')) {
-      name = `file-${index + 1}${extension(file.name)}`
+    if (lost[index] || lower.startsWith('submission.json') || lower.endsWith('.tmp')) {
+      const n = lost[index] ? groups.indexOf(group[index]) + 1 : index + 1
+      name = `file-${n}${extension(file.name)}`
     }
     let candidate = name
     let n = 2

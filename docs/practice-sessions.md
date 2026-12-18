@@ -235,8 +235,10 @@ chooses which; under it one line says what that means:
   and never count towards your statistics."
 
 Practice asks only for the date (today by default), an optional note and the
-video. No opponent, result, score or export, and no recording-consent tick -
-instead one line says only you should be in frame.
+video. No opponent, result, score or export. One line says only you should be
+in frame, and a tick says so (or that anyone else filmed agreed); the laptop
+refuses to keep the video without it and the phone then asks for the tick -
+nothing is sent again.
 
 **On the laptop** (`webapp/practice.py`, `webapp/practice_api.py`,
 `frontend/src/components/PracticeInbox.tsx` on the Overview, under the phone
@@ -298,7 +300,24 @@ test.
       the video, *Send to the laptop*.
 - [ ] **Keep the phone awake and the page open** until it says *On the laptop*
       (plugged in, Auto-Lock off if you can). If it locks or the Wi-Fi drops,
-      reopen the page and pick the same video - it carries on.
+      reopen the page and pick the same video - it carries on (iOS may
+      give it another name on the second pick; the same size is enough,
+      and the SHA-256 checks still apply).
+- [ ] **Check the size the phone page shows** under the picked video against
+      the size in Photos (swipe up on the video). If the page's is smaller,
+      iOS compressed a copy for Safari - and may compress it differently
+      after a reload, which a resumed upload refuses as "its size has
+      changed". To send the original and keep resume working, save the video
+      to Files first (Share > Save to Files) and pick it with *Choose File*.
+      Not tried on a real iPhone yet.
+- [ ] **The phone:** plugged in, Auto-Lock set to *Never* for the upload
+      (Settings > Display & Brightness > Auto-Lock): a locked phone pauses
+      it, and Safari may drop the page while locked.
+- [ ] **The laptop:** plugged in, lid open. While chunks keep arriving the
+      web app resets Windows' idle-sleep timer (`webapp/awake.py`), so an
+      untouched laptop no longer sleeps mid-upload; it does nothing about a
+      closed lid, and tracking afterwards is not covered - set sleep to
+      *Never* while plugged in before pressing Start (as in match-day.md).
 - [ ] On the laptop: *Wall practice* -> first 5 minutes -> **Start**. When it
       shows the numbers, **Render skeleton overlay** and watch it.
 - [ ] Score it: `python scripts/eval_practice.py <session>.practice.json

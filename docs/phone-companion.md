@@ -465,7 +465,7 @@ on the laptop without asking first and goes back to the form
 
 | Body field | Route | Meaning | What the phone does |
 |---|---|---|---|
-| `"disk": "insufficient"` | `PUT /api/submissions/<id>/files/<slot>` (checked on a new slot's first chunk) and `POST /api/submissions/<id>/complete` (before staging) | `SubmissionStore.check_free_space` (`webapp/submissions.py`) found less free space than twice the declared file sizes plus a 1 GB margin (`DISK_MARGIN_BYTES`), minus bytes already received. The error says how many GB are needed and free. Nothing was written; at `/complete` the submission is left as it was, not marked failed, so it can be sent again once space is freed. | Not retried as a network wait (`isRetryable` retries only network errors and 5xx - which is why this is a 409, not a 507). A chunk refusal stops the upload and shows the sentence. At `/complete` it is handled like the other non-staging 409s: the phone re-checks missing bytes and asks again at most twice more, then shows the sentence. |
+| `"disk": "insufficient"` | `PUT /api/submissions/<id>/files/<slot>` (checked on a new slot's first chunk, and on any chunk whose write finds the disk full) and `POST /api/submissions/<id>/complete` (before staging) | `SubmissionStore.check_free_space` (`webapp/submissions.py`) found less free space than twice the declared file sizes (once for a wall-practice video, which is moved, not copied) plus a 1 GB margin (`DISK_MARGIN_BYTES`), minus bytes already received - and, when a new file is admitted, plus what every other upload still coming needs (not one staged, failed, or with no bytes for 24 hours - `RESERVE_QUIET_HOURS`), so two uploads at once cannot both count on the same space (not at `/complete`, where a finished upload is not held up by one still coming). A chunk whose write hits a full disk later (ENOSPC) answers the same, records nothing, and the upload carries on from there once space is freed. The error says how many GB are needed and free. Nothing was written; at `/complete` the submission is left as it was, not marked failed, so it can be sent again once space is freed. | Not retried as a network wait (`isRetryable` retries only network errors and 5xx - which is why this is a 409, not a 507). A chunk refusal stops the upload and shows the sentence. At `/complete` it is handled like the other non-staging 409s: the phone re-checks missing bytes and asks again at most twice more, then shows the sentence. |
 | `"staging": "in_progress"` | `POST /api/submissions/<id>/complete`; since 2026-12-10 also every other change to a submission while it stages (chunk, SHA-256, file reset, `DELETE`) and the laptop's *Drop* | Another staging of the same submission (or the same match) is already running on the laptop (an earlier request the phone timed out on, or *Stage now* on the laptop); `complete_submission` refuses a second rather than copying over the first, and the other routes refuse to change or remove what is being staged. | `completeWhenFree` (`frontend/src/mobile/client.ts`) shows "Still staging on the laptop" and asks again with backoff - 2 s, 4 s, 8 s, 16 s, then every 30 s - for as long as it takes, waking early when the network returns or the page is shown again. Asking `/complete` again (not just polling) means the wait ends with the staged match and its flags, or with the real reason if the other staging failed. `isAlreadyStaging` reads the field first and matches the words only for a laptop too old to send it. *Start over* (on the resume or sending screen) waits for the laptop's answer to its `DELETE`: on this 409 the phone keeps the upload and says "The laptop is already staging this match, so it can't be removed from this phone now. Check the laptop: once staging finishes the match is under "Staged, not yet loaded", and can be removed there." (`discard`, `MobileApp.tsx`; the buttons are disabled while the `DELETE` is in flight). Any other failure of that `DELETE` is still best effort. |
 
 **The same export uploaded twice.** A typo in the date or opponent on the
@@ -635,8 +635,23 @@ into `frontend/dist/mobile/` (`npm run build` does both):
   validator: a refusal comes back as its own sentence on the form. What has
   been typed is kept as a draft across reloads.
 - Picks the SwingVision export from Files and the video from the camera
-  roll. A consent checkbox ("the other player agreed to being recorded")
-  must be ticked before *Upload* is enabled.
+  roll. Several exports are one interrupted recording, paired with their
+  footage by filename (`webapp/uploads.part_key`, the same rule as
+  `frontend/src/partKey.ts`, both tested against
+  `tests/webapp/part_key_cases.json`); letters of every script count, so
+  `セット一.xlsx` pairs with `セット一.MOV`. A name the laptop cannot store
+  as typed (nothing ASCII in it) is sent as `file-N` plus its extension,
+  with one N per part, numbered in the laptop's own sort of the original
+  names (`files.slotNames`), so the parts still pair and keep their order.
+  A consent checkbox ("the other player agreed to being recorded")
+  must be ticked before *Upload* is enabled. The tick travels in the
+  submission's metadata (`recording_consent`, submission record only - no
+  schema change) and **the laptop checks it**: `/complete` and *Stage now*
+  answer 409 `consent: "missing"` without it, in words saying to tick the box
+  on the phone. An upload already sent by an older phone page is not
+  stranded: the phone shows the box with *Confirm*, which posts
+  `POST /api/submissions/<id>/consent` (the owning phone only; a yes only;
+  not once staged) and completes - nothing is sent again.
 - Uploads in 8 MB chunks. Before sending, it asks the server which byte
   ranges are missing and sends only those - so a dropped chunk, a phone that
   slept, and a page the browser discarded all resume the same way. Network
@@ -654,7 +669,14 @@ above, for the full list.
 **Known limits, to check on a real phone:** iOS keeps a separate
 localStorage for a page added to the home screen, so pair from the
 home-screen icon if you use one. Screen wake lock needs HTTPS, so on the
-plain-HTTP LAN address the page asks you to keep the screen on. iOS may
+plain-HTTP LAN address the page cannot hold the screen on; when it holds
+none, the sending screen says to set Auto-Lock to Never for the upload
+(a locked phone pauses it). The laptop's inbox says when an upload has
+had no bytes for two minutes or more. A chunk the laptop refuses before
+reading it (unpaired, over the cap, no room) is read to the end before the
+answer goes back (`app.py` `read_a_phone_chunk_before_answering`): answered
+early, the connection closed under a body still arriving and the phone saw
+"connection aborted", never the reason. iOS may
 transcode a video picked from Photos (and change its size) before the page
 gets it, which a resumed upload would see as a different file.
 
@@ -984,7 +1006,9 @@ statistics." The choice is remembered on the phone.
 
 Practice (`frontend/src/mobile/PracticeForm.tsx`) asks for the date (today by
 default), an optional note and **one** video - no opponent, result, score,
-export or consent tick (it films only the player; one line says so). It is
+export (it films only the player; one line says so), and a tick that only
+the player is in the video or anyone else filmed agreed - checked by the
+laptop as for a match (above). It is
 sent through **the same** `/api/submissions` flow - same pairing token,
 per-device ownership, 8 MB chunks with `X-Chunk-SHA256`, whole-file
 SHA-256, resume after a reload/lock/Wi-Fi drop, same caps - with
@@ -1019,8 +1043,11 @@ a first real session are in [practice-sessions.md](practice-sessions.md),
 
 **Limits on the path, checked for a one-hour video (5-12 GB):** Flask's
 `MAX_CONTENT_LENGTH` (32 GiB) applies per request, i.e. per 8 MB chunk; the
-per-chunk cap is 64 MiB; the per-submission cap is the same 32 GiB on the
-declared total; sizes are Python ints and JavaScript numbers (exact to
+per-chunk cap is 64 MiB; the per-submission cap on the declared total is
+its own setting, `WebAppConfig.max_submission_bytes`, 256 GiB (until
+2026-12-18 it was the same 32 GiB, which refused a 90-minute 4K60
+recording - about 40 GB at an iPhone's 440 MB a minute - at its first
+chunk, in a sentence counting bytes; the refusal now says GB); sizes are Python ints and JavaScript numbers (exact to
 2^53). The phone reads the file with `file.slice(first, last + 1)` per chunk
 in a Web Worker (`hashing.ts readAndHash`) - never the whole file - and keeps
 the running SHA-256 state, saved after every chunk, so a reload resumes

@@ -106,6 +106,9 @@ function uploadTitle(metadata: Record<string, string | number>): string {
   return metadata.kind === 'practice' ? 'Wall practice' : String(metadata.opponent ?? '')
 }
 
+/** A message that already names what to do next (so no extra line is added). */
+const SAYS_WHAT_TO_DO = /\b(press|send|sending|try|free|reload|pick|tick|check|start|pair|open)\b/i
+
 function describe(error: unknown): string {
   if (error instanceof PhoneApiError || error instanceof NetworkError) return error.message
   return error instanceof Error ? error.message : 'Something went wrong.'
@@ -267,12 +270,26 @@ export default function MobileApp() {
   )
   // true: waiting for the network; 'reading': re-reading a file from the phone.
   const [waiting, setWaiting] = useState<boolean | 'reading'>(false)
+  // Whether the page holds the screen on (a wake lock needs HTTPS; the
+  // laptop's address is plain HTTP, so usually it cannot).
+  const [screenHeld, setScreenHeld] = useState(true)
   const [sendError, setSendError] = useState<string | null>(null)
   // The file that failed verification, offered to be sent again from zero.
   const [failedSlot, setFailedSlot] = useState<string | null>(null)
   // The laptop could not read the export at all: sending it again would
   // fail the same way, so only starting over with another file is offered.
   const [exportRefused, setExportRefused] = useState(false)
+  // The laptop refused /complete for want of the recording-consent tick (an
+  // upload sent by an older phone page): ask for it here, send nothing again.
+  const [consentLate, setConsentLate] = useState(false)
+  const [consentTicked, setConsentTicked] = useState(false)
+  // How long the page has been waiting on the laptop (the network, or a
+  // staging that takes minutes), so a long wait says so rather than sit.
+  const [waitSince, setWaitSince] = useState<{ key: string | null; at: number }>({
+    key: null,
+    at: 0,
+  })
+  const [clock, setClock] = useState(() => Date.now())
   // A discard waiting for the laptop's answer: Start over / Discard are
   // held back so a second tap does not send a second DELETE.
   const [discarding, setDiscarding] = useState(false)
@@ -502,11 +519,13 @@ export default function MobileApp() {
     setSendError(null)
     setFailedSlot(null)
     setExportRefused(false)
+    setConsentLate(false)
     setWaiting(false)
     // While sending, the waiting banner is the one that speaks for the network.
     setUnreachable(false)
     setScreen('sending')
-    const release = await keepAwake()
+    const { release, held } = await keepAwake()
+    setScreenHeld(held)
     let current = upload
     try {
       if (!current.submissionId) {
@@ -571,6 +590,7 @@ export default function MobileApp() {
             error instanceof PhoneApiError &&
             error.status === 409 &&
             !isAlreadyStaging(error) &&
+            error.body?.consent !== 'missing' &&
             attempt < 2
           ) {
             continue
@@ -628,6 +648,10 @@ export default function MobileApp() {
       ) {
         setExportRefused(true)
       }
+      if (error instanceof PhoneApiError && error.body?.consent === 'missing') {
+        setConsentTicked(false)
+        setConsentLate(true)
+      }
       setSendError(describe(error))
     } finally {
       release()
@@ -667,20 +691,64 @@ export default function MobileApp() {
     const complete = new Set(serverFiles.filter((f) => f.verified).map((f) => f.slot))
     const matched: UploadJob[] = []
     const unmatched: string[] = []
+    const taken = new Set<File>()
     for (const want of pending.files) {
       if (complete.has(want.slot)) continue
-      const file = picked.find((f) => f.name === want.name && f.size === want.size)
+      let file = picked.find((f) => !taken.has(f) && f.name === want.name && f.size === want.size)
+      if (!file) {
+        // The Photos picker may hand the same video back under another name
+        // on a second pick (a temporary copy's name). A recording's exact
+        // byte count is as good as unique among the files picked, and
+        // nothing is trusted on it alone: every chunk and the whole file
+        // are still checked by SHA-256 (see below), so a different file is refused.
+        const sameSize = picked.filter((f) => !taken.has(f) && f.size === want.size)
+        if (sameSize.length === 1) {
+          const [found] = sameSize
+          // Taken under the original name (no bytes are copied). Its saved
+          // hash progress is dropped, though: carrying it on would hash the
+          // laptop's earlier bytes as if they were this file's, so a
+          // different video of the same size could pass. Read from the start
+          // instead (only the missing bytes are sent), the laptop's
+          // whole-file check proves it is the same file.
+          if (pending.submissionId) storage.saveHash(pending.submissionId, want.slot, null)
+          file = new File([found], want.name, {
+            type: found.type,
+            lastModified: found.lastModified,
+          })
+          taken.add(found)
+        }
+      } else {
+        taken.add(file)
+      }
       if (file) matched.push({ slot: want.slot, file })
       else unmatched.push(want.name)
     }
     if (unmatched.length > 0) {
       setResumeError(
         `Still need the same ${unmatched.length === 1 ? 'file' : 'files'}: ${unmatched.join(', ')}. ` +
-          'Pick the originals - same name, same size.',
+          'Pick the originals - the same size as before.',
       )
       return
     }
     send(pending, matched)
+  }
+
+  /** Gives the laptop the consent tick for this upload, then stages it (nothing is re-sent). */
+  async function confirmConsent() {
+    if (!token || !pending?.submissionId || !consentTicked) return
+    try {
+      await phoneApi.consent(token, pending.submissionId)
+    } catch (error) {
+      setSendError(describe(error))
+      return
+    }
+    const confirmed = {
+      ...pending,
+      metadata: { ...pending.metadata, recording_consent: 'yes' },
+    }
+    storage.save({ pending: confirmed })
+    setPending(confirmed)
+    send(confirmed, jobs)
   }
 
   /** Drops the file that failed verification on the laptop and sends it again from zero. */
@@ -743,6 +811,28 @@ export default function MobileApp() {
     setPending(null)
     setScreen('form')
   }
+
+  const waitKey =
+    screen !== 'sending' || sendError
+      ? null
+      : waiting === true
+        ? 'network'
+        : phase === 'staging' || phase === 'still_staging'
+          ? 'staging'
+          : null
+  // A new kind of wait starts its own count (set while rendering: derived
+  // from waitKey, React's pattern for state that follows another value).
+  if (waitSince.key !== waitKey) {
+    const at = Date.now()
+    setWaitSince({ key: waitKey, at })
+    setClock(at)
+  }
+  useEffect(() => {
+    if (!waitKey) return
+    const timer = window.setInterval(() => setClock(Date.now()), 5000)
+    return () => window.clearInterval(timer)
+  }, [waitKey])
+  const waitedMinutes = waitSince.key ? Math.floor((clock - waitSince.at) / 60_000) : 0
 
   const totalBytes = jobs.reduce((sum, job) => sum + job.file.size, 0)
   const sentBytes = progress
@@ -915,6 +1005,22 @@ export default function MobileApp() {
                         : 'Verifying and staging on the laptop…'}
               </h1>
             </div>
+            {(phase === 'staging' || phase === 'still_staging') && !sendError && (
+              <p className="text-[13px] leading-relaxed text-[var(--color-dim)]" data-testid="staging-note">
+                The laptop checks every byte and puts the files in place &mdash; a few minutes
+                for a long recording. Keep this page open; it says here when it is done.
+              </p>
+            )}
+            {waitKey && waitedMinutes >= 1 && (
+              <p className="m-banner" role="status" data-testid="wait-elapsed">
+                {waitedMinutes} min so far.{' '}
+                {waitKey === 'network'
+                  ? 'Check the phone is on the laptop’s Wi-Fi, the laptop is awake, and Rally AI is still running there.'
+                  : waitedMinutes >= 10
+                    ? 'If it has been a long while, check the laptop is awake and Rally AI is still running; this upload is listed on its Overview under “From your phone”.'
+                    : 'Nothing needs sending again.'}
+              </p>
+            )}
             {phase === 'still_staging' && (
               <p className="m-banner" role="status" data-testid="still-staging">
                 The laptop is already staging this upload, which can take minutes for a long
@@ -969,7 +1075,38 @@ export default function MobileApp() {
                 >
                   {sendError}
                 </p>
-                {exportRefused ? (
+                {!consentLate && !exportRefused && !SAYS_WHAT_TO_DO.test(sendError) && (
+                  <p className="text-[14px] leading-relaxed" data-testid="send-next-step">
+                    {failedSlot
+                      ? 'Press Send again: the file is read from the start. If it fails the same way, open it in Photos so it finishes downloading, then send it again.'
+                      : 'Press Try again: only what the laptop is still missing is sent. If the same message comes back, check the laptop: this upload is listed on its Overview under “From your phone”.'}
+                  </p>
+                )}
+                {consentLate ? (
+                  <div className="space-y-4" data-testid="consent-late">
+                    <label className="m-consent">
+                      <input
+                        type="checkbox"
+                        checked={consentTicked}
+                        onChange={(e) => setConsentTicked(e.target.checked)}
+                      />
+                      <span>
+                        {pending && isPractice(pending)
+                          ? 'Only I am in the video, or anyone else filmed agreed to being recorded.'
+                          : 'The other player agreed to being recorded.'}
+                      </span>
+                    </label>
+                    <button
+                      type="button"
+                      className="btn w-full"
+                      data-testid="consent-confirm"
+                      disabled={!consentTicked}
+                      onClick={confirmConsent}
+                    >
+                      Confirm
+                    </button>
+                  </div>
+                ) : exportRefused ? (
                   <>
                     <p className="text-[14px] leading-relaxed" data-testid="export-refused">
                       Sending it again won&rsquo;t help. Start over and pick the match&rsquo;s
@@ -1021,6 +1158,13 @@ export default function MobileApp() {
                   Keep this page open and the screen on until it finishes. If the phone locks or
                   the Wi-Fi drops, it picks up where it stopped.
                 </p>
+                {!screenHeld && (
+                  <p className="m-banner text-[13px] leading-relaxed" data-testid="screen-lock-note">
+                    This page can&rsquo;t keep the screen on over the laptop&rsquo;s Wi-Fi link,
+                    and a locked phone pauses the upload. For a long video, set Auto-Lock to
+                    Never until it finishes: Settings &gt; Display &amp; Brightness &gt; Auto-Lock.
+                  </p>
+                )}
                 <button
                   type="button"
                   className="btn btn-ghost w-full"
@@ -1042,7 +1186,7 @@ export default function MobileApp() {
                 {holdsFilesFor(pending) ? 'Upload paused' : 'Upload interrupted'}
               </p>
               <h1 className="m-title mt-2">
-                {isPractice(pending)
+                {pending && isPractice(pending)
                   ? 'Wall practice'
                   : String(pending.metadata.opponent ?? 'Your match')}
               </h1>
