@@ -12,6 +12,7 @@ from swingvision_import import review
 from swingvision_import.records import MatchRecord, PointRecord, SetRecord
 from tracking.pipeline import (
     CalibrationFailedError,
+    CheckpointMismatchError,
     ManualKeypoints,
     TrackerPipeline,
     TrackingProgress,
@@ -139,7 +140,8 @@ def test_lines_printed_before_an_error_exit_reach_the_log_before_it(
 
     def build(_args):
         print("The hybrid stroke classifier was not used.")
-        raise CalibrationFailedError("Re-aim the camera.")
+        # A failure with no "will not help" line, so the error is the whole write.
+        raise track_match.TrackingError("Re-aim the camera.")
 
     monkeypatch.setattr(sys, "stdout", Buffered())
     monkeypatch.setattr(sys, "stderr", Direct())
@@ -767,3 +769,87 @@ def test_a_restage_with_cpu_threads_loads_nothing(monkeypatch):
 def test_a_thread_count_that_is_not_a_positive_whole_number_is_refused(threads):
     with pytest.raises(SystemExit):
         track_match.build_parser().parse_args(["v.mp4", *BASE, "--cpu-threads", threads])
+
+
+# --- failures another run cannot fix say so ----------------------------------
+
+
+def _fails_with(error, video, monkeypatch, capsys, *extra):
+    def build(_args):
+        raise error
+
+    monkeypatch.setattr(track_match, "build_pipeline", build)
+    with pytest.raises(SystemExit) as caught:
+        track_match.main([str(video), *BASE, "--date", "2026-01-01", *extra])
+    assert caught.value.code == 2
+    return capsys.readouterr()
+
+
+def _no_resume_lines(out: str) -> list[str]:
+    return [line for line in out.splitlines() if line.startswith(track_match.NO_RESUME_MARKER)]
+
+
+def test_a_court_that_was_not_found_says_another_run_will_not_help(video, monkeypatch, capsys):
+    """The web app's Resume runs the same command on the same frames; the log
+    has to say when that cannot change anything, and what to do instead."""
+    captured = _fails_with(
+        CalibrationFailedError("Court calibration abstained at 1.0s: no lines."),
+        video, monkeypatch, capsys,
+    )
+    (line,) = _no_resume_lines(captured.err)
+    assert "court" in line and "--keypoints" in line
+    assert "error: Court calibration abstained" in captured.err
+
+
+@pytest.mark.parametrize("kind", ["WeightsMissingError", "WeightsChecksumError", "ModelError"])
+def test_a_model_that_cannot_be_provided_says_another_run_will_not_help(
+    video, monkeypatch, capsys, kind
+):
+    from tracking import models
+
+    captured = _fails_with(getattr(models, kind)("expects its file at X."), video, monkeypatch,
+                           capsys)
+    (line,) = _no_resume_lines(captured.err)
+    assert "model" in line
+
+
+def test_checkpoints_from_other_settings_say_another_run_will_not_help(
+    video, monkeypatch, capsys
+):
+    captured = _fails_with(
+        CheckpointMismatchError("different fingerprint"), video, monkeypatch, capsys, "--force"
+    )
+    (line,) = _no_resume_lines(captured.err)
+    assert "settings" in line
+
+
+def test_a_variable_frame_rate_refusal_says_another_run_will_not_help(
+    video, monkeypatch, capsys
+):
+    from tracking import video as video_stage
+
+    captured = _fails_with(
+        video_stage.VariableFrameRateError("variable frame rate."), video, monkeypatch, capsys
+    )
+    assert len(_no_resume_lines(captured.err)) == 1
+
+
+def test_a_video_that_is_gone_says_another_run_will_not_help(tmp_path, capsys):
+    with pytest.raises(SystemExit):
+        track_match.main([str(tmp_path / "nope.mp4"), *BASE])
+    captured = capsys.readouterr()
+    (line,) = _no_resume_lines(captured.err)
+    assert "video" in line
+
+
+@pytest.mark.parametrize("make", [
+    lambda: OSError(28, "No space left on device"),
+    lambda: track_match.TrackingError("Chunk checkpoint(s) [3] could not be read back."),
+    lambda: __import__("tracking.video", fromlist=["x"]).VideoUnreadableError("ffmpeg stopped"),
+    lambda: ValueError("something else"),
+])
+def test_a_failure_another_run_may_get_past_is_not_ruled_out(video, monkeypatch, capsys, make):
+    """A full disk, a checkpoint that could not be read back, a decode that
+    died: running again can help, so nothing claims otherwise."""
+    captured = _fails_with(make(), video, monkeypatch, capsys)
+    assert _no_resume_lines(captured.err) == []

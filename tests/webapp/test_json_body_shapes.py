@@ -121,3 +121,78 @@ def test_a_post_with_no_body_at_all_is_read_as_empty_as_before(client, path):
 
 def test_pairing_with_no_body_is_still_a_refused_code(client):
     assert client.post("/api/pair", environ_base=LAN).status_code == 401
+
+
+# --- the label, correction and highlight routes ------------------------------
+
+# A body that is there and is not a JSON object - broken JSON and null included:
+# read as {} they would start a labelling session or a render with defaults
+# nobody asked for (the job routes' rule, `tracking_jobs.json_object_body`).
+NOT_OBJECTS = [*SHAPES, "{not json"]
+LABEL_ROUTES = [
+    "/api/label/x.json/start",
+    "/api/label/x.json/ball",
+    "/api/label/x.json/window",
+    "/api/pending/x.json/shots/1",
+]
+
+
+@pytest.mark.parametrize("raw", NOT_OBJECTS)
+@pytest.mark.parametrize("path", LABEL_ROUTES)
+def test_label_and_correction_routes_answer_a_non_object_body_with_a_plain_400(
+    client, path, raw
+):
+    response = client.post(path, data=raw, content_type="application/json")
+    assert response.status_code == 400, (path, raw, response.data)
+    assert response.get_json() == {"error": "The request body must be a JSON object."}
+
+
+@pytest.mark.parametrize("path", LABEL_ROUTES)
+def test_label_and_correction_routes_still_read_no_body_as_empty(client, path):
+    """No body at all is {} as before: the route goes on to look for the match."""
+    response = client.post(path)
+    assert response.status_code == 404, (path, response.data)
+
+
+@pytest.fixture
+def highlights_match(import_config, webapp_config):
+    """A finalized tracked match with a recording, so the highlights route
+    gets as far as reading its body."""
+    from swingvision_import import games_review
+    from swingvision_import.db import get_connection
+    from swingvision_import.load import finalize_and_load
+    from swingvision_import.review import save_pending
+    from tests.outputs.conftest import build_record
+
+    record = build_record()
+    for point in record.sets[0].points:
+        if point.point_won is None:
+            point.point_won, point.point_end_type = True, "winner"
+            point.confirmed_by = "human"
+        point.needs_review = False
+    games_review.apply_action(record, {"action": "game_won", "point": 7, "winner": "guest"})
+    connection = get_connection(import_config.db_path, import_config.schema_path)
+    match_id = finalize_and_load(connection, record)
+    connection.close()
+    save_pending(record, import_config.pending_dir)
+    folder = webapp_config.media_dir / "2026-08-21_Opponent"
+    folder.mkdir(parents=True)
+    (folder / "rec.mp4").write_bytes(b"video")
+    return match_id
+
+
+@pytest.mark.parametrize("raw", NOT_OBJECTS)
+def test_the_highlights_route_answers_a_non_object_body_with_a_plain_400_and_renders_nothing(
+    client, monkeypatch, highlights_match, raw
+):
+    from outputs import highlights
+
+    def no_reel(*args, **kwargs):
+        raise AssertionError("no reel for a body that is not a JSON object")
+
+    monkeypatch.setattr(highlights, "render_reel", no_reel)
+    response = client.post(
+        f"/api/matches/{highlights_match}/highlights", data=raw, content_type="application/json"
+    )
+    assert response.status_code == 400, (raw, response.data)
+    assert response.get_json() == {"error": "The request body must be a JSON object."}

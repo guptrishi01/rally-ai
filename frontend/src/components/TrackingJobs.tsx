@@ -66,7 +66,9 @@ function stateLabel(job: TrackingJob): { text: string; color: string } {
 /**
  * Video-tracking jobs: each one is its own OS process, hours long, so this
  * only reads how far it has got. A stopped job is never restarted on its
- * own - the person presses Resume, and finished chunks are kept.
+ * own - the person presses Resume, and finished chunks are kept. A job the
+ * tracker itself says another run cannot help (`resume_advice`) gets the
+ * reason and what to do instead, and no Resume.
  */
 export default function TrackingJobs({ refreshKey, onReview, onStaged }: TrackingJobsProps) {
   const [jobs, setJobs] = useState<TrackingJob[]>([])
@@ -280,7 +282,13 @@ export default function TrackingJobs({ refreshKey, onReview, onStaged }: Trackin
                   under this job&rsquo;s own name. Review it from there; there is nothing to resume.
                 </p>
               )}
-              {job.state === 'interrupted' && (
+              {job.resume_advice && (
+                <p className="mt-3 break-words text-[13px]" data-testid="tracking-no-resume">
+                  {job.resume_advice} There is no Resume here because it would run the same
+                  way and stop at the same place. Dismiss this job when you have read it.
+                </p>
+              )}
+              {job.state === 'interrupted' && job.resumable && (
                 <p className="mt-3 text-[13px] text-[var(--color-dim)]">
                   The tracking process is no longer running and did not finish. Resume carries
                   on from the last finished chunk.
@@ -313,7 +321,7 @@ export default function TrackingJobs({ refreshKey, onReview, onStaged }: Trackin
                     Footage review (experimental)
                   </a>
                 )}
-                {(job.state === 'interrupted' || job.state === 'failed') && (
+                {job.resumable && (
                   <button
                     className="btn btn-sm"
                     disabled={busy === job.json_filename}

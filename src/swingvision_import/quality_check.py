@@ -180,10 +180,10 @@ def check_footage_rally_count(
     first-serve fault is counted as a point of its own, and no single
     definition of "rally" tested against the sheet reproduces the count.
     So a count *below* the number of points is reported as the footage's
-    coverage ceiling without naming a cause, while a count *above* it
-    cannot be explained by the export format at all - the import is
-    missing points (recording gaps), or the count includes non-match
-    rallies such as a warm-up.
+    coverage ceiling without naming a cause. A count *above* it is
+    reported the same way - the two counts and the difference, no cause:
+    recording gaps and a warm-up were both named here once, and neither
+    had been established for any match.
 
     Args:
         sets: The match's sets, reconstructed or direct-parsed.
@@ -201,11 +201,10 @@ def check_footage_rally_count(
         return []
     if footage_rally_count > points:
         return [
-            f"You counted {footage_rally_count} rallies in the footage, but this import "
-            f"has only {points} points. Every rally is a point, so at least "
-            f"{footage_rally_count - points} point(s) are missing from the import "
-            "(most likely recording gaps) - or the count includes rallies that were "
-            "not part of the match, such as a warm-up."
+            f"You counted {footage_rally_count} rallies in the footage and this import "
+            f"has {points} points: {footage_rally_count - points} more rallies than points. "
+            "Why has not been established - compare your count with the points listed in "
+            "review before relying on either number."
         ]
     absent = points - footage_rally_count
     if absent == 0:
