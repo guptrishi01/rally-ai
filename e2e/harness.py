@@ -198,6 +198,10 @@ def _apply_actions(
             {"wait": ms}, {"press": [sel, key]}, {"select": [sel, value]},
             {"upload": [sel, path]} (a file input; path from the repo root),
             {"wait_for": sel} (up to 30 s, for slow server work),
+            {"wait_gone": sel, "timeout": ms} to wait (30 s unless given)
+            until sel is no longer in the page - for an indicator that shows
+            only while a request is in flight; never assert one absent after
+            a fixed "wait", which fails on a loaded machine,
             {"files": [sel, [paths relative to the repo]]} to pick files,
             {"goto_eval": js} to navigate to the path a page script returns,
             {"eval": js} to run a page script where the page is (no
@@ -272,6 +276,12 @@ def _apply_actions(
             elif "upload" in action:
                 selector, path = action["upload"]
                 page.set_input_files(selector, str(Path(path).resolve()), timeout=5000)
+            elif "wait_gone" in action:
+                page.wait_for_selector(
+                    action["wait_gone"],
+                    state="detached",
+                    timeout=int(action.get("timeout", 30000)),
+                )
             elif "wait_for" in action:
                 page.wait_for_selector(action["wait_for"], timeout=30000)
             elif "wait" in action:
