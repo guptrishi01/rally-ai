@@ -444,3 +444,43 @@ def test_wilson_is_symmetric():
     low, high = wilson(3, 10)
     low2, high2 = wilson(7, 10)
     assert math.isclose(low, 1 - high2) and math.isclose(high, 1 - low2)
+
+
+def test_a_point_marked_not_played_is_not_drawn(tmp_path: Path):
+    """Games & sets "not played" leaves a point out of the match and SQL; the
+    landscape must leave it out too, and out of the score replay."""
+    pending = tmp_path / "pending"
+    record = _tracked_record("2026-01-03", confirmed_by="human", won=[True, True, True, True])
+    record.games_review = {
+        "target": None,
+        "decisions": [{"id": 1, "action": "not_played", "point": 2}],
+        "audit": [],
+    }
+    save_pending(record, pending)
+
+    found = collect(
+        pending, tmp_path / "missing.db", SwingVisionParser(ImportConfig()), LandscapeConfig()
+    )
+
+    assert sorted(s.point_number for s in found.samples) == [1, 3, 4]
+    assert found.matches[0].points == 3
+
+
+def test_finalized_is_per_staged_file_not_per_date_and_opponent(tmp_path: Path):
+    """Two matches one day against one opponent: only the loaded one is finalized."""
+    import sqlite3
+
+    pending = tmp_path / "pending"
+    loaded = _tracked_record("2026-01-04", confirmed_by="human", won=[True, True])
+    loaded.loaded_match_id = 1
+    save_pending(loaded, pending)
+    second = _tracked_record("2026-01-04", confirmed_by="human", won=[True, False])
+    save_pending(second, pending)
+    db = tmp_path / "rallyai.db"
+    with sqlite3.connect(db) as conn:
+        conn.execute("CREATE TABLE match (match_id INTEGER PRIMARY KEY, date TEXT, opponent TEXT)")
+        conn.execute("INSERT INTO match VALUES (1, '2026-01-04', 'Rival')")
+
+    found = collect(pending, db, SwingVisionParser(ImportConfig()), LandscapeConfig())
+
+    assert sorted(m.finalized for m in found.matches) == [False, True]

@@ -1038,3 +1038,276 @@ def test_an_unreadable_part_of_a_multi_part_upload_is_named_as_uploaded(
         "set2.xlsx isn't a SwingVision .xlsx export: "
     )
     _assert_nothing_left(webapp_config, import_config)
+
+
+def test_report_shows_no_tips_cached_for_another_match_with_the_same_id(
+    client, finalized_match_id, webapp_config
+):
+    """Ids restart with a fresh database; a cached report from the old one
+    must not appear on the new match's report as if it were about it."""
+    from ai.records import CoachingItem, CoachingReport, SupportingStat
+
+    reports = webapp_config.coach.reports_dir
+    reports.mkdir(parents=True)
+    stale = CoachingReport(
+        match_id=finalized_match_id,
+        generated_at="2026-11-01T00:00:00+00:00",
+        model="m",
+        strategy=[
+            CoachingItem(
+                "strategy",
+                "ZZ stale observation",
+                "ZZ stale tip",
+                SupportingStat("FS%", 12.5),
+                "high",
+            )
+        ],
+        stats_fingerprint="made from another match's figures",
+    )
+    (reports / f"{finalized_match_id}.json").write_text(
+        json.dumps(stale.to_dict()), encoding="utf-8"
+    )
+
+    response = client.get(f"/report/{finalized_match_id}")
+
+    assert response.status_code == 200
+    assert b"ZZ stale" not in response.data
+
+
+def test_report_keeps_tips_cached_before_fingerprints_and_says_so(
+    client, finalized_match_id, webapp_config
+):
+    """S21: tips saved before Rally AI recorded which stats they came from
+    are still shown (nothing is regenerated), marked as such."""
+    from ai.records import CoachingItem, CoachingReport, SupportingStat
+
+    reports = webapp_config.coach.reports_dir
+    reports.mkdir(parents=True)
+    older = CoachingReport(
+        match_id=finalized_match_id,
+        generated_at="2026-11-01T00:00:00+00:00",
+        model="m",
+        strategy=[
+            CoachingItem(
+                "strategy", "ZZ older observation", "ZZ older tip", SupportingStat("FS%", 12.5),
+                "high",
+            )
+        ],
+    )
+    (reports / f"{finalized_match_id}.json").write_text(
+        json.dumps(older.to_dict()), encoding="utf-8"
+    )
+
+    page = client.get(f"/report/{finalized_match_id}").get_data(as_text=True)
+
+    assert "ZZ older tip" in page
+    assert "made before Rally AI recorded which stats" in page
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        [],
+        {"pros": ["a list"], "cons": None, "notes": None},
+        {"pros": {"x": 1}, "cons": None, "notes": None},
+        {"pros": 5, "cons": None, "notes": None},
+    ],
+)
+def test_journal_update_refuses_what_is_not_text(client, finalized_match_id, body):
+    response = client.put(f"/api/matches/{finalized_match_id}/journal", json=body)
+
+    assert response.status_code == 400
+    assert "error" in response.get_json()
+
+
+def test_journal_text_is_escaped_in_the_standalone_report(client, finalized_match_id):
+    script = "<script>alert('x')</script>"
+    client.put(
+        f"/api/matches/{finalized_match_id}/journal",
+        json={"pros": script, "cons": script, "notes": script},
+    )
+
+    page = client.get(f"/report/{finalized_match_id}").data
+
+    assert b"<script>alert" not in page
+    assert b"&lt;script&gt;alert" in page
+
+
+def test_journal_update_keeps_a_field_it_was_not_sent(client, finalized_match_id):
+    client.put(
+        f"/api/matches/{finalized_match_id}/journal",
+        json={"pros": "Served well", "cons": "Footwork", "notes": "Windy"},
+    )
+
+    body = client.put(
+        f"/api/matches/{finalized_match_id}/journal", json={"notes": "Very windy"}
+    ).get_json()
+
+    assessment = body["self_assessment"]
+    assert (assessment["pros"], assessment["cons"], assessment["notes"]) == (
+        "Served well",
+        "Footwork",
+        "Very windy",
+    )
+
+
+@pytest.mark.parametrize("body", [{"journal_text": 5}, {"journal_text": ["a"]}, ["x"]])
+def test_coach_refuses_a_malformed_request_before_any_call(
+    client, finalized_match_id, monkeypatch, body
+):
+    def no_client():
+        raise AssertionError("no client may be built for a malformed request")
+
+    monkeypatch.setattr("webapp.api.get_anthropic_client", no_client)
+
+    response = client.post(f"/api/matches/{finalized_match_id}/coach", json=body)
+
+    assert response.status_code == 400
+
+
+def _mark_loaded(import_config, name="2026-08-06_Alex.json"):
+    from swingvision_import.review import save_pending
+
+    record = load_pending(import_config.pending_dir / name)
+    record.loaded_match_id = 9
+    save_pending(record, import_config.pending_dir)
+
+
+def test_suggest_on_a_loaded_match_is_a_409_not_a_crash(
+    client, xlsx_bytes, import_config, monkeypatch
+):
+    _upload(client, xlsx_bytes)
+    _mark_loaded(import_config)
+    monkeypatch.setattr("webapp.api.get_anthropic_client", lambda: object())
+
+    response = client.post("/api/pending/2026-08-06_Alex.json/suggest")
+
+    assert response.status_code == 409
+    assert "already loaded" in response.get_json()["error"]
+
+
+def test_footage_check_on_a_loaded_match_is_refused_before_a_job_starts(
+    client, xlsx_bytes, import_config, monkeypatch
+):
+    _upload(client, xlsx_bytes)
+    _mark_loaded(import_config)
+
+    def no_client():
+        raise AssertionError("no footage client for a closed review")
+
+    monkeypatch.setattr("webapp.api.get_footage_client", no_client)
+
+    response = client.post("/api/pending/2026-08-06_Alex.json/footage", json={})
+
+    assert response.status_code == 409
+    assert "already loaded" in response.get_json()["error"]
+
+
+def test_coach_replies_are_cached_in_the_apps_own_folder_not_the_repo(
+    client, finalized_match_id, webapp_config, monkeypatch
+):
+    """Running the tests must never overwrite a real reflection in ai/."""
+    monkeypatch.setattr("webapp.api.get_anthropic_client", lambda: _FakeCoachClient())
+
+    client.post(f"/api/matches/{finalized_match_id}/coach", json={"journal_text": "x"})
+
+    assert (webapp_config.coach.journal_feedback_dir / f"{finalized_match_id}.json").exists()
+
+
+def test_a_cached_reflection_needs_no_api_key(client, finalized_match_id, monkeypatch):
+    monkeypatch.setattr("webapp.api.get_anthropic_client", lambda: _FakeCoachClient())
+    client.post(f"/api/matches/{finalized_match_id}/coach", json={"journal_text": "x"})
+
+    def no_key():
+        raise RuntimeError("ANTHROPIC_API_KEY is not set.")
+
+    monkeypatch.setattr("webapp.api.get_anthropic_client", no_key)
+    response = client.post(f"/api/matches/{finalized_match_id}/coach", json={"journal_text": "x"})
+
+    assert response.status_code == 200
+    assert response.get_json()["feedback"] == "Great serving today - keep it up."
+
+
+def test_no_api_key_is_said_plainly_not_a_500(client, finalized_match_id, monkeypatch):
+    def no_key():
+        raise RuntimeError("ANTHROPIC_API_KEY is not set.")
+
+    monkeypatch.setattr("webapp.api.get_anthropic_client", no_key)
+    for url in (
+        f"/api/matches/{finalized_match_id}/coach",
+        "/api/pending/missing.json/suggest",
+    ):
+        response = client.post(url, json={"journal_text": "y"})
+        assert response.status_code in (404, 503), url
+    response = client.post(f"/api/matches/{finalized_match_id}/coach", json={"journal_text": "y"})
+    assert response.status_code == 503
+    assert "ANTHROPIC_API_KEY" in response.get_json()["error"]
+
+
+def test_a_failed_reflection_is_a_502_with_the_reason(client, finalized_match_id, monkeypatch):
+    class Broken:
+        class messages:  # noqa: N801 - shaped like the SDK
+            @staticmethod
+            def create(**kwargs):
+                return FakeMessage(content=[FakeTextBlock(text="not json")])
+
+    monkeypatch.setattr("webapp.api.get_anthropic_client", lambda: Broken())
+
+    response = client.post(f"/api/matches/{finalized_match_id}/coach", json={"journal_text": "z"})
+
+    assert response.status_code == 502
+    assert response.get_json()["error"]
+
+
+def test_a_staged_file_whose_match_is_already_in_the_database_is_listed_as_loaded(
+    client, xlsx_bytes, finalized_match_id
+):
+    """Finalized before loaded_match_id existed: finalize would refuse it
+    ("already loaded"), so the list must not offer it as waiting on review."""
+    _upload(client, xlsx_bytes)  # 2026-08-06 vs Alex, the row finalized_match_id holds
+
+    listed = {m["json_filename"]: m for m in client.get("/api/pending").get_json()}
+
+    entry = listed["2026-08-06_Alex.json"]
+    assert entry["loaded"] is True
+    assert "already in your stats" in entry["note"]
+
+
+@pytest.mark.parametrize(
+    "route, body",
+    [
+        ("games", {"action": "not_played", "point": 1}),
+        ("confirm-point", {"source_point_number": 1, "point_end_type": "ace"}),
+    ],
+)
+def test_a_review_write_to_an_unreadable_staged_file_says_so(client, import_config, route, body):
+    """Not a 400 quoting the JSON parser at the reviewer, as if they sent a bad request."""
+    import_config.pending_dir.mkdir(parents=True, exist_ok=True)
+    (import_config.pending_dir / "broken.json").write_text('{"date": "2026-01-01"', "utf-8")
+
+    response = client.post(f"/api/pending/broken.json/{route}", json=body)
+
+    assert response.status_code == 422
+    assert response.get_json()["error"] == "broken.json could not be read as a staged match."
+
+
+def test_a_reflection_cached_before_fingerprints_is_returned_marked_without_a_key(
+    client, finalized_match_id, webapp_config, monkeypatch
+):
+    """S21: an older reflection for the same text is shown, marked, with no
+    API call (and so no key needed) - asking again by name still can."""
+    monkeypatch.setattr("webapp.api.get_anthropic_client", lambda: _FakeCoachClient())
+    client.post(f"/api/matches/{finalized_match_id}/coach", json={"journal_text": "x"})
+    path = webapp_config.coach.journal_feedback_dir / f"{finalized_match_id}.json"
+    older = json.loads(path.read_text(encoding="utf-8"))
+    older.pop("stats_fingerprint", None)
+    path.write_text(json.dumps(older), encoding="utf-8")
+
+    def no_key():
+        raise RuntimeError("ANTHROPIC_API_KEY is not set.")
+
+    monkeypatch.setattr("webapp.api.get_anthropic_client", no_key)
+    response = client.post(f"/api/matches/{finalized_match_id}/coach", json={"journal_text": "x"})
+
+    assert response.status_code == 200
+    assert response.get_json()["made_from_earlier_stats"] is True

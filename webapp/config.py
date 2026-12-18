@@ -6,6 +6,8 @@ import os
 from dataclasses import dataclass, field
 from pathlib import Path
 
+from ai.config import AICoachConfig
+
 _REPO_ROOT = Path(__file__).resolve().parents[1]
 
 _DEFAULT_MAX_UPLOAD_MB = 32 * 1024  # 32 GB
@@ -62,6 +64,10 @@ class WebAppConfig:
             every interface so a phone on the same Wi-Fi can reach it.
             Only describes the bind - it opens nothing by itself - so the
             pairing panel can say plainly when a phone cannot connect yet.
+        coach: Where the AI tips are cached (`reports_dir` read by
+            /report, `journal_feedback_dir` written by the Journal's
+            reflection). Injected like every other folder here, so a test
+            app never reads or overwrites the real ones in ai/.
     """
 
     uploads_dir: Path = _REPO_ROOT / "data" / "uploads"
@@ -71,6 +77,7 @@ class WebAppConfig:
     max_content_length: int = field(default_factory=_max_upload_bytes)
     max_chunk_bytes: int = 64 * 1024 * 1024
     lan: bool = False
+    coach: AICoachConfig = field(default_factory=AICoachConfig)
 
     @property
     def pairing_path(self) -> Path:

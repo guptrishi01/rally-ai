@@ -19,7 +19,6 @@ one opt-in loosening of that stance (see webapp/pairing.py).
 from __future__ import annotations
 
 import argparse
-import json
 import sys
 from pathlib import Path
 
@@ -30,7 +29,7 @@ sys.path.insert(0, str(_REPO_ROOT))
 from flask import Flask, jsonify, request, send_from_directory  # noqa: E402
 from werkzeug.exceptions import RequestEntityTooLarge  # noqa: E402
 
-from ai.config import AICoachConfig  # noqa: E402
+from ai.pipeline import cached_report  # noqa: E402
 from ai.records import CoachingReport  # noqa: E402
 from logging_config import configure_logging  # noqa: E402
 from reports.render import render_match_report  # noqa: E402
@@ -50,26 +49,22 @@ _FRONTEND_DIST = _REPO_ROOT / "frontend" / "dist"
 _LOOPBACK = frozenset({"127.0.0.1", "::1", "localhost", None})
 
 
-def _load_cached_coaching_report(match_id: int) -> CoachingReport | None:
+def _load_cached_coaching_report(stats, reports_dir: Path) -> CoachingReport | None:
     """Best-effort loads a match's AI coaching report from disk, if cached.
 
     Never constructs a client or calls the API - viewing a report must
     never spend real money. Degrades to None on a missing or unreadable
-    file, same as every other optional-enrichment lookup in this codebase.
+    file, and on one made from other figures (another match that had the
+    same id before the database was reset) - see `ai.pipeline.cached_report`.
 
     Args:
-        match_id: The match to look up a cached report for.
+        stats: The match's derived stats.
+        reports_dir: Where cached reports live (WebAppConfig.coach).
 
     Returns:
-        The cached CoachingReport, or None if there isn't one.
+        The cached CoachingReport, or None if there isn't one for it.
     """
-    report_path = AICoachConfig().reports_dir / f"{match_id}.json"
-    if not report_path.exists():
-        return None
-    try:
-        return CoachingReport.from_dict(json.loads(report_path.read_text(encoding="utf-8")))
-    except (OSError, ValueError, TypeError):
-        return None
+    return cached_report(reports_dir, stats)
 
 
 def create_app(
@@ -198,7 +193,7 @@ def create_app(
                 return "Match not found.", 404
         finally:
             connection.close()
-        coaching_report = _load_cached_coaching_report(match_id)
+        coaching_report = _load_cached_coaching_report(stats, webapp_config.coach.reports_dir)
         return render_match_report(stats, coaching_report)
 
     @app.get("/")

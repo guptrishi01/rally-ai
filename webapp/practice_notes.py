@@ -6,9 +6,10 @@ data - so it never reaches match counts, career stats, the point landscape
 or any export of matches, all of which read the `match`/`set`/`point` tables
 only.
 
-The table is in `data/schema.sql` for a new database; an existing database
-gets it in place on first use (`ensure_table`), the same additive,
-keep-every-row approach `swingvision_import.db` takes for `match.ad_scoring`.
+The table is defined once, in `data/schema.sql`; `swingvision_import.db.
+get_connection` creates it for a new database and adds it in place to an
+older one (the same additive, keep-every-row approach as `match.ad_scoring`),
+so this module only reads and writes rows.
 
 Routes (registered on the `/api` Blueprint by `register_practice_note_routes`,
 behind the same app-wide LAN gate as every other route):
@@ -28,18 +29,6 @@ from dataclasses import asdict, dataclass
 from datetime import date as dates
 
 from flask import Blueprint, jsonify, request
-
-# Kept identical to the table in data/schema.sql (a test compares the two).
-TABLE_DDL = """
-CREATE TABLE IF NOT EXISTS practice_note (
-    practice_note_id INTEGER PRIMARY KEY AUTOINCREMENT,
-    date             DATE NOT NULL,
-    notes            TEXT NOT NULL,
-    duration_minutes INTEGER CHECK (duration_minutes IS NULL OR duration_minutes > 0),
-    created_at       TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
-    updated_at       TIMESTAMP DEFAULT CURRENT_TIMESTAMP
-)
-"""
 
 MAX_NOTES_CHARS = 10_000
 MAX_DURATION_MINUTES = 24 * 60
@@ -70,18 +59,6 @@ class PracticeNote:
     duration_minutes: int | None
     created_at: str | None
     updated_at: str | None
-
-
-def ensure_table(conn: sqlite3.Connection) -> None:
-    """Creates the practice_note table if this database predates it.
-
-    Additive only: nothing else in the database is read or changed.
-
-    Args:
-        conn: An open SQLite connection.
-    """
-    conn.execute(TABLE_DDL)
-    conn.commit()
 
 
 def validate(body: dict) -> tuple[str, str, int | None]:
@@ -143,7 +120,6 @@ def list_notes(conn: sqlite3.Connection) -> list[PracticeNote]:
     Returns:
         The notes, ordered by date then id, both descending.
     """
-    ensure_table(conn)
     rows = conn.execute(
         f"SELECT {_COLUMNS} FROM practice_note ORDER BY date DESC, practice_note_id DESC"
     ).fetchall()
@@ -160,7 +136,6 @@ def get_note(conn: sqlite3.Connection, note_id: int) -> PracticeNote | None:
     Returns:
         The note, or None if there is none with that id.
     """
-    ensure_table(conn)
     row = conn.execute(
         f"SELECT {_COLUMNS} FROM practice_note WHERE practice_note_id = ?", (note_id,)
     ).fetchone()
@@ -181,7 +156,6 @@ def create_note(conn: sqlite3.Connection, body: dict) -> PracticeNote:
         PracticeNoteError: If a field is invalid (nothing is written).
     """
     date, notes, duration = validate(body)
-    ensure_table(conn)
     cursor = conn.execute(
         "INSERT INTO practice_note (date, notes, duration_minutes) VALUES (?, ?, ?)",
         (date, notes, duration),
@@ -205,7 +179,6 @@ def update_note(conn: sqlite3.Connection, note_id: int, body: dict) -> PracticeN
         PracticeNoteError: If a field is invalid (nothing is written).
     """
     date, notes, duration = validate(body)
-    ensure_table(conn)
     cursor = conn.execute(
         "UPDATE practice_note SET date = ?, notes = ?, duration_minutes = ?, "
         "updated_at = CURRENT_TIMESTAMP WHERE practice_note_id = ?",
@@ -225,7 +198,6 @@ def delete_note(conn: sqlite3.Connection, note_id: int) -> bool:
     Returns:
         Whether a note was removed.
     """
-    ensure_table(conn)
     cursor = conn.execute("DELETE FROM practice_note WHERE practice_note_id = ?", (note_id,))
     conn.commit()
     return cursor.rowcount > 0

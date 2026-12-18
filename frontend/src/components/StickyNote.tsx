@@ -28,6 +28,7 @@ export default function StickyNote({ match, selected, onClick }: StickyNoteProps
   return (
     <motion.button
       type="button"
+      data-testid={`journal-note-${match.match_id}`}
       onTap={onClick}
       drag={!reduced}
       dragSnapToOrigin

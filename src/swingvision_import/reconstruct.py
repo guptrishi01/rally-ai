@@ -689,6 +689,12 @@ class ReconstructionResult:
             both serves were from the same side and close together (see
             `_folds_across_gap`): taken as numbers SwingVision skipped,
             not as lost points.
+        empty_number_context: What the sheet shows around each empty
+            point number (`describe_empty_numbers`), never a cause:
+            `fault_then_second_serve` (= folded_across_gaps),
+            `between_alternating_serves`, `before_server_change`,
+            `undetermined`. Every number in skipped_points is in exactly
+            one list.
         shot_rows: How many Shots rows the reconstruction was given.
         rally_typed_shots: How many of them carry a rally-type `Type`
             (`_RALLY_SHOT_TYPES`). Every point is built from these, so
@@ -702,6 +708,7 @@ class ReconstructionResult:
     points: list[ReconstructedPoint]
     merged_fault_points: list[int] = field(default_factory=list)
     folded_across_gaps: list[int] = field(default_factory=list)
+    empty_number_context: dict[str, list[int]] = field(default_factory=dict)
     shot_rows: int = 0
     rally_typed_shots: int = 0
 
@@ -759,6 +766,79 @@ def _folds_across_gap(
     if first.video_time is None or second.video_time is None:
         return False
     return 0 <= second.video_time - first.video_time <= max_seconds
+
+
+def describe_empty_numbers(
+    grouped: dict[int, list[RawShotRow]], skipped: list[int], folded: list[int]
+) -> dict[str, list[int]]:
+    """Says what the sheet shows around each empty point number - not why it is empty.
+
+    An empty number may be a point the recording lost or a number
+    SwingVision skipped; the export does not say which, and a cause was
+    once asserted ("likely a recording gap") that the sheet does not
+    support. What the sheet can show is the serving order around it.
+    Measured on the 2026-08-21 export: 35 of 49 empty numbers were single
+    numbers between two serves by one server from alternating sides,
+    spaced like consecutive points (consecutive points there were a median
+    27.6 s apart) - exactly where the next point's serve falls had nothing
+    been lost, so the serving order shows no point missing there.
+
+    Args:
+        grouped: Point number -> its shots (group_shots_by_point).
+        skipped: The empty numbers, ascending.
+        folded: Empty numbers a fault was folded across.
+
+    Returns:
+        Each empty number in exactly one list:
+        `fault_then_second_serve` - a fault was folded across it into its
+        second serve; `between_alternating_serves` - a single empty number
+        between two serves by the same server from different recorded
+        sides, the first of them in; `before_server_change` - the next serve is the other
+        player's, where the serving order cannot show whether a point is
+        missing; `undetermined` - anything else (a side not recorded, the
+        same side again, a run of empty numbers between one server's
+        serves).
+    """
+    context: dict[str, list[int]] = {
+        "fault_then_second_serve": [],
+        "between_alternating_serves": [],
+        "before_server_change": [],
+        "undetermined": [],
+    }
+    folded_set = set(folded)
+    runs: list[list[int]] = []
+    for number in skipped:
+        if runs and runs[-1][-1] == number - 1:
+            runs[-1].append(number)
+        else:
+            runs.append([number])
+    for run in runs:
+        rest = [n for n in run if n not in folded_set]
+        context["fault_then_second_serve"].extend(n for n in run if n in folded_set)
+        if not rest:
+            continue
+        before = grouped.get(run[0] - 1, [])
+        after = grouped.get(run[-1] + 1, [])
+        first = next((s for s in before if s.shot_type in _SERVE_TYPES), None)
+        second = next((s for s in after if s.shot_type in _SERVE_TYPES), None)
+        if first is not None and second is not None and first.player != second.player:
+            key = "before_server_change"
+        elif (
+            len(run) == 1
+            and first is not None
+            and second is not None
+            # After a serve that was not in, the other side next is not
+            # the plain pattern of two points.
+            and first.result == "In"
+            and first.hit_zone
+            and second.hit_zone
+            and first.hit_zone != second.hit_zone
+        ):
+            key = "between_alternating_serves"
+        else:
+            key = "undetermined"
+        context[key].extend(rest)
+    return context
 
 
 def _has_rally_shot(shots: list[RawShotRow]) -> bool:
@@ -910,7 +990,7 @@ def reconstruct_all(
 
     if skipped:
         logger.warning(
-            "Skipped %d point(s) with no shot data (likely a recording gap): %s",
+            "Skipped %d point number(s) with no shots (cause not recorded): %s",
             len(skipped),
             skipped,
         )
@@ -948,6 +1028,7 @@ def reconstruct_all(
         points=points,
         merged_fault_points=merged_faults,
         folded_across_gaps=folded_gaps,
+        empty_number_context=describe_empty_numbers(grouped, skipped, folded_gaps),
         shot_rows=len(shots),
         rally_typed_shots=sum(s.shot_type in _RALLY_SHOT_TYPES for s in shots),
     )

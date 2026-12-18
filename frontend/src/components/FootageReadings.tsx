@@ -48,7 +48,7 @@ function againstRecord(
 }
 
 function headline(check: FootageCheck): string {
-  if (check.verdict === 'disagrees') return 'Contradicts the tracker'
+  if (check.verdict === 'disagrees') return 'Contradicts what was recorded'
   if (check.verdict === 'not_in_footage') return 'Not in this footage'
   return `Couldn't settle it (${check.confidence})`
 }

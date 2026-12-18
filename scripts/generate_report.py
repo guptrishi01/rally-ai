@@ -3,6 +3,7 @@
 Usage:
     python scripts/generate_report.py <match_id>
     python scripts/generate_report.py <match_id> --no-ai
+    python scripts/generate_report.py <match_id> --force
     python scripts/generate_report.py <match_id> --output my_report.html
     python scripts/generate_report.py --history
 
@@ -10,7 +11,8 @@ Requires the match to already be finalized into SQL (pipeline.finalize()) -
 this is the last step in the pipeline, after ingest -> review -> resolve/
 suggest -> finalize. By default also generates (or loads a cached) AI
 coaching report, which spends real API money the first time for a given
-match_id; --no-ai renders stats only. --history renders the cross-match
+match_id (a cached report needs no API key); --force makes a fresh one even
+if one is cached; --no-ai renders stats only. --history renders the cross-match
 trend report instead of a single match's report.
 """
 
@@ -33,6 +35,18 @@ from swingvision_import.config import ImportConfig  # noqa: E402
 from swingvision_import.db import get_connection  # noqa: E402
 
 
+class _LazyClient:
+    """Builds the Anthropic client on first use, so a cached report needs no key."""
+
+    def __init__(self) -> None:
+        self._client = None
+
+    def __getattr__(self, name: str):
+        if self._client is None:
+            self._client = get_anthropic_client()
+        return getattr(self._client, name)
+
+
 def main() -> None:
     """Parses CLI args and renders a match or history report."""
     parser = argparse.ArgumentParser(description=__doc__)
@@ -42,6 +56,11 @@ def main() -> None:
     )
     parser.add_argument(
         "--no-ai", action="store_true", help="Skip AI coaching - render stats only, no API call."
+    )
+    parser.add_argument(
+        "--force",
+        action="store_true",
+        help="Make a fresh coaching report even if one is cached (spends API credit).",
     )
     parser.add_argument(
         "--output", type=Path, help="Output .html path (defaults per ReportConfig)."
@@ -61,8 +80,10 @@ def main() -> None:
         stats = match_stats(connection, args.match_id)
         coaching_report = None
         if not args.no_ai:
-            client = get_anthropic_client()
-            coaching_report = AICoachPipeline().generate(connection, client, args.match_id)
+            # Built only if the report is not cached: a cached one needs no key.
+            coaching_report = AICoachPipeline().generate(
+                connection, _LazyClient(), args.match_id, force=args.force
+            )
         output_path = render_match_report_to_file(
             stats, output_path=args.output, coaching_report=coaching_report
         )

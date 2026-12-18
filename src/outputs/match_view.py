@@ -163,6 +163,9 @@ class ScoreState:
         points_guest: Points the opponent had.
         points_unknown: Earlier points in the game with no winner.
         host_serving: Whether the tracked player served the point.
+        ad_scoring: The match's game format; in no-ad the point at 3-3
+            decides the game, so it is a break point (as `stats.scoring`
+            counts it).
     """
 
     set_number: int
@@ -176,6 +179,7 @@ class ScoreState:
     points_guest: int
     points_unknown: int
     host_serving: bool
+    ad_scoring: bool = True
 
     @property
     def points_known(self) -> bool:
@@ -218,7 +222,9 @@ class ScoreState:
             if self.host_serving
             else (self.points_guest, self.points_host)
         )
-        return receiver >= 3 and receiver - server >= 1
+        return receiver >= 3 and (
+            receiver - server >= 1 or (not self.ad_scoring and receiver == server)
+        )
 
 
 @dataclass(frozen=True)
@@ -377,6 +383,7 @@ def build_views(record: MatchRecord, finalized: bool = False) -> list[PointView]
         One view per point.
     """
     winners = game_winners(record)
+    ad = games_review.ad_scoring(record)
     views = []
     for set_record in record.sets:
         tally: dict[int, list[bool | None]] = {}
@@ -399,6 +406,7 @@ def build_views(record: MatchRecord, finalized: bool = False) -> list[PointView]
                 points_guest=sum(1 for w in earlier if w is False),
                 points_unknown=sum(1 for w in earlier if w is None),
                 host_serving=point.is_serving,
+                ad_scoring=ad,
             )
             earlier.append(point.point_won)
             block = point.tracking or {}

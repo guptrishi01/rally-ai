@@ -1,9 +1,10 @@
-import { useEffect, useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import { AnimatePresence, motion } from 'motion/react'
 import { api, ApiError } from '../api'
 import type { JournalFeedback, MatchStats } from '../types'
 import Panel from '../components/Panel'
 import Skeleton from '../components/Skeleton'
+import LoadFailure from '../components/LoadFailure'
 import StickyNote from '../components/StickyNote'
 import Reveal from '../components/Reveal'
 import Magnetic from '../components/Magnetic'
@@ -59,24 +60,42 @@ export default function Journal({ initialMatchId, onMatchIdConsumed }: JournalPr
   const [coaching, setCoaching] = useState(false)
   const [coachError, setCoachError] = useState<string | null>(null)
 
+  const [loadError, setLoadError] = useState<unknown>(null)
+  const [attempt, setAttempt] = useState(0)
+
   useEffect(() => {
-    api.matches().then((list) => {
-      const byDateDesc = [...list].sort((a, b) => b.date.localeCompare(a.date))
-      setMatches(byDateDesc)
-      if (initialMatchId !== null) {
-        setSelectedId(initialMatchId)
-        onMatchIdConsumed()
-      } else if (byDateDesc.length > 0) {
-        setSelectedId(byDateDesc[0].match_id)
-      }
-    })
+    let live = true
+    api
+      .matches()
+      .then((list) => {
+        if (!live) return
+        const byDateDesc = [...list].sort(
+          (a, b) => b.date.localeCompare(a.date) || b.match_id - a.match_id,
+        )
+        setMatches(byDateDesc)
+        if (initialMatchId !== null) {
+          setSelectedId(initialMatchId)
+          onMatchIdConsumed()
+        } else if (byDateDesc.length > 0) {
+          setSelectedId(byDateDesc[0].match_id)
+        }
+      })
+      .catch((err: unknown) => live && setLoadError(err))
+    return () => {
+      live = false
+    }
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [])
+  }, [attempt])
 
   const selected = matches?.find((m) => m.match_id === selectedId) ?? null
 
+  // Reset the form when another match is picked - not when the same match's
+  // row is replaced by a save, which used to wipe "Saved" (and the reflection
+  // just received) the moment it appeared.
+  const formFor = useRef<number | null>(null)
   useEffect(() => {
-    if (!selected) return
+    if (!selected || formFor.current === selected.match_id) return
+    formFor.current = selected.match_id
     setPros(selected.self_assessment.pros ?? '')
     setCons(selected.self_assessment.cons ?? '')
     setNotes(selected.self_assessment.notes ?? '')
@@ -87,14 +106,19 @@ export default function Journal({ initialMatchId, onMatchIdConsumed }: JournalPr
 
   async function handleSave() {
     if (!selected) return
+    const forMatch = selected.match_id
     setSaving(true)
     setSaveError(null)
     try {
-      const updated = await api.updateJournal(selected.match_id, { pros, cons, notes })
+      const updated = await api.updateJournal(forMatch, { pros, cons, notes })
       setMatches((prev) => prev?.map((m) => (m.match_id === updated.match_id ? updated : m)) ?? null)
+      // Another match may have been picked while this was saving: its form
+      // must not say "Saved" (or show this match's error) for it.
+      if (formFor.current !== forMatch) return
       setSaved(true)
       window.setTimeout(() => setSaved(false), 2400)
     } catch (err) {
+      if (formFor.current !== forMatch) return
       setSaveError(err instanceof ApiError ? err.message : 'Failed to save.')
     } finally {
       setSaving(false)
@@ -103,18 +127,35 @@ export default function Journal({ initialMatchId, onMatchIdConsumed }: JournalPr
 
   async function handleCoach(force: boolean) {
     if (!selected) return
+    const forMatch = selected.match_id
     setCoaching(true)
     setCoachError(null)
     try {
       const journalText = [pros, cons, notes].filter(Boolean).join('\n\n')
-      setFeedback(await api.coach(selected.match_id, journalText, force))
+      const reply = await api.coach(forMatch, journalText, force)
+      // Never show one match's reflection under another picked meanwhile.
+      if (formFor.current === forMatch) setFeedback(reply)
     } catch (err) {
-      setCoachError(err instanceof ApiError ? err.message : 'Failed to get a reflection.')
+      if (formFor.current === forMatch) {
+        setCoachError(err instanceof ApiError ? err.message : 'Failed to get a reflection.')
+      }
     } finally {
       setCoaching(false)
     }
   }
 
+  if (matches === null && loadError !== null) {
+    return (
+      <LoadFailure
+        what="your matches"
+        error={loadError}
+        onRetry={() => {
+          setLoadError(null)
+          setAttempt((n) => n + 1)
+        }}
+      />
+    )
+  }
   if (matches === null) {
     return (
       <div className="grid gap-8 lg:grid-cols-[300px_1fr]">
@@ -210,7 +251,12 @@ export default function Journal({ initialMatchId, onMatchIdConsumed }: JournalPr
 
                 <div className="flex items-center gap-4">
                   <Magnetic>
-                    <button className="btn" onClick={handleSave} disabled={saving}>
+                    <button
+                      className="btn"
+                      onClick={handleSave}
+                      disabled={saving}
+                      data-testid="journal-save"
+                    >
                       {saving ? 'Saving…' : 'Save entry'}
                     </button>
                   </Magnetic>
@@ -222,6 +268,7 @@ export default function Journal({ initialMatchId, onMatchIdConsumed }: JournalPr
                         exit={{ opacity: 0 }}
                         className="eyebrow"
                         style={{ color: 'var(--color-win)' }}
+                        data-testid="journal-saved"
                       >
                         Saved
                       </motion.span>
@@ -255,6 +302,15 @@ export default function Journal({ initialMatchId, onMatchIdConsumed }: JournalPr
                         animate={{ opacity: 1, y: 0 }}
                         className="mt-6 whitespace-pre-line border-t border-[var(--color-line)] pt-6 text-[15px] leading-[1.7]"
                       >
+                        {feedback.made_from_earlier_stats && (
+                          <p
+                            className="mb-3 text-[12px] text-[var(--color-dim)]"
+                            data-testid="feedback-earlier-stats"
+                          >
+                            This reflection was made before Rally AI recorded which stats it
+                            read, so it may describe earlier figures for this match.
+                          </p>
+                        )}
                         {feedback.feedback}
                       </motion.div>
                     ) : (

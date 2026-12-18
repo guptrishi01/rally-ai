@@ -136,6 +136,10 @@ export interface StagedMatch {
   confirmed_by_footage: number
   /** "tracker" when staged from video by the independent tracker. */
   source: 'export' | 'tracker'
+  /** Already in the database (staged before loaded_match_id existed). */
+  loaded?: boolean
+  /** Why a loaded file cannot be reviewed or loaded again. */
+  note?: string
 }
 
 export interface FlaggedPointShot {
@@ -522,6 +526,10 @@ export interface GamesSet {
   set_number: number
   target: [number, number] | null
   counted: [number, number]
+  /** Games with a known winner; `counted` adds up only these. */
+  known_games: number
+  /** Points whose winner is still a guess (flagged or none). */
+  unreviewed_points: number
   tally: [number, number]
   accepted: 'score' | 'counted' | null
   games: {
@@ -711,6 +719,8 @@ export interface JournalFeedback {
   model: string
   journal_text: string
   feedback: string
+  /** Saved before Rally AI recorded which stats a reflection read. */
+  made_from_earlier_stats?: boolean
 }
 
 export const POINT_END_TYPES = [

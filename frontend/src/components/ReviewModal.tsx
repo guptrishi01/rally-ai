@@ -1,4 +1,5 @@
-import { lazy, Suspense, useCallback, useEffect, useRef, useState } from 'react'
+import { Suspense, useCallback, useEffect, useRef, useState } from 'react'
+import { lazySection } from './lazySection'
 import { AnimatePresence, motion } from 'motion/react'
 import { api } from '../api'
 import FootagePanel from './FootagePanel'
@@ -22,7 +23,7 @@ import {
 
 // three.js is loaded only when a reviewer opens a point's replay: the 3D
 // replay exists for deciding a point, nowhere else in the app.
-const PointReplay3D = lazy(() => import('./PointReplay3D'))
+const PointReplay3D = lazySection(() => import('./PointReplay3D'))
 
 interface ReviewModalProps {
   detail: PendingDetail

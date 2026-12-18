@@ -66,6 +66,43 @@ def check_score_against_sets_sheet(
     return notes
 
 
+def _sheet_set_winner(raw: RawSetRow) -> bool | None:
+    """Who won a Sets-sheet row, when its games finish a set (True: host)."""
+    high, low = max(raw.games_won, raw.games_lost), min(raw.games_won, raw.games_lost)
+    finished = high >= 6 and (high - low >= 2 or (high, low) == (7, 6))
+    if not finished:
+        return None
+    return raw.games_won > raw.games_lost
+
+
+def check_result_against_sets_sheet(result: str, raw_sets: list[RawSetRow]) -> list[str]:
+    """Notes a result (W/L) that the Sets sheet's finished sets contradict.
+
+    The result typed at intake is what career wins and losses count, and
+    nothing else checks it when no final score was entered. Only finished
+    sets count, so a match stopped early (or a retirement) is never
+    flagged; equal set counts say nothing either way.
+
+    Args:
+        result: "W" or "L" as entered.
+        raw_sets: The Sets sheet's rows (host = tracked player).
+
+    Returns:
+        One note when the other side won more finished sets than the side
+        the result names; else empty.
+    """
+    winners = [_sheet_set_winner(raw) for raw in raw_sets]
+    mine, theirs = winners.count(True), winners.count(False)
+    if (result == "W" and theirs > mine) or (result == "L" and mine > theirs):
+        score = ", ".join(f"{raw.games_won}-{raw.games_lost}" for raw in raw_sets)
+        return [
+            f"The result was entered as {result}, but SwingVision's Sets sheet reads "
+            f"{score} (your games first). Career wins and losses count the result as "
+            "entered - check it before finalizing; re-stage the match if it is wrong."
+        ]
+    return []
+
+
 def check_serve_order(
     sets: list[SetRecord], first_server_by_set: dict[int, str] | None
 ) -> list[str]:

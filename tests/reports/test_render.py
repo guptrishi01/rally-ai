@@ -188,3 +188,17 @@ def test_render_history_report_leaves_a_match_with_no_finished_games_as_a_gap():
 
     assert "Service hold % — 2026-07-15" not in html_text
     assert "Return win % — 2026-07-15" in html_text
+
+
+def test_render_history_report_tells_two_same_day_matches_apart_on_the_trend_lines():
+    matches = [
+        make_match_stats(match_id=1, date="2026-08-21", opponent="Alex"),
+        make_match_stats(match_id=2, date="2026-08-21", opponent="Sam"),
+    ]
+
+    html_text = render_history_report(matches)
+
+    fs = html_text[html_text.index('id="fs-trend"'):]
+    fs = fs[: fs.index("</svg>")]
+    assert "2026-08-21 vs. Alex" in fs
+    assert "2026-08-21 vs. Sam" in fs

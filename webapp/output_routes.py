@@ -32,7 +32,7 @@ from flask import Blueprint, Response, jsonify, request
 from outputs import highlights, match_view, raw_export
 from swingvision_import.config import ImportConfig
 from swingvision_import.db import get_connection
-from swingvision_import.review import find_loaded_pending, find_pending_path, load_pending
+from swingvision_import.review import find_loaded_pending, load_pending, pending_path_for_match
 
 from .config import WebAppConfig
 from .jobs import JobRegistry
@@ -40,6 +40,9 @@ from .match_video import media_folder, tracked_video
 from .uploads import match_slug
 
 logger = logging.getLogger(__name__)
+
+
+EXPORT_FORMATS = ("json", "csv")
 
 
 def _download(document: dict, stem: str, fmt: str) -> Response:
@@ -78,16 +81,30 @@ def register_output_routes(
     """
     jobs = JobRegistry()
 
+    def _format():
+        """The requested format, or None for one that is not offered."""
+        fmt = request.args.get("format", "json")
+        return fmt if fmt in EXPORT_FORMATS else None
+
+    def _bad_format():
+        return jsonify({"error": "format must be json or csv."}), 400
+
     @api.get("/pending/<path:json_filename>/export")
     def export_pending(json_filename: str):
+        fmt = _format()
+        if fmt is None:
+            return _bad_format()
         json_path = resolve_pending(json_filename)
         if json_path is None:
             return jsonify({"error": "Pending match not found."}), 404
         document = raw_export.export_staged(json_path, pipeline)
-        return _download(document, json_path.stem, request.args.get("format", "json"))
+        return _download(document, json_path.stem, fmt)
 
     @api.get("/matches/<int:match_id>/export")
     def export_match(match_id: int):
+        fmt = _format()
+        if fmt is None:
+            return _bad_format()
         connection = get_connection(import_config.db_path, import_config.schema_path)
         try:
             try:
@@ -98,7 +115,7 @@ def register_output_routes(
                 return jsonify({"error": "Match not found."}), 404
         finally:
             connection.close()
-        return _download(document, f"match_{match_id}", request.args.get("format", "json"))
+        return _download(document, f"match_{match_id}", fmt)
 
     def _match_source(match_id: int):
         """(record, video, highlights folder, reason): what a reel needs."""
@@ -111,12 +128,12 @@ def register_output_routes(
             connection.close()
         if row is None:
             return None, None, None, "Match not found."
-        # The staged file that became this row first: a second match against
-        # the same opponent that day is "<date>_<opponent>_2.json", and the
-        # name lookup below would hand it the first match's record.
+        # Found by the row's id (a second match against the same opponent
+        # that day is "<date>_<opponent>-2.json"; the name would hand it the
+        # first match's record), by name only for a file staged before that.
         record = find_loaded_pending(match_id, import_config.pending_dir)
         if record is None:
-            path = find_pending_path(row[0], row[1], import_config.pending_dir)
+            path = pending_path_for_match(match_id, row[0], row[1], import_config.pending_dir)
             if path is None:
                 folder = webapp_config.media_dir / match_slug(row[0], row[1]) / "highlights"
                 return None, None, folder, "Its staged match (with the tracking) is not on disk."
@@ -163,17 +180,30 @@ def register_output_routes(
             return jsonify({"error": reason}), 404
         if reason is not None:
             return jsonify({"error": reason}), 409
-        body = request.get_json(force=True, silent=True) or {}
-        selection = str(body.get("selection", "longest"))
+        body = request.get_json(force=True, silent=True)
+        if body is None:
+            body = {}
+        if not isinstance(body, dict):
+            return jsonify({"error": "The request body must be a JSON object."}), 400
+        selection = body.get("selection", "longest")
+        count = body.get("count", 5)
+        points = body.get("points") or []
+        overlay = body.get("overlay", False)
+        if not isinstance(selection, str):
+            return jsonify({"error": "selection must be text."}), 400
+        if not isinstance(count, int) or isinstance(count, bool):
+            return jsonify({"error": "count must be a whole number."}), 400
+        if not isinstance(points, list) or not all(isinstance(p, str) for p in points):
+            return jsonify({"error": "points must be a list of point ids."}), 400
+        if not isinstance(overlay, bool):
+            return jsonify({"error": "overlay must be true or false."}), 400
         try:
-            count = int(body.get("count", 5))
-            picks = [str(p) for p in body.get("points") or []]
+            picks = list(points)
             chosen, notes = highlights.select_points(
                 match_view.build_views(record), selection, count, picks
             )
         except (ValueError, TypeError) as error:
             return jsonify({"error": str(error)}), 400
-        overlay = bool(body.get("overlay", False))
         stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
         out = folder / f"{selection}{'_overlay' if overlay else ''}_{stamp}.mp4"
         key = f"highlights-{match_id}"

@@ -1,4 +1,4 @@
-import { lazy, Suspense, useEffect, useMemo, useRef, useState } from 'react'
+import { Suspense, useEffect, useMemo, useRef, useState } from 'react'
 import { AnimatePresence, motion, useInView } from 'motion/react'
 import {
   Bar,
@@ -13,6 +13,8 @@ import {
 } from 'recharts'
 import { api } from '../api'
 import type { MatchStats, SetScope } from '../types'
+import LoadFailure from '../components/LoadFailure'
+import { lazySection } from '../components/lazySection'
 import Skeleton from '../components/Skeleton'
 import StatTile from '../components/StatTile'
 import Reveal from '../components/Reveal'
@@ -22,8 +24,8 @@ import type { StatsScope } from '../components/statsScope'
 
 // Lazy: three.js/@react-three/fiber only load once someone actually views
 // the Statistics tab, keeping the rest of the app's bundle unaffected.
-const ShotMap = lazy(() => import('../components/ShotMap'))
-const PointLandscape = lazy(() => import('../components/PointLandscape'))
+const ShotMap = lazySection(() => import('../components/ShotMap'))
+const PointLandscape = lazySection(() => import('../components/PointLandscape'))
 
 /** Read from staged files, not finalized matches, so it renders even before
  *  the first match is finalized - with its own honest counts. */
@@ -76,7 +78,7 @@ function PaperTooltip({
 }) {
   if (!active || !payload || payload.length === 0) return null
   return (
-    <div className="panel px-3.5 py-2.5 shadow-sm">
+    <div className="panel px-3.5 py-2.5 shadow-sm" data-testid="trend-tooltip">
       {label !== undefined && <p className="eyebrow num">{label}</p>}
       <div className="mt-1.5 space-y-1">
         {payload.map((entry, i) => (
@@ -99,24 +101,41 @@ export default function Statistics() {
   const [matches, setMatches] = useState<MatchStats[] | null>(null)
   const [selectedId, setSelectedId] = useState<number | null>(null)
 
-  useEffect(() => {
-    api.matches().then((list) => {
-      const byDateAsc = [...list].sort((a, b) => a.date.localeCompare(b.date))
-      setMatches(byDateAsc)
-      if (byDateAsc.length > 0) setSelectedId(byDateAsc[byDateAsc.length - 1].match_id)
-    })
-  }, [])
+  const [loadError, setLoadError] = useState<unknown>(null)
+  const [attempt, setAttempt] = useState(0)
 
-  const trendData = useMemo(
-    () =>
-      (matches ?? []).map((m) => ({
-        date: m.date,
+  useEffect(() => {
+    let live = true
+    api
+      .matches()
+      .then((list) => {
+        if (!live) return
+        const byDateAsc = [...list].sort(
+          (a, b) => a.date.localeCompare(b.date) || a.match_id - b.match_id,
+        )
+        setMatches(byDateAsc)
+        if (byDateAsc.length > 0) setSelectedId(byDateAsc[byDateAsc.length - 1].match_id)
+      })
+      .catch((err: unknown) => live && setLoadError(err))
+    return () => {
+      live = false
+    }
+  }, [attempt])
+
+  // One x value per match: two same-day matches sharing a date left the
+  // chart unable to show either one's tooltip, so a repeated date carries
+  // the opponent (the axis still shows the date alone).
+  const trendData = useMemo(() => {
+    const rows = matches ?? []
+    const perDate = new Map<string, number>()
+    for (const m of rows) perDate.set(m.date, (perDate.get(m.date) ?? 0) + 1)
+    return rows.map((m) => ({
+        date: (perDate.get(m.date) ?? 0) > 1 ? `${m.date} vs. ${m.opponent}` : m.date,
         opponent: m.opponent,
         'Points won %': m.point_outcomes.points_won_pct,
         'First serve %': m.serving.first_serve_pct,
-      })),
-    [matches],
-  )
+      }))
+  }, [matches])
 
   const whole = matches?.find((m) => m.match_id === selectedId) ?? null
 
@@ -195,6 +214,18 @@ export default function Statistics() {
       ]
     : []
 
+  if (matches === null && loadError !== null) {
+    return (
+      <LoadFailure
+        what="your matches"
+        error={loadError}
+        onRetry={() => {
+          setLoadError(null)
+          setAttempt((n) => n + 1)
+        }}
+      />
+    )
+  }
   if (matches === null) {
     return (
       <div className="space-y-8">
@@ -249,7 +280,13 @@ export default function Statistics() {
             <ResponsiveContainer width="100%" height="100%">
               <LineChart data={trendData} margin={{ top: 8, right: 26, bottom: 0, left: -18 }}>
                 <CartesianGrid stroke="var(--color-line)" vertical={false} />
-                <XAxis dataKey="date" tick={AXIS_STYLE} axisLine={false} tickLine={false} />
+                <XAxis
+                  dataKey="date"
+                  tick={AXIS_STYLE}
+                  axisLine={false}
+                  tickLine={false}
+                  tickFormatter={(value: string) => value.split(' vs. ')[0]}
+                />
                 <YAxis tick={AXIS_STYLE} axisLine={false} tickLine={false} width={46} />
                 <Tooltip
                   content={<PaperTooltip />}

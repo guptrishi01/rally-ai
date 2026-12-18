@@ -666,3 +666,128 @@ def test_a_job_record_that_names_no_video_reserves_nothing(tmp_path, content):
 
     _job(tmp_path, "2026-11-14_Alex.json").write_text(content, "utf-8")
     assert allocate_pending_name(_probe("C:/x/export.xlsx"), tmp_path) == "2026-11-14_Alex.json"
+
+
+def _same_day(pending: Path, loaded: list[int | None]) -> list[Path]:
+    from swingvision_import.review import save_pending as save
+
+    paths = []
+    for n, match_id in enumerate(loaded):
+        record = MatchRecord(
+            date="2026-09-01",
+            opponent="Sam",
+            result="W",
+            sets=[SetRecord(1, 6, 0, [PointRecord(1, 1, True, True, "ace")])],
+            source_file=f"part{n}.xlsx",
+        )
+        record.loaded_match_id = match_id
+        paths.append(save(record, pending))
+    return paths
+
+
+def test_the_staged_file_of_a_match_is_found_by_its_id_not_its_date(tmp_path: Path):
+    """Two matches against one opponent on one day: each row has its own file."""
+    from swingvision_import.review import pending_path_for_match
+
+    first, second = _same_day(tmp_path, [1, 2])
+    assert first != second
+
+    assert pending_path_for_match(1, "2026-09-01", "Sam", tmp_path) == first
+    assert pending_path_for_match(2, "2026-09-01", "Sam", tmp_path) == second
+    # A row no staged file claims is not given another match's file.
+    assert pending_path_for_match(3, "2026-09-01", "Sam", tmp_path) is None
+
+
+def test_a_file_staged_before_loaded_match_id_is_still_found_by_name(tmp_path: Path):
+    from swingvision_import.review import pending_path_for_match
+
+    (legacy,) = _same_day(tmp_path, [None])
+
+    assert pending_path_for_match(5, "2026-09-01", "Sam", tmp_path) == legacy
+    assert pending_path_for_match(5, "2026-09-02", "Sam", tmp_path) is None
+
+
+def test_an_unreadable_staged_file_is_still_found_by_name(tmp_path: Path):
+    from swingvision_import.review import pending_path_for_match
+
+    broken = tmp_path / "2026-09-01_Sam.json"
+    broken.write_text("{not json", encoding="utf-8")
+
+    assert pending_path_for_match(1, "2026-09-01", "Sam", tmp_path) == broken
+
+
+def test_finding_a_matchs_staged_file_does_not_reparse_unchanged_files(tmp_path, monkeypatch):
+    """S20: the shot map asks once per match; each unchanged staged file is
+    parsed once, not once per question."""
+    from swingvision_import import review as review_module
+    from swingvision_import.records import MatchRecord as Record
+
+    pending = tmp_path / "pending"
+    for i in range(3):
+        record = Record(date=f"2026-08-0{i + 1}", opponent="Alex", result="W", sets=[])
+        record.loaded_match_id = i + 1
+        review_module.save_pending(record, pending)
+    parsed = []
+    real = review_module.load_pending
+    monkeypatch.setattr(review_module, "load_pending", lambda p: parsed.append(p) or real(p))
+
+    for match_id in (1, 2, 3, 1, 2, 3):
+        assert review_module.pending_path_for_match(match_id, "x", "y", pending) is not None
+    first = len(parsed)
+    assert review_module.find_loaded_pending(2, pending).loaded_match_id == 2
+    assert review_module.claimed_match_ids(pending) == {1, 2, 3}
+
+    assert first <= 3
+    assert len(parsed) <= 4  # the one record find_loaded_pending returns
+
+
+def test_a_staged_file_changed_on_disk_is_read_again(tmp_path):
+    from swingvision_import import review as review_module
+    from swingvision_import.records import MatchRecord as Record
+
+    pending = tmp_path / "pending"
+    record = Record(date="2026-08-01", opponent="Alex", result="W", sets=[])
+    path = review_module.save_pending(record, pending)
+    assert review_module.pending_path_for_match(7, "2026-08-01", "Alex", pending) == path
+
+    record.loaded_match_id = 9
+    review_module.save_pending(record, pending)
+
+    assert review_module.pending_path_for_match(7, "2026-08-01", "Alex", pending) is None
+    assert review_module.pending_path_for_match(9, "2026-08-01", "Alex", pending) == path
+
+
+def test_a_staged_file_that_vanishes_mid_scan_is_skipped(tmp_path, monkeypatch):
+    from swingvision_import import review as review_module
+    from swingvision_import.records import MatchRecord as Record
+
+    pending = tmp_path / "pending"
+    record = Record(date="2026-08-01", opponent="Alex", result="W", sets=[])
+    record.loaded_match_id = 4
+    gone = review_module.save_pending(record, pending)
+    real_stat = Path.stat
+
+    def stat(self, *args, **kwargs):
+        if self == gone:
+            raise FileNotFoundError(self)
+        return real_stat(self, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "stat", stat)
+    assert review_module.claimed_match_ids(pending) == set()
+
+
+def test_a_loaded_record_that_cannot_be_read_back_is_none(tmp_path, monkeypatch):
+    from swingvision_import import review as review_module
+    from swingvision_import.records import MatchRecord as Record
+
+    pending = tmp_path / "pending"
+    record = Record(date="2026-08-01", opponent="Alex", result="W", sets=[])
+    record.loaded_match_id = 5
+    review_module.save_pending(record, pending)
+    assert review_module.claimed_match_ids(pending) == {5}  # remembered
+
+    def broken(path):
+        raise ValueError("changed under us")
+
+    monkeypatch.setattr(review_module, "load_pending", broken)
+    assert review_module.find_loaded_pending(5, pending) is None

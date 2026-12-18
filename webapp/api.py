@@ -27,8 +27,7 @@ from urllib.parse import quote
 from flask import Blueprint, Flask, jsonify, request, send_file, send_from_directory
 from werkzeug.utils import secure_filename
 
-from ai.config import AICoachConfig
-from ai.journal import generate_journal_feedback
+from ai.journal import JournalFeedbackError, generate_journal_feedback
 from scripts.client import footage_backend, get_anthropic_client, get_footage_client
 from shot_map.embeddings import build_shot_embeddings
 from shot_map.landscape import (
@@ -52,12 +51,14 @@ from stats.queries import (
 from swingvision_import import corrections, footage, games_review
 from swingvision_import.config import ImportConfig
 from swingvision_import.db import get_connection
-from swingvision_import.load import EmptyReconstructionError
+from swingvision_import.load import EmptyReconstructionError, is_loaded
 from swingvision_import.parse import SwingVisionParser, UnreadableExportError
 from swingvision_import.pipeline import SwingVisionImportPipeline
 from swingvision_import.records import MatchRecord, parse_footage_rally_count
 from swingvision_import.review import (
+    ReviewClosedError,
     ReviewInProgressError,
+    ensure_open,
     find_loaded_pending,
     load_pending,
     pending_lock,
@@ -559,6 +560,13 @@ def _track_argv(video: Path, fields: dict, pending_dir: Path) -> list[str]:
     return argv
 
 
+class _LazyClient:
+    """An Anthropic client built on first use, so a cached answer needs none."""
+
+    def __getattr__(self, name: str):
+        return getattr(get_anthropic_client(), name)
+
+
 def create_api_blueprint(
     pipeline: SwingVisionImportPipeline,
     import_config: ImportConfig,
@@ -731,16 +739,23 @@ def create_api_blueprint(
 
     @api.put("/matches/<int:match_id>/journal")
     def update_journal(match_id: int):
-        body = request.get_json(force=True, silent=True) or {}
+        """Replaces the journal fields it is sent (text or null); others are kept."""
+        body = request.get_json(force=True, silent=True)
+        if not isinstance(body, dict):
+            return jsonify({"error": "Send the journal as a JSON object."}), 400
+        for name in ("pros", "cons", "notes"):
+            if name in body and body[name] is not None and not isinstance(body[name], str):
+                return jsonify({"error": f"{name} must be text."}), 400
         connection = _connection()
         try:
             try:
+                current = match_stats(connection, match_id).self_assessment
                 update_journal_fields(
                     connection,
                     match_id,
-                    pros=body.get("pros"),
-                    cons=body.get("cons"),
-                    notes=body.get("notes"),
+                    pros=body["pros"] if "pros" in body else current.pros,
+                    cons=body["cons"] if "cons" in body else current.cons,
+                    notes=body["notes"] if "notes" in body else current.notes,
                 )
             except ValueError:
                 return jsonify({"error": "Match not found."}), 404
@@ -751,9 +766,17 @@ def create_api_blueprint(
 
     @api.post("/matches/<int:match_id>/coach")
     def coach(match_id: int):
-        body = request.get_json(force=True, silent=True) or {}
+        body = request.get_json(force=True, silent=True)
+        if body is None:
+            body = {}
+        if not isinstance(body, dict):
+            return jsonify({"error": "The request body must be a JSON object."}), 400
         journal_text = body.get("journal_text", "")
-        force = bool(body.get("force", False))
+        if journal_text is None:
+            journal_text = ""
+        if not isinstance(journal_text, str):
+            return jsonify({"error": "journal_text must be text."}), 400
+        force = body.get("force", False) is True
 
         connection = _connection()
         try:
@@ -764,11 +787,23 @@ def create_api_blueprint(
         finally:
             connection.close()
 
-        client = get_anthropic_client()
-        feedback = generate_journal_feedback(
-            stats, client, journal_text, config=AICoachConfig(), force=force
-        )
-        return jsonify(asdict(feedback))
+        try:
+            # The client is built only if the reflection is not cached: a
+            # cached reply is shown without a key and without spending.
+            feedback = generate_journal_feedback(
+                stats,
+                _LazyClient(),
+                journal_text,
+                config=webapp_config.coach,
+                force=force,
+            )
+        except JournalFeedbackError as exc:
+            logger.warning("Journal reflection for match %d failed: %s", match_id, exc)
+            return jsonify({"error": "The reflection could not be made; try again."}), 502
+        except RuntimeError as exc:
+            # scripts.client: no ANTHROPIC_API_KEY. Said, not a 500.
+            return jsonify({"error": str(exc)}), 503
+        return jsonify(feedback.to_dict())
 
     def _match_footage(match_id: int):
         """Film Review's footage for one finalized match, or why there is none.
@@ -899,7 +934,10 @@ def create_api_blueprint(
             match,
             provisional,
         )
-        if key not in landscape_cache:
+        # Read once into a local: another request may clear the cache
+        # between a membership check and a second lookup (a KeyError, a 500).
+        cached = landscape_cache.get(key)
+        if cached is None:
             config = LandscapeConfig()
             found = collect(
                 import_config.pending_dir,
@@ -909,12 +947,13 @@ def create_api_blueprint(
             )
             if match is not None and match not in {m.key for m in found.matches}:
                 return jsonify({"error": "No staged match with that key."}), 404
-            if len(landscape_cache) >= 16:
-                landscape_cache.clear()
-            landscape_cache[key] = build_landscape(
+            cached = build_landscape(
                 found, config, side=side, match=match, include_unconfirmed=provisional
             ).to_dict()
-        return jsonify(landscape_cache[key])
+            if len(landscape_cache) >= 16:
+                landscape_cache.clear()
+            landscape_cache[key] = cached
+        return jsonify(cached)
 
     @api.get("/matches/<int:match_id>/placement")
     def placement(match_id: int):
@@ -2368,34 +2407,56 @@ def create_api_blueprint(
         pending_dir = import_config.pending_dir
         if not pending_dir.is_dir():
             return jsonify([])
-        staged = []
+        records = []
         for json_path in sorted(pending_dir.glob("*.json")):
             try:
-                record = load_pending(json_path)
+                records.append((json_path, load_pending(json_path)))
             except (OSError, ValueError):
                 continue  # a half-written or hand-edited file isn't fatal here
-            if record.loaded_match_id is not None:
-                continue  # finalized: it is in the stats now, not waiting on review
-            points = [p for set_record in record.sets for p in set_record.points]
-            staged.append(
-                {
-                    "json_filename": json_path.name,
-                    "date": record.date,
-                    "opponent": record.opponent,
-                    "total_points": len(points),
-                    # The same count finalize() gates on, so "0 left" really
-                    # means it can be finalized.
-                    "flags_remaining": len(unresolved_flags(record)),
-                    # Open "Games & sets" discrepancies: finalize gates on
-                    # these too.
-                    "games_remaining": len(games_review.unresolved(record)),
-                    "loaded": False,
-                    "confirmed_by_footage": sum(1 for p in points if p.confirmed_by == "footage"),
-                    # Tracked from video rather than imported from an export.
-                    "source": "tracker" if record.tracking else "export",
-                }
-            )
+        claimed = frozenset(
+            r.loaded_match_id for _, r in records if r.loaded_match_id is not None
+        )
+        connection = _connection() if import_config.db_path.exists() else None
+        staged = []
+        try:
+            for json_path, record in records:
+                if record.loaded_match_id is not None:
+                    continue  # finalized: it is in the stats now, not waiting on review
+                # Finalized before loaded_match_id was recorded: finalize would
+                # refuse it, so it is listed as loaded, with why, not as waiting.
+                legacy = connection is not None and is_loaded(connection, record, claimed)
+                staged.append(_pending_entry(json_path, record, legacy))
+        finally:
+            if connection is not None:
+                connection.close()
         return jsonify(staged)
+
+    def _pending_entry(json_path: Path, record, legacy: bool) -> dict:
+        """One staged match as GET /api/pending lists it."""
+        points = [p for set_record in record.sets for p in set_record.points]
+        entry = {
+            "json_filename": json_path.name,
+            "date": record.date,
+            "opponent": record.opponent,
+            "total_points": len(points),
+            # The same count finalize() gates on, so "0 left" really
+            # means it can be finalized.
+            "flags_remaining": len(unresolved_flags(record)),
+            # Open "Games & sets" discrepancies: finalize gates on these too.
+            "games_remaining": len(games_review.unresolved(record)),
+            "loaded": legacy,
+            "confirmed_by_footage": sum(1 for p in points if p.confirmed_by == "footage"),
+            # Tracked from video rather than imported from an export.
+            "source": "tracker" if record.tracking else "export",
+        }
+        if legacy:
+            entry["note"] = (
+                f"A match on {record.date} against {record.opponent} is already in your "
+                "stats, and this file was staged before Rally AI recorded which match it "
+                "became - so it cannot be loaded again. If it is a different match, stage "
+                "it again with its own date or opponent."
+            )
+        return entry
 
     @api.get("/pending/<path:json_filename>")
     def pending_detail(json_filename: str):
@@ -2697,14 +2758,25 @@ def create_api_blueprint(
         """
         set_aside = games_review.not_played_points(record)
         points = [point for set_record in record.sets for point in set_record.points]
-        eligible = sum(
-            1
+        flagged = [
+            point
             for point in points
             if point.needs_review
             and point.source_point_number is not None
             and point.source_point_number not in set_aside
+        ]
+        eligible = len(flagged)
+        # Of the flagged points, those a full-length check would not read
+        # again (a point footage cleared is not flagged, so in neither
+        # count); a rallies-only search also skips one it could not find.
+        already = sum(
+            1 for point in flagged if not footage.awaits_check(point.footage_check, "full")
         )
-        already = sum(1 for point in points if point.footage_check is not None)
+        already_condensed = sum(
+            1
+            for point in flagged
+            if not footage.awaits_check(point.footage_check, "condensed_rallies")
+        )
         # The denominator the review UI banner shows alongside every other
         # number. Counted off the record so the caller never has to re-derive
         # it and risk disagreeing with what the pipeline reports.
@@ -2788,10 +2860,14 @@ def create_api_blueprint(
             # A tracked match's times are the video's own: a refusal there
             # is never a rallies-only cut, so nothing else is offered.
             if rallies_only and not record.tracking:
+                # The full-length path is refused, so the counts shown are
+                # the rallies-only search's.
+                status["already_checked"] = already_condensed
+                left = max(0, eligible - already_condensed)
                 status["condensed"] = {
-                    "available": remaining > 0,
+                    "available": left > 0,
                     **_estimate(
-                        status, remaining, footage.FootageConfig(source="condensed_rallies")
+                        status, left, footage.FootageConfig(source="condensed_rallies")
                     ),
                 }
             return status, stamps
@@ -2887,6 +2963,10 @@ def create_api_blueprint(
         record, failure = _load(json_path)
         if failure:
             return failure
+        try:
+            ensure_open(record)
+        except ReviewClosedError as exc:
+            return jsonify({"error": str(exc)}), 409
         videos, reason = _match_videos(record)
         if reason:
             return jsonify({"error": reason}), 400
@@ -2948,8 +3028,18 @@ def create_api_blueprint(
         if json_path is None:
             return jsonify({"error": "Pending match not found."}), 404
 
-        client = get_anthropic_client()
-        pipeline.suggest(client, json_path)
+        record, failure = _load(json_path)
+        if failure:
+            return failure
+        try:
+            # Refused before a client is built: a closed review spends nothing.
+            ensure_open(record)
+            pipeline.suggest(get_anthropic_client(), json_path)
+        except ReviewClosedError as exc:
+            return jsonify({"error": str(exc)}), 409
+        except RuntimeError as exc:
+            # scripts.client: no ANTHROPIC_API_KEY. Said, not a 500.
+            return jsonify({"error": str(exc)}), 503
         return pending_detail(json_filename)
 
     @api.post("/pending/<path:json_filename>/confirm-point")
@@ -2961,6 +3051,10 @@ def create_api_blueprint(
         body = request.get_json(force=True, silent=True)
         if not isinstance(body, dict):
             return jsonify({"error": "The request body must be a JSON object."}), 400
+        # An unreadable file is the file's fault, not the request's.
+        _, failure = _load(json_path)
+        if failure:
+            return failure
         try:
             point_end_type = body.get("point_end_type")
             if not isinstance(point_end_type, str):
@@ -2974,8 +3068,10 @@ def create_api_blueprint(
                 point_won=_strict_bool(body, "point_won"),
                 net_approach=_strict_bool(body, "net_approach"),
             )
+        except ReviewClosedError as exc:
+            return jsonify({"error": str(exc)}), 409
         except ValueError as exc:
-            # ConfirmationError, a bad field, or an unreadable staged file.
+            # ConfirmationError or a bad field (the file was readable above).
             return jsonify({"error": str(exc)}), 400
 
         return jsonify(
@@ -3066,10 +3162,15 @@ def create_api_blueprint(
         body = request.get_json(force=True, silent=True)
         if not isinstance(body, dict):
             return jsonify({"error": "The request body must be a JSON object."}), 400
+        _, failure = _load(json_path)
+        if failure:
+            return failure
         try:
             record = pipeline.decide_games(json_path, body)
+        except ReviewClosedError as exc:
+            return jsonify({"error": str(exc)}), 409
         except ValueError as exc:
-            # GamesReviewError, or an unreadable staged file.
+            # GamesReviewError (the file was readable above).
             return jsonify({"error": str(exc)}), 400
         return jsonify(_games_response(record))
 

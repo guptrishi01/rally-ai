@@ -5,6 +5,7 @@ import type { CareerStats, ImportResult, PendingDetail, StagedMatch } from '../t
 import Panel from '../components/Panel'
 import StatTile from '../components/StatTile'
 import Skeleton from '../components/Skeleton'
+import LoadFailure from '../components/LoadFailure'
 import ReviewModal from '../components/ReviewModal'
 import TennisBallProgress from '../components/TennisBallProgress'
 import Reveal from '../components/Reveal'
@@ -42,6 +43,8 @@ function SectionHead({ index, title, lede }: { index: string; title: string; led
 export default function Overview({ onMatchFinalized }: OverviewProps) {
   const [overview, setOverview] = useState<CareerStats | null>(null)
   const [loadingOverview, setLoadingOverview] = useState(true)
+  // A failed overview is said, never shown as "Nothing on record yet".
+  const [overviewError, setOverviewError] = useState<unknown>(null)
 
   const [phase, setPhase] = useState<Phase>('idle')
   const [importResult, setImportResult] = useState<ImportResult | null>(null)
@@ -69,7 +72,11 @@ export default function Overview({ onMatchFinalized }: OverviewProps) {
   function loadOverview() {
     return api
       .overview()
-      .then((fresh) => setOverview(fresh))
+      .then((fresh) => {
+        setOverview(fresh)
+        setOverviewError(null)
+      })
+      .catch((err: unknown) => setOverviewError(err))
       .finally(() => setLoadingOverview(false))
   }
 
@@ -233,6 +240,15 @@ export default function Overview({ onMatchFinalized }: OverviewProps) {
             <Skeleton key={i} className="h-28" />
           ))}
         </div>
+      ) : overviewError !== null ? (
+        <LoadFailure
+          what="your record"
+          error={overviewError}
+          onRetry={() => {
+            setLoadingOverview(true)
+            loadOverview()
+          }}
+        />
       ) : hasMatches && overview ? (
         <section className="space-y-10">
           <div className="grid grid-cols-2 gap-x-8 gap-y-10 sm:grid-cols-3 lg:grid-cols-5">
@@ -388,13 +404,22 @@ export default function Overview({ onMatchFinalized }: OverviewProps) {
                         Label for the benchmark
                       </a>
                     )}
-                    <button
-                      className="btn btn-ghost btn-sm"
-                      data-testid={`resume-${match.json_filename}`}
-                      onClick={() => resumeReview(match.json_filename)}
-                    >
-                      Resume review
-                    </button>
+                    {match.loaded ? (
+                      <p
+                        className="max-w-[44ch] text-[13px] text-[var(--color-dim)]"
+                        data-testid={`loaded-${match.json_filename}`}
+                      >
+                        {match.note}
+                      </p>
+                    ) : (
+                      <button
+                        className="btn btn-ghost btn-sm"
+                        data-testid={`resume-${match.json_filename}`}
+                        onClick={() => resumeReview(match.json_filename)}
+                      >
+                        Resume review
+                      </button>
+                    )}
                   </div>
                 </div>
               ))}

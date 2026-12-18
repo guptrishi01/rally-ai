@@ -68,6 +68,51 @@ def _parse_final_score(final_score: str | None) -> tuple:
         raise ValueError(f"Final score: {exc}") from exc
 
 
+def _empty_numbers_note(reconstruction: reconstruct.ReconstructionResult) -> str:
+    """The import note for point numbers with no shots: a count and what
+    the sheet shows around them, never a guessed cause.
+
+    Args:
+        reconstruction: A Shots reconstruction with at least one empty
+            point number.
+
+    Returns:
+        One note.
+    """
+    empty = reconstruction.skipped_points
+    context = reconstruction.empty_number_context
+    parts = []
+    labels = (
+        (
+            "fault_then_second_serve",
+            "sat between a fault and its second serve and were folded across (see below)",
+        ),
+        (
+            "between_alternating_serves",
+            "sit between two serves by the same server from alternating sides - the "
+            "pattern of two consecutive points, so the serving order shows no point "
+            "missing there",
+        ),
+        (
+            "before_server_change",
+            "come just before a change of server, where the serving order cannot show "
+            "whether a point is missing",
+        ),
+        ("undetermined", "cannot be placed from the sheet"),
+    )
+    for key, text in labels:
+        numbers = context.get(key, [])
+        if numbers:
+            parts.append(f"{len(numbers)} {text}")
+    shown = "; ".join(parts)
+    return (
+        f"{len(empty)} of the export's point numbers have no shots, so no point was built "
+        f"from them. The cause is not recorded: such a number may be a point the "
+        f"recording lost or a number SwingVision skipped. Of the {len(empty)}: {shown}. "
+        f"Numbers: {empty}"
+    )
+
+
 class SwingVisionImportPipeline:
     """Orchestrates the SwingVision import flow.
 
@@ -385,11 +430,7 @@ class SwingVisionImportPipeline:
         notes = []
         if reconstruction is not None:
             if reconstruction.skipped_points:
-                notes.append(
-                    f"{len(reconstruction.skipped_points)} point(s) had no shot data "
-                    f"and were skipped (likely a recording gap): "
-                    f"{reconstruction.skipped_points}"
-                )
+                notes.append(_empty_numbers_note(reconstruction))
             if reconstruction.merged_fault_points:
                 notes.append(
                     f"{len(reconstruction.merged_fault_points)} first-serve fault(s) were "
@@ -435,6 +476,7 @@ class SwingVisionImportPipeline:
             notes.extend(games_review.summary_notes(record))
         else:
             notes.extend(quality_check.check_score_against_sets_sheet(record.sets, raw_sets))
+        notes.extend(quality_check.check_result_against_sets_sheet(record.result, raw_sets))
         notes.extend(quality_check.check_serve_order(record.sets, first_server_by_set))
         notes.extend(quality_check.check_tracked_identity(settings, tracked_identity))
         notes.extend(
@@ -575,8 +617,11 @@ class SwingVisionImportPipeline:
         Raises:
             ValueError: If the staged record has neither source_file nor
                 source_files to re-parse.
+            review.ReviewClosedError: If the match is already loaded;
+                raised before any call is made.
         """
         record = review.load_pending(json_path)
+        review.ensure_open(record)
         shots_by_point = self.shots_by_point(record)
         if shots_by_point is None:
             raise ValueError(f"{json_path}: record has no source_file(s) to re-parse.")
@@ -701,9 +746,12 @@ class SwingVisionImportPipeline:
             ValueError: If the record has no source file(s) to re-parse.
             footage.FootageAlignmentError: If the videos cannot contain the
                 times the export recorded - the condensed-export case.
+            review.ReviewClosedError: If the match is already loaded;
+                raised before any call is made.
         """
         config = footage_config or footage.FootageConfig()
         record = review.load_pending(json_path)
+        review.ensure_open(record)
         shots_by_point = self.shots_by_point(record)
         if shots_by_point is None:
             raise ValueError(f"{json_path}: record has no source file(s) to re-parse.")
@@ -779,7 +827,7 @@ class SwingVisionImportPipeline:
             if point.needs_review
             and point.source_point_number not in games_review.not_played_points(record)
             and point.source_point_number in windows
-            and point.footage_check is None
+            and footage.awaits_check(point.footage_check, config.source)
         ]
 
         # The denominator every coverage figure is a fraction of. Counted
@@ -1079,9 +1127,14 @@ class SwingVisionImportPipeline:
 
         Returns:
             The fresh record as saved.
+
+        Raises:
+            review.ReviewClosedError: If the match was loaded meanwhile;
+                nothing is written.
         """
         with review.pending_lock(json_path):
             fresh = review.load_pending(json_path)
+            review.ensure_open(fresh)
             for set_record in fresh.sets:
                 for point in set_record.points:
                     apply = updates.get(review.point_key(set_record.set_number, point))
@@ -1131,9 +1184,9 @@ class SwingVisionImportPipeline:
         point.footage_check = {
             "verdict": outcome,
             "point_end_type": verdict.point_end_type,
-            "point_won": verdict.winner == "tracked",
-            # The reading's own word, so "unclear" is not shown as a loss
-            # (point_won above is False for it, kept for older readers).
+            # None for "unclear": a reading that did not see the winner is
+            # never stored as a loss.
+            "point_won": footage.reading_won(verdict),
             "winner": verdict.winner,
             "confidence": verdict.confidence,
             "reasoning": verdict.reasoning,
@@ -1147,7 +1200,7 @@ class SwingVisionImportPipeline:
             point.footage_check["evidence"] = "stills_and_ball_path"
             point.footage_check["second_reading"] = {
                 "point_end_type": second.point_end_type,
-                "point_won": second.winner == "tracked",
+                "point_won": footage.reading_won(second),
                 "winner": second.winner,
                 "confidence": second.confidence,
                 "reasoning": second.reasoning,
@@ -1174,9 +1227,11 @@ class SwingVisionImportPipeline:
             reason: Short message shown to the reviewer.
         """
         point.footage_check = {
-            "verdict": "not_in_footage",
+            "verdict": footage.NOT_IN_FOOTAGE,
             "point_end_type": "unclear",
-            "point_won": point.point_won,
+            # The footage said nothing about this point: no winner from it.
+            "point_won": None,
+            "winner": "unclear",
             "confidence": "high",
             "reasoning": reason,
             "at_net": "unclear",
@@ -1229,8 +1284,13 @@ class SwingVisionImportPipeline:
             resolved_net_approach/resolution_reasoning filled in for every
             point that had a review_answer and parsed successfully. Also
             re-saved to the same pending JSON path.
+
+        Raises:
+            review.ReviewClosedError: If the match is already loaded;
+                raised before any call is made.
         """
         record = review.load_pending(json_path)
+        review.ensure_open(record)
         shots_by_point = self.shots_by_point(record) or {}
         resolution_config = resolution_config or ResolutionConfig()
 
@@ -1266,6 +1326,7 @@ class SwingVisionImportPipeline:
         # touching only the resolved_* fields of the points just parsed.
         with review.pending_lock(json_path):
             record = review.load_pending(json_path)
+            review.ensure_open(record)
             for set_record in record.sets:
                 for point in set_record.points:
                     key = review.point_key(set_record.set_number, point)
@@ -1311,9 +1372,13 @@ class SwingVisionImportPipeline:
             The record with resolved fields applied and needs_review
             cleared for every point that had one. Also re-saved to the
             same pending JSON path.
+
+        Raises:
+            review.ReviewClosedError: If the match is already loaded.
         """
         with review.pending_lock(json_path):
             record = review.load_pending(json_path)
+            review.ensure_open(record)
             applied_count = 0
             for set_record in record.sets:
                 for point in set_record.points:
@@ -1395,9 +1460,11 @@ class SwingVisionImportPipeline:
 
         Raises:
             review.ConfirmationError: See review.confirm_point.
+            review.ReviewClosedError: If the match is already loaded.
         """
         with review.pending_lock(json_path):
             record = review.load_pending(json_path)
+            review.ensure_open(record)
             review.confirm_point(
                 record,
                 set_number=set_number,
@@ -1422,9 +1489,11 @@ class SwingVisionImportPipeline:
 
         Raises:
             games_review.GamesReviewError: If the decision is invalid.
+            review.ReviewClosedError: If the match is already loaded.
         """
         with review.pending_lock(json_path):
             record = review.load_pending(json_path)
+            review.ensure_open(record)
             games_review.apply_action(record, action)
             self._save_at(record, json_path)
         return record
@@ -1457,12 +1526,14 @@ class SwingVisionImportPipeline:
 
         Raises:
             corrections.CorrectionError: See corrections.correct_shots.
+            review.ReviewClosedError: If the match is already loaded.
         """
         # Same per-file lock and atomic save as every other read-modify-write
         # of a pending file, so a correction cannot race a confirmation or a
         # footage verdict and silently undo it (or be undone by it).
         with review.pending_lock(json_path):
             record = review.load_pending(json_path)
+            review.ensure_open(record)
             result = corrections.correct_shots(
                 record, source_point_number, operations, by=by, reason=reason
             )

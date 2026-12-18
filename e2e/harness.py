@@ -198,6 +198,10 @@ def _apply_actions(
             {"wait": ms}, {"press": [sel, key]}, {"select": [sel, value]},
             {"upload": [sel, path]} (a file input; path from the repo root),
             {"wait_for": sel} (up to 30 s, for slow server work),
+            {"wait_gone": sel, "timeout": ms} to wait (30 s unless given)
+            until sel is no longer in the page - for an indicator that shows
+            only while a request is in flight; never assert one absent after
+            a fixed "wait", which fails on a loaded machine,
             {"files": [sel, [paths relative to the repo]]} to pick files,
             {"goto_eval": js} to navigate to the path a page script returns,
             {"eval": js} to run a page script where the page is (no
@@ -205,6 +209,9 @@ def _apply_actions(
             that throws fails the action), {"fill_eval": [sel, js]} to type
             the string a page script returns (e.g. a freshly minted code),
             {"offline": bool} to drop or restore the network, {"reload": true},
+            {"hover": sel, "at": [fx, fy]} to move the real mouse to a point
+            inside sel (fractions of its box; the centre unless given) -
+            charts answer the pointer, not a synthetic DOM event,
             {"mock": {"url": glob, "status": n, "json": body, "headers": {...},
             "times": 1}} to answer the next matching request(s) without the
             server - for replies the seeded server cannot be made to give
@@ -272,6 +279,18 @@ def _apply_actions(
             elif "upload" in action:
                 selector, path = action["upload"]
                 page.set_input_files(selector, str(Path(path).resolve()), timeout=5000)
+            elif "hover" in action:
+                element = page.wait_for_selector(action["hover"], timeout=30000)
+                element.scroll_into_view_if_needed(timeout=5000)
+                box = element.bounding_box()
+                fx, fy = action.get("at", [0.5, 0.5])
+                page.mouse.move(box["x"] + box["width"] * fx, box["y"] + box["height"] * fy)
+            elif "wait_gone" in action:
+                page.wait_for_selector(
+                    action["wait_gone"],
+                    state="detached",
+                    timeout=int(action.get("timeout", 30000)),
+                )
             elif "wait_for" in action:
                 page.wait_for_selector(action["wait_for"], timeout=30000)
             elif "wait" in action:

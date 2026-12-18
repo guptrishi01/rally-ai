@@ -51,7 +51,7 @@ from pathlib import Path
 
 import numpy as np
 
-from swingvision_import import reconstruct, sources
+from swingvision_import import games_review, reconstruct, sources
 from swingvision_import.parse import SwingVisionParser
 from swingvision_import.raw import RawShotRow
 from swingvision_import.records import MatchRecord, PointRecord
@@ -764,9 +764,13 @@ def samples_from_record(
     by_point = reconstruct.group_shots_by_point([s for s in shots if s.stroke != "Feed"])
     samples: list[PointSample] = []
     missing = 0
+    # Marked not played in Games & sets: not part of the match (nor of SQL),
+    # so neither drawn nor counted in the score replay.
+    set_aside = games_review.not_played_points(record)
     for set_record in record.sets:
-        pressures = _pressure_flags(set_record.points)
-        for point, pressure in zip(set_record.points, pressures):
+        played = [p for p in set_record.points if p.source_point_number not in set_aside]
+        pressures = _pressure_flags(played)
+        for point, pressure in zip(played, pressures):
             point_shots = by_point.get(point.source_point_number or -1)
             if not point_shots:
                 missing += 1
@@ -793,17 +797,35 @@ def samples_from_record(
     return samples, note
 
 
-def _finalized_keys(db_path: Path) -> set[tuple[str, str]]:
-    """(date, opponent) of every finalized match; empty with no database."""
+def _finalized_keys(db_path: Path) -> dict[tuple[str, str], set[int]]:
+    """Finalized match ids by (date, opponent); empty with no database."""
     if not db_path.exists():
-        return set()
+        return {}
     connection = sqlite3.connect(db_path)
     try:
-        return {(str(d), str(o)) for d, o in connection.execute("SELECT date, opponent FROM match")}
+        keys: dict[tuple[str, str], set[int]] = {}
+        for match_id, d, o in connection.execute("SELECT match_id, date, opponent FROM match"):
+            keys.setdefault((str(d), str(o)), set()).add(int(match_id))
+        return keys
     except sqlite3.Error:
-        return set()
+        return {}
     finally:
         connection.close()
+
+
+def _is_finalized(
+    record: MatchRecord, finalized: dict[tuple[str, str], set[int]], claimed: set[int]
+) -> bool:
+    """Whether this staged file is loaded: its own loaded_match_id says so.
+
+    A record staged before loaded_match_id existed falls back to a match
+    row with its date and opponent that no other staged file has claimed
+    (two matches can share a day and an opponent).
+    """
+    if record.loaded_match_id is not None:
+        return True
+    rows = finalized.get((str(record.date), str(record.opponent)), set())
+    return bool(rows - claimed)
 
 
 def collect(
@@ -827,13 +849,15 @@ def collect(
     if not pending_dir.is_dir():
         return found
     finalized = _finalized_keys(db_path)
+    records: list[tuple[Path, MatchRecord]] = []
     for path in sorted(pending_dir.glob("*.json")):
         try:
-            record = load_pending(path)
+            records.append((path, load_pending(path)))
         except (OSError, ValueError, KeyError, TypeError) as exc:
             logger.warning("Skipping unreadable staged file %s: %s", path.name, exc)
             found.notes.append(f"{path.stem}: the staged file could not be read.")
-            continue
+    claimed = {r.loaded_match_id for _, r in records if r.loaded_match_id is not None}
+    for path, record in records:
         samples, note = samples_from_record(path.stem, record, parser, config)
         if note:
             found.notes.append(note)
@@ -845,7 +869,7 @@ def collect(
                 key=path.stem,
                 label=f"{record.date} · {record.opponent}",
                 source="tracker" if record.tracking else "export",
-                finalized=(str(record.date), str(record.opponent)) in finalized,
+                finalized=_is_finalized(record, finalized, claimed),
                 points=len(samples),
                 confirmed=sum(1 for s in samples if s.status == "confirmed"),
             )

@@ -207,3 +207,17 @@ def test_a_tracked_match_with_no_points_is_not_loaded(tmp_path):
         finalize_and_load(connection, record)
     assert raised.value.flags and "track" in raised.value.flags[0]
     assert connection.execute("SELECT COUNT(*) FROM match").fetchone()[0] == 0
+
+
+def test_is_loaded_asks_the_same_question_finalize_answers(tmp_path):
+    from swingvision_import.load import is_loaded
+
+    connection = _connection(tmp_path)
+    record = _record(needs_review=False)
+    assert is_loaded(connection, record, frozenset()) is False
+    match_id = finalize_and_load(connection, _record(needs_review=False))
+
+    # A file staged before loaded_match_id existed: the row counts as its own...
+    assert is_loaded(connection, record, frozenset()) is True
+    # ...unless another staged file claims that row.
+    assert is_loaded(connection, record, frozenset({match_id})) is False

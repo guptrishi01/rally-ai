@@ -18,6 +18,7 @@ replaced by a recorder.
 
 from __future__ import annotations
 
+import dataclasses
 import io
 import time
 
@@ -306,3 +307,66 @@ def test_the_job_is_fresh_on_every_poll(client, no_ffmpeg_needed, monkeypatch, r
 
     assert _wait_for(client, json_filename)["state"] == "done"
 
+
+
+def _mark_all(import_config, json_filename, check, *, clear_flag=False):
+    json_path = import_config.pending_dir / json_filename
+    record = load_pending(json_path)
+    for set_record in record.sets:
+        for point in set_record.points:
+            point.footage_check = dict(check)
+            if clear_flag:
+                point.needs_review = False
+                point.confirmed_by = "footage"
+    save_pending(record, json_path.parent)
+
+
+def test_points_missing_from_a_rallies_only_video_remain_for_the_full_recording(
+    client, no_ffmpeg_needed, monkeypatch, import_config
+):
+    """Critic S1: not_in_footage says nothing about the full recording."""
+    json_filename = _staged(client)
+    _mark_all(import_config, json_filename, {"verdict": "not_in_footage", "reasoning": ""})
+    _long_video(monkeypatch)
+
+    status = client.get(f"/api/pending/{json_filename}/footage").get_json()
+
+    assert status["eligible_points"] > 0
+    assert status["already_checked"] == 0
+    assert status["available"] is True
+
+
+def test_the_rallies_only_offer_does_not_count_them_again(
+    client, no_ffmpeg_needed, monkeypatch, import_config
+):
+    json_filename = _staged(client)
+    _mark_all(import_config, json_filename, {"verdict": "not_in_footage", "reasoning": ""})
+    _short_video(monkeypatch)
+
+    status = client.get(f"/api/pending/{json_filename}/footage").get_json()
+
+    assert status["already_checked"] == status["eligible_points"]
+    assert status["condensed"]["available"] is False
+
+
+def test_a_point_footage_already_cleared_is_not_subtracted_from_the_flagged_ones(
+    client, no_ffmpeg_needed, monkeypatch, import_config
+):
+    """already_checked counts only flagged points: a cleared point is in neither."""
+    json_filename = _staged(client)
+    json_path = import_config.pending_dir / json_filename
+    record = load_pending(json_path)
+    first = record.sets[0].points[0]
+    record.sets[0].points.append(dataclasses.replace(first, point_number=2, source_point_number=99))
+    points = [p for s in record.sets for p in s.points]
+    points[0].footage_check = {"verdict": "agrees", "reasoning": ""}
+    points[0].needs_review = False
+    points[0].confirmed_by = "footage"
+    save_pending(record, json_path.parent)
+    _long_video(monkeypatch)
+
+    status = client.get(f"/api/pending/{json_filename}/footage").get_json()
+
+    assert status["eligible_points"] == len(points) - 1
+    assert status["already_checked"] == 0
+    assert status["available"] is True

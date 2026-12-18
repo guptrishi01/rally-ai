@@ -82,6 +82,34 @@
       }
     },
     {
+      "name": "staged-already-loaded",
+      "viewports": [
+        "desktop"
+      ],
+      "goto": "/",
+      "settle": 800,
+      "actions": [
+        {
+          "wait_for": "[data-testid='resume-2026-09-02_Sam.json']"
+        },
+        {
+          "wait": 300
+        }
+      ],
+      "assert": {
+        "selector_present": [
+          "[data-testid='loaded-2026-08-14_Alex.json']"
+        ],
+        "selector_absent": [
+          "[data-testid='resume-2026-08-14_Alex.json']"
+        ],
+        "text_present": [
+          "cannot be loaded again"
+        ],
+        "no_horizontal_scroll": true
+      }
+    },
+    {
       "name": "track-intake",
       "goto": "/",
       "settle": 1200,
@@ -162,6 +190,9 @@
       "actions": [
         {
           "click": "[data-testid='resume-2026-09-02_Sam.json']"
+        },
+        {
+          "wait_for": "[data-testid='tracker-point']"
         },
         {
           "wait": 900
@@ -274,6 +305,57 @@
       }
     },
     {
+      "name": "review-replay-load-retry",
+      "viewports": [
+        "desktop"
+      ],
+      "goto": "/",
+      "settle": 1200,
+      "actions": [
+        {
+          "eval": "() => { const real = window.fetch; window.__failReplay = true; window.fetch = (input, init) => { const url = String(input && input.url ? input.url : input); if (window.__failReplay && /\\/replay(\\?|$)/.test(url)) return Promise.reject(new TypeError('Failed to fetch')); return real(input, init) } }"
+        },
+        {
+          "click": "[data-testid='resume-2026-09-02_Sam.json']"
+        },
+        {
+          "wait": 900
+        },
+        {
+          "click": "[data-testid='toggle-point-replay']"
+        },
+        {
+          "wait_for": "[data-testid='replay-retry']"
+        },
+        {
+          "eval": "() => { window.__failReplay = false }"
+        },
+        {
+          "click": "[data-testid='replay-retry']"
+        },
+        {
+          "wait_for": "[data-testid='replay-canvas'] canvas"
+        },
+        {
+          "wait": 600
+        }
+      ],
+      "assert": {
+        "selector_absent": [
+          "[data-testid='replay-retry']"
+        ],
+        "selector_present": [
+          "[data-testid='point-replay']"
+        ],
+        "text_absent": [
+          "undefined",
+          "NaN",
+          "[object Object]"
+        ],
+        "no_horizontal_scroll": true
+      }
+    },
+    {
       "name": "review-corrections",
       "goto": "/",
       "settle": 1200,
@@ -331,12 +413,66 @@
       }
     },
     {
+      "name": "review-corrections-load-retry",
+      "viewports": [
+        "desktop"
+      ],
+      "goto": "/",
+      "settle": 1200,
+      "actions": [
+        {
+          "eval": "() => { if (window.__realFetch) return; window.__realFetch = window.fetch; window.__failShots = true; window.fetch = (input, init) => { const url = String(input && input.url ? input.url : input); if (window.__failShots && /\\/shots\\/\\d+$/.test(url) && !(init && init.method && init.method !== 'GET')) return Promise.reject(new TypeError('Failed to fetch')); return window.__realFetch(input, init) } }"
+        },
+        {
+          "click": "[data-testid='resume-2026-09-02_Sam.json']"
+        },
+        {
+          "wait": 900
+        },
+        {
+          "click": "[data-testid='toggle-shot-corrections']"
+        },
+        {
+          "wait_for": "[data-testid='shots-load-retry']"
+        },
+        {
+          "eval": "() => { window.__failShots = false }"
+        },
+        {
+          "click": "[data-testid='shots-load-retry']"
+        },
+        {
+          "wait_for": "[data-testid='shot-corrections']"
+        },
+        {
+          "wait": 600
+        }
+      ],
+      "assert": {
+        "selector_present": [
+          "[data-testid='shot-corrections']"
+        ],
+        "selector_absent": [
+          "[data-testid='shots-load-retry']"
+        ],
+        "text_absent": [
+          "undefined",
+          "NaN",
+          "[object Object]"
+        ],
+        "no_horizontal_scroll": true
+      }
+    },
+    {
       "name": "review-games",
       "goto": "/",
       "settle": 1200,
       "actions": [
         {
           "click": "[data-testid='resume-2026-09-07_Riley.json']"
+        },
+        {
+          "wait_for": "[data-testid='games-review']"
         },
         {
           "wait": 1500
@@ -359,6 +495,116 @@
           "WON BY YOU",
           "MERGE WITH THE GAME BEFORE",
           "Footage of these games can"
+        ],
+        "text_absent": [
+          "undefined",
+          "NaN",
+          "[object Object]"
+        ],
+        "no_horizontal_scroll": true
+      }
+    },
+    {
+      "name": "review-games-tally-labelled",
+      "goto": "/",
+      "settle": 1200,
+      "actions": [
+        {
+          "click": "[data-testid='resume-2026-09-07_Riley.json']"
+        },
+        {
+          "wait_for": "[data-testid='games-sets']"
+        },
+        {
+          "wait": 800
+        }
+      ],
+      "assert": {
+        "selector_present": [
+          "[data-testid='games-counted-note-1']"
+        ],
+        "text_present": [
+          "1 of 6 games have a known finish"
+        ],
+        "text_absent": [
+          "from unreviewed point winners",
+          "undefined",
+          "NaN",
+          "[object Object]"
+        ],
+        "no_horizontal_scroll": true
+      }
+    },
+    {
+      "name": "review-games-tally-unreviewed",
+      "viewports": [
+        "desktop"
+      ],
+      "goto": "/",
+      "settle": 1200,
+      "actions": [
+        {
+          "eval": "() => { const real = window.fetch; window.fetch = async (input, init) => { const url = String(input && input.url ? input.url : input); const r = await real(input, init); if (!url.endsWith('/games') || (init && init.method && init.method !== 'GET')) return r; const body = await r.json(); for (const s of body.sets) s.unreviewed_points = 5; return new Response(JSON.stringify(body), { status: r.status, headers: { 'Content-Type': 'application/json' } }) } }"
+        },
+        {
+          "click": "[data-testid='resume-2026-09-07_Riley.json']"
+        },
+        {
+          "wait_for": "[data-testid='games-counted-note-1']"
+        },
+        {
+          "wait": 500
+        }
+      ],
+      "assert": {
+        "text_present": [
+          "from unreviewed point winners - 1 of 6 games have a known finish"
+        ],
+        "text_absent": [
+          "undefined",
+          "NaN",
+          "[object Object]"
+        ],
+        "no_horizontal_scroll": true
+      }
+    },
+    {
+      "name": "review-games-load-retry",
+      "viewports": [
+        "desktop"
+      ],
+      "goto": "/",
+      "settle": 1200,
+      "actions": [
+        {
+          "eval": "() => { if (window.__realFetch) return; window.__realFetch = window.fetch; window.__failGames = true; window.fetch = (input, init) => { const url = String(input && input.url ? input.url : input); if (window.__failGames && url.endsWith('/games') && !(init && init.method && init.method !== 'GET')) return Promise.reject(new TypeError('Failed to fetch')); return window.__realFetch(input, init) } }"
+        },
+        {
+          "click": "[data-testid='resume-2026-09-07_Riley.json']"
+        },
+        {
+          "wait_for": "[data-testid='games-load-retry']"
+        },
+        {
+          "eval": "() => { window.__failGames = false }"
+        },
+        {
+          "click": "[data-testid='games-load-retry']"
+        },
+        {
+          "wait_for": "[data-testid='games-sets']"
+        },
+        {
+          "wait": 600
+        }
+      ],
+      "assert": {
+        "selector_present": [
+          "[data-testid='games-review']",
+          "[data-testid='games-sets']"
+        ],
+        "selector_absent": [
+          "[data-testid='games-load-retry']"
         ],
         "text_absent": [
           "undefined",
@@ -582,6 +828,139 @@
       }
     },
     {
+      "name": "journal-save",
+      "viewports": [
+        "desktop"
+      ],
+      "goto": "/",
+      "settle": 800,
+      "actions": [
+        {
+          "click": "header nav button:nth-child(2)"
+        },
+        {
+          "wait_for": "[data-testid='practice-notes-section']"
+        },
+        {
+          "fill": [
+            "main textarea",
+            "Kept the return deep."
+          ]
+        },
+        {
+          "click": "[data-testid='journal-save']"
+        },
+        {
+          "wait_for": "[data-testid='journal-saved']"
+        },
+        {
+          "wait": 900
+        }
+      ],
+      "assert": {
+        "selector_present": [
+          "[data-testid='journal-saved']"
+        ],
+        "text_absent": [
+          "Failed to save",
+          "undefined",
+          "NaN"
+        ],
+        "no_horizontal_scroll": true
+      }
+    },
+    {
+      "name": "journal-older-reflection",
+      "viewports": [
+        "desktop"
+      ],
+      "goto": "/",
+      "settle": 800,
+      "actions": [
+        {
+          "click": "header nav button:nth-child(2)"
+        },
+        {
+          "wait_for": "[data-testid='journal-save']"
+        },
+        {
+          "eval": "() => { const real = window.fetch; window.fetch = (input, init) => { const url = String(input && input.url ? input.url : input); if (url.endsWith('/coach')) return Promise.resolve(new Response(JSON.stringify({ match_id: 1, generated_at: '2026-11-01T00:00:00+00:00', model: 'm', journal_text: '', feedback: 'ZZ an older reflection.', stats_fingerprint: null, made_from_earlier_stats: true }), { status: 200, headers: { 'Content-Type': 'application/json' } })); return real(input, init) } }"
+        },
+        {
+          "click": "button:has-text('Get a reflection')"
+        },
+        {
+          "expect_text": "ZZ an older reflection."
+        },
+        {
+          "wait": 600
+        }
+      ],
+      "assert": {
+        "selector_present": [
+          "[data-testid='feedback-earlier-stats']"
+        ],
+        "text_present": [
+          "made before Rally AI recorded which stats"
+        ],
+        "text_absent": [
+          "undefined",
+          "NaN",
+          "[object Object]"
+        ],
+        "no_horizontal_scroll": true
+      }
+    },
+    {
+      "name": "journal-switch-mid-save",
+      "viewports": [
+        "desktop"
+      ],
+      "goto": "/",
+      "settle": 800,
+      "actions": [
+        {
+          "click": "header nav button:nth-child(2)"
+        },
+        {
+          "wait_for": "[data-testid='journal-save']"
+        },
+        {
+          "eval": "() => { const real = window.fetch; window.fetch = (input, init) => { const url = String(input && input.url ? input.url : input); if (url.endsWith('/journal') && init && init.method === 'PUT') return new Promise((r) => setTimeout(r, 1500)).then(() => real(input, init)); if (url.endsWith('/coach')) return new Promise((r) => setTimeout(r, 1500)).then(() => new Response(JSON.stringify({ match_id: 2, generated_at: '2026-11-01T00:00:00+00:00', model: 'm', journal_text: '', feedback: 'ZZ a late reflection.', stats_fingerprint: 'x', made_from_earlier_stats: false }), { status: 200, headers: { 'Content-Type': 'application/json' } })); return real(input, init) } }"
+        },
+        {
+          "fill": [
+            "main textarea",
+            "Saved on the other match."
+          ]
+        },
+        {
+          "click": "[data-testid='journal-save']"
+        },
+        {
+          "click": "button:has-text('Get a reflection')"
+        },
+        {
+          "click": "[data-testid='journal-note-1']"
+        },
+        {
+          "wait": 2200
+        }
+      ],
+      "assert": {
+        "selector_absent": [
+          "[data-testid='journal-saved']"
+        ],
+        "text_absent": [
+          "ZZ a late reflection.",
+          "undefined",
+          "NaN",
+          "[object Object]"
+        ],
+        "no_horizontal_scroll": true
+      }
+    },
+    {
       "name": "journal-practice-note",
       "goto": "/",
       "settle": 800,
@@ -641,6 +1020,51 @@
           "Practice notes",
           "no match is created, and no stats, streaks or charts come from them",
           "Wall session, edited: serves only."
+        ],
+        "text_absent": [
+          "undefined",
+          "NaN",
+          "[object Object]"
+        ],
+        "no_horizontal_scroll": true
+      }
+    },
+    {
+      "name": "practice-notes-load-retry",
+      "viewports": [
+        "desktop"
+      ],
+      "goto": "/",
+      "settle": 800,
+      "actions": [
+        {
+          "eval": "() => { const real = window.fetch; window.__failNotes = true; window.fetch = (input, init) => { const url = String(input && input.url ? input.url : input); if (window.__failNotes && url.endsWith('/api/practice-notes') && !(init && init.method && init.method !== 'GET')) return Promise.reject(new TypeError('Failed to fetch')); return real(input, init) } }"
+        },
+        {
+          "click": "header nav button:nth-child(2)"
+        },
+        {
+          "wait_for": "[data-testid='practice-notes-retry']"
+        },
+        {
+          "eval": "() => { window.__failNotes = false }"
+        },
+        {
+          "click": "[data-testid='practice-notes-retry']"
+        },
+        {
+          "wait_gone": "[data-testid='practice-notes-retry']"
+        },
+        {
+          "wait": 500
+        }
+      ],
+      "assert": {
+        "selector_present": [
+          "[data-testid='practice-notes-section']"
+        ],
+        "selector_absent": [
+          "[data-testid='practice-notes-retry']"
         ],
         "text_absent": [
           "undefined",
@@ -746,6 +1170,9 @@
           "click": "header nav button:nth-child(3)"
         },
         {
+          "wait_for": "[data-testid='placement-who-opponent']"
+        },
+        {
           "wait": 1800
         },
         {
@@ -788,6 +1215,9 @@
           "click": "header nav button:nth-child(3)"
         },
         {
+          "wait_for": "section select.field"
+        },
+        {
           "wait": 1800
         },
         {
@@ -819,6 +1249,51 @@
       }
     },
     {
+      "name": "placement-load-retry",
+      "viewports": [
+        "desktop"
+      ],
+      "goto": "/",
+      "settle": 800,
+      "actions": [
+        {
+          "eval": "() => { const real = window.fetch; window.__failPlacement = true; window.fetch = (input, init) => { const url = String(input && input.url ? input.url : input); if (window.__failPlacement && /\\/placement$/.test(url)) return Promise.reject(new TypeError('Failed to fetch')); return real(input, init) } }"
+        },
+        {
+          "click": "header nav button:nth-child(3)"
+        },
+        {
+          "wait_for": "[data-testid='placement-retry']"
+        },
+        {
+          "eval": "() => { window.__failPlacement = false }"
+        },
+        {
+          "click": "[data-testid='placement-retry']"
+        },
+        {
+          "wait_for": "[data-testid='placement-who-opponent']"
+        },
+        {
+          "wait": 500
+        }
+      ],
+      "assert": {
+        "selector_absent": [
+          "[data-testid='placement-retry']"
+        ],
+        "selector_present": [
+          "[data-testid='placement-who-opponent']"
+        ],
+        "text_absent": [
+          "undefined",
+          "NaN",
+          "[object Object]"
+        ],
+        "no_horizontal_scroll": true
+      }
+    },
+    {
       "name": "landscape",
       "viewports": [
         "desktop"
@@ -830,13 +1305,23 @@
           "click": "header nav button:nth-child(3)"
         },
         {
-          "wait": 1800
+          "wait_for": "[data-testid='landscape-section'] h2"
         },
         {
           "click": "[data-testid='landscape-section'] h2"
         },
         {
-          "wait": 2500
+          "wait_for": "[data-testid='landscape-readout']"
+        },
+        {
+          "wait_for": "[data-testid='landscape'] canvas"
+        },
+        {
+          "expect_text": "points from ",
+          "timeout": 30000
+        },
+        {
+          "wait": 800
         }
       ],
       "assert": {
@@ -874,13 +1359,23 @@
           "click": "header nav button:nth-child(3)"
         },
         {
-          "wait": 1800
+          "wait_for": "[data-testid='landscape-section'] h2"
         },
         {
           "click": "[data-testid='landscape-section'] h2"
         },
         {
-          "wait": 2500
+          "wait_for": "[data-testid='landscape-readout']"
+        },
+        {
+          "wait_for": "[data-testid='landscape'] canvas"
+        },
+        {
+          "expect_text": "points from ",
+          "timeout": 30000
+        },
+        {
+          "wait": 800
         }
       ],
       "assert": {
@@ -915,31 +1410,37 @@
           "click": "header nav button:nth-child(3)"
         },
         {
-          "wait": 1800
+          "wait_for": "[data-testid='landscape-section'] h2"
         },
         {
           "click": "[data-testid='landscape-section'] h2"
         },
         {
-          "wait": 2500
+          "wait_for": "[data-testid='landscape-basis-provisional']"
         },
         {
           "click": "[data-testid='landscape-basis-provisional']"
         },
         {
-          "wait": 2500
+          "wait_for": "[data-testid='landscape-provisional']"
+        },
+        {
+          "wait_gone": "[data-testid='landscape-updating']"
         },
         {
           "click": "[data-testid='landscape-view-flat']"
         },
         {
-          "wait": 600
+          "wait_for": "[data-testid='landscape'] svg rect"
         },
         {
           "click": "[data-testid='landscape-side-serve']"
         },
         {
-          "wait": 6000
+          "wait_gone": "[data-testid='landscape-updating']"
+        },
+        {
+          "wait": 600
         }
       ],
       "assert": {
@@ -956,6 +1457,169 @@
           "Provisional:",
           "not yet confirmed"
         ],
+        "text_absent": [
+          "undefined",
+          "NaN",
+          "[object Object]"
+        ],
+        "no_horizontal_scroll": true
+      }
+    },
+    {
+      "name": "landscape-retry",
+      "viewports": [
+        "desktop"
+      ],
+      "goto": "/",
+      "settle": 800,
+      "actions": [
+        {
+          "click": "header nav button:nth-child(3)"
+        },
+        {
+          "wait_for": "[data-testid='landscape-section'] h2"
+        },
+        {
+          "click": "[data-testid='landscape-section'] h2"
+        },
+        {
+          "wait_for": "[data-testid='landscape-readout']"
+        },
+        {
+          "offline": true
+        },
+        {
+          "click": "[data-testid='landscape-side-serve']"
+        },
+        {
+          "wait_for": "[data-testid='landscape-retry']"
+        },
+        {
+          "expect_text": "Could not load the landscape"
+        },
+        {
+          "offline": false
+        },
+        {
+          "click": "[data-testid='landscape-retry']"
+        },
+        {
+          "wait_gone": "[data-testid='landscape-retry']"
+        },
+        {
+          "wait_gone": "[data-testid='landscape-updating']"
+        },
+        {
+          "wait": 400
+        }
+      ],
+      "assert": {
+        "selector_present": [
+          "[data-testid='landscape-readout']",
+          "[data-testid='landscape-side-all']"
+        ],
+        "selector_absent": [
+          "[data-testid='landscape-retry']",
+          "[data-testid='landscape-updating']"
+        ],
+        "text_absent": [
+          "Could not load the landscape",
+          "undefined",
+          "NaN"
+        ],
+        "no_horizontal_scroll": true
+      }
+    },
+    {
+      "name": "shot-map-load-retry",
+      "viewports": [
+        "desktop"
+      ],
+      "goto": "/",
+      "settle": 800,
+      "actions": [
+        {
+          "eval": "() => { const real = window.fetch; window.__failShotMap = true; window.fetch = (input, init) => { const url = String(input && input.url ? input.url : input); if (window.__failShotMap && url.endsWith('/api/shots/embeddings') && !(init && init.method && init.method !== 'GET')) return Promise.reject(new TypeError('Failed to fetch')); return real(input, init) } }"
+        },
+        {
+          "click": "header nav button:nth-child(3)"
+        },
+        {
+          "wait_for": "[data-testid='shot-map-retry']"
+        },
+        {
+          "eval": "() => { window.__failShotMap = false }"
+        },
+        {
+          "click": "[data-testid='shot-map-retry']"
+        },
+        {
+          "wait_gone": "[data-testid='shot-map-retry']"
+        },
+        {
+          "wait": 800
+        }
+      ],
+      "assert": {
+        "selector_absent": [
+          "[data-testid='shot-map-retry']"
+        ],
+        "text_absent": [
+          "undefined",
+          "NaN",
+          "[object Object]"
+        ],
+        "no_horizontal_scroll": true
+      }
+    },
+    {
+      "name": "statistics-same-day-tooltip",
+      "viewports": [
+        "desktop"
+      ],
+      "goto": "/",
+      "settle": 800,
+      "actions": [
+        {
+          "eval": "() => { const real = window.fetch; window.fetch = async (input, init) => { const url = String(input && input.url ? input.url : input); const r = await real(input, init); if (!url.endsWith('/api/matches')) return r; const rows = await r.json(); for (const m of rows) m.date = '2026-08-21'; return new Response(JSON.stringify(rows), { status: 200, headers: { 'Content-Type': 'application/json' } }) } }"
+        },
+        {
+          "click": "header nav button:nth-child(3)"
+        },
+        {
+          "wait_for": ".recharts-wrapper"
+        },
+        {
+          "wait": 1500
+        },
+        {
+          "hover": ".recharts-wrapper",
+          "at": [
+            0.15,
+            0.5
+          ]
+        },
+        {
+          "wait": 400
+        },
+        {
+          "eval": "() => { const t = document.querySelector(\"[data-testid='trend-tooltip']\"); if (!t) throw new Error('no tooltip'); if (!/vs\\. (Alex|Jordan)/i.test(t.innerText)) throw new Error('tooltip does not name the match: ' + t.innerText) }"
+        },
+        {
+          "hover": ".recharts-wrapper",
+          "at": [
+            0.85,
+            0.5
+          ]
+        },
+        {
+          "wait": 400
+        },
+        {
+          "eval": "() => { const t = document.querySelector(\"[data-testid='trend-tooltip']\"); if (!t) throw new Error('no tooltip'); if (!/vs\\. (Alex|Jordan)/i.test(t.innerText)) throw new Error('tooltip does not name the match: ' + t.innerText) }"
+        }
+      ],
+      "assert": {
         "text_absent": [
           "undefined",
           "NaN",
@@ -993,6 +1657,337 @@
           "[data-testid='point-replay']",
           "[data-testid='toggle-point-replay']"
         ]
+      }
+    },
+    {
+      "name": "journal-load-retry",
+      "viewports": [
+        "desktop"
+      ],
+      "goto": "/",
+      "settle": 800,
+      "actions": [
+        {
+          "click": "header nav button:nth-child(2)"
+        },
+        {
+          "wait_for": "[data-testid='practice-notes-section']"
+        },
+        {
+          "click": "header nav button:nth-child(1)"
+        },
+        {
+          "wait": 1200
+        },
+        {
+          "offline": true
+        },
+        {
+          "click": "header nav button:nth-child(2)"
+        },
+        {
+          "wait_for": "[data-testid='load-retry']"
+        },
+        {
+          "expect_text": "Could not load"
+        },
+        {
+          "wait": 800
+        },
+        {
+          "offline": false
+        },
+        {
+          "click": "[data-testid='load-retry']"
+        },
+        {
+          "wait_gone": "[data-testid='load-retry']"
+        },
+        {
+          "wait_gone": "main .shimmer"
+        },
+        {
+          "expect_text": "What you felt, beside what happened.",
+          "timeout": 20000
+        },
+        {
+          "wait": 400
+        }
+      ],
+      "assert": {
+        "selector_absent": [
+          "[data-testid='load-retry']",
+          "main .shimmer"
+        ],
+        "text_present": [
+          "What you felt, beside what happened."
+        ],
+        "text_absent": [
+          "Could not load",
+          "undefined",
+          "NaN",
+          "[object Object]"
+        ],
+        "no_horizontal_scroll": true
+      }
+    },
+    {
+      "name": "statistics-load-retry",
+      "viewports": [
+        "desktop"
+      ],
+      "goto": "/",
+      "settle": 800,
+      "actions": [
+        {
+          "click": "header nav button:nth-child(3)"
+        },
+        {
+          "wait_for": "[data-testid='landscape-section']"
+        },
+        {
+          "click": "header nav button:nth-child(1)"
+        },
+        {
+          "wait": 1200
+        },
+        {
+          "offline": true
+        },
+        {
+          "click": "header nav button:nth-child(3)"
+        },
+        {
+          "wait_for": "[data-testid='load-retry']"
+        },
+        {
+          "expect_text": "Could not load"
+        },
+        {
+          "wait": 800
+        },
+        {
+          "offline": false
+        },
+        {
+          "click": "[data-testid='load-retry']"
+        },
+        {
+          "wait_gone": "[data-testid='load-retry']"
+        },
+        {
+          "wait_for": "[data-testid='landscape-section']"
+        },
+        {
+          "expect_text": "The numbers, and where they came from.",
+          "timeout": 20000
+        },
+        {
+          "wait": 400
+        }
+      ],
+      "assert": {
+        "selector_absent": [
+          "[data-testid='load-retry']"
+        ],
+        "text_present": [
+          "The numbers, and where they came from."
+        ],
+        "text_absent": [
+          "Could not load",
+          "undefined",
+          "NaN",
+          "[object Object]"
+        ],
+        "no_horizontal_scroll": true,
+        "selector_present": [
+          "[data-testid='landscape-section']"
+        ]
+      }
+    },
+    {
+      "name": "film-load-retry",
+      "viewports": [
+        "desktop"
+      ],
+      "goto": "/",
+      "settle": 800,
+      "actions": [
+        {
+          "click": "header nav button:nth-child(4)"
+        },
+        {
+          "wait": 2000
+        },
+        {
+          "click": "header nav button:nth-child(1)"
+        },
+        {
+          "wait": 1200
+        },
+        {
+          "offline": true
+        },
+        {
+          "click": "header nav button:nth-child(4)"
+        },
+        {
+          "wait_for": "[data-testid='load-retry']"
+        },
+        {
+          "expect_text": "Could not load"
+        },
+        {
+          "wait": 800
+        },
+        {
+          "offline": false
+        },
+        {
+          "click": "[data-testid='load-retry']"
+        },
+        {
+          "wait_gone": "[data-testid='load-retry']"
+        },
+        {
+          "wait_gone": "main .shimmer"
+        },
+        {
+          "expect_text": "The footage behind the flags.",
+          "timeout": 20000
+        },
+        {
+          "wait": 400
+        }
+      ],
+      "assert": {
+        "selector_absent": [
+          "[data-testid='load-retry']",
+          "main .shimmer"
+        ],
+        "text_present": [
+          "The footage behind the flags."
+        ],
+        "text_absent": [
+          "Could not load",
+          "undefined",
+          "NaN",
+          "[object Object]"
+        ],
+        "no_horizontal_scroll": true
+      }
+    },
+    {
+      "name": "overview-load-retry",
+      "viewports": [
+        "desktop"
+      ],
+      "goto": "/",
+      "settle": 800,
+      "actions": [
+        {
+          "wait_for": "header nav button:nth-child(2)"
+        },
+        {
+          "click": "header nav button:nth-child(2)"
+        },
+        {
+          "wait": 1200
+        },
+        {
+          "offline": true
+        },
+        {
+          "click": "header nav button:nth-child(1)"
+        },
+        {
+          "wait": 1200
+        },
+        {
+          "wait_for": "[data-testid='load-retry']"
+        },
+        {
+          "expect_text": "Could not load"
+        },
+        {
+          "wait": 800
+        },
+        {
+          "offline": false
+        },
+        {
+          "click": "[data-testid='load-retry']"
+        },
+        {
+          "wait_gone": "[data-testid='load-retry']"
+        },
+        {
+          "wait": 600
+        }
+      ],
+      "assert": {
+        "selector_absent": [
+          "[data-testid='load-retry']"
+        ],
+        "text_absent": [
+          "Could not load",
+          "Nothing on record yet",
+          "undefined",
+          "NaN",
+          "[object Object]"
+        ],
+        "no_horizontal_scroll": true
+      }
+    },
+    {
+      "name": "tab-code-load-failure",
+      "viewports": [
+        "desktop"
+      ],
+      "goto": "/",
+      "settle": 800,
+      "actions": [
+        {
+          "offline": true
+        },
+        {
+          "click": "header nav button:nth-child(4)"
+        },
+        {
+          "wait_for": "[data-testid='section-reload']"
+        },
+        {
+          "expect_text": "could not load"
+        },
+        {
+          "wait": 600
+        },
+        {
+          "offline": false
+        },
+        {
+          "click": "[data-testid='section-reload']"
+        },
+        {
+          "wait_for": "header nav button:nth-child(4)"
+        },
+        {
+          "wait": 1200
+        }
+      ],
+      "assert": {
+        "selector_present": [
+          "header nav"
+        ],
+        "selector_absent": [
+          "[data-testid='section-reload']"
+        ],
+        "text_absent": [
+          "undefined",
+          "NaN",
+          "[object Object]"
+        ],
+        "no_horizontal_scroll": true
       }
     },
     {
@@ -3362,7 +4357,7 @@
       "settle": 600,
       "expected_console": [
         "the server responded with a status of 409 (CONFLICT)",
-    "the server responded with a status of 401 (UNAUTHORIZED)"
+        "the server responded with a status of 401 (UNAUTHORIZED)"
       ],
       "actions": [
         {
@@ -3695,6 +4690,60 @@
         ],
         "no_horizontal_scroll": true
       }
+    },
+    {
+      "name": "finalize-in-browser",
+      "viewports": [
+        "phone"
+      ],
+      "goto": "/",
+      "settle": 800,
+      "actions": [
+        {
+          "eval": "async () => { const url = '/api/pending/2026-09-07_Riley.json/games'; const send = (action) => fetch(url, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(action) }); for (let i = 0; i < 200; i++) { const view = await (await fetch(url)).json(); const item = view.discrepancies[0]; if (!item) return; if (item.kind === 'set_score' || item.kind === 'extra_games') { const r = await send({ action: 'accept_set', set_number: item.set_number, use: 'counted' }); if (!r.ok) throw new Error(await r.text()); continue } const g = item.details[0]; const lastWon = g.points[g.points.length - 1].point_won; const winner = g.last && item.kind === 'unfinished_game' ? 'none' : lastWon ? 'host' : 'guest'; const r = await send({ action: 'game_won', point: g.first, winner }); if (!r.ok) throw new Error(await r.text()) } throw new Error('games never settled') }"
+        },
+        {
+          "reload": true
+        },
+        {
+          "wait_for": "[data-testid='resume-2026-09-07_Riley.json']"
+        },
+        {
+          "click": "[data-testid='resume-2026-09-07_Riley.json']"
+        },
+        {
+          "wait_for": "button:has-text('Finalize')"
+        },
+        {
+          "click": "button:has-text('Finalize')"
+        },
+        {
+          "expect_text": "is in your career stats."
+        },
+        {
+          "click": "button:has-text('Write the entry')"
+        },
+        {
+          "wait_for": "[data-testid='journal-save']"
+        },
+        {
+          "wait": 800
+        }
+      ],
+      "assert": {
+        "selector_present": [
+          "[data-testid='journal-save']"
+        ],
+        "text_absent": [
+          "Failed to finalize",
+          "already loaded",
+          "undefined",
+          "NaN",
+          "[object Object]"
+        ],
+        "no_horizontal_scroll": true
+      },
+      "note": "Phone only and last: viewports run one after another, so this finalizes Riley after every step that reviews it has run at both widths."
     }
   ]
 }

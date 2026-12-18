@@ -98,12 +98,19 @@ export default function PracticeNotes() {
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState<string | null>(null)
 
+  // A failed load is said, not shown as "No practice notes yet".
+  const [loadError, setLoadError] = useState<string | null>(null)
+  const [attempt, setAttempt] = useState(0)
   useEffect(() => {
+    let live = true
     api
       .practiceNotes()
-      .then(setNotes)
-      .catch(() => setNotes([]))
-  }, [])
+      .then((loaded) => live && setNotes(loaded))
+      .catch((err) => live && setLoadError(err instanceof Error ? err.message : 'Failed to load.'))
+    return () => {
+      live = false
+    }
+  }, [attempt])
 
   async function run(work: () => Promise<void>) {
     setBusy(true)
@@ -191,7 +198,26 @@ export default function PracticeNotes() {
         </div>
 
         <div className="space-y-4" data-testid="practice-list">
-          {notes === null ? null : notes.length === 0 ? (
+          {notes === null ? (
+            loadError ? (
+              <div className="flex flex-wrap items-center gap-3 text-[14px]" role="alert">
+                <span className="text-[var(--color-dim)]">
+                  Could not load your practice notes. {loadError}
+                </span>
+                <button
+                  type="button"
+                  className="btn btn-ghost btn-sm"
+                  data-testid="practice-notes-retry"
+                  onClick={() => {
+                    setLoadError(null)
+                    setAttempt((n) => n + 1)
+                  }}
+                >
+                  Try again
+                </button>
+              </div>
+            ) : null
+          ) : notes.length === 0 ? (
             <p className="text-[14px] text-[var(--color-dim)]">No practice notes yet.</p>
           ) : (
             notes.map((note) =>

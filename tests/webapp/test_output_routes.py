@@ -118,3 +118,41 @@ def test_highlights_start_a_job_and_list_renders(
     assert render["url"].startswith("/media/2026-08-21_Opponent/highlights/")
     assert render["duration_seconds"] == 4.0
     assert client.get(render["url"]).data == b"reel"
+
+
+def test_an_unknown_export_format_is_refused_not_answered_as_json(
+    client, staged, finalized_match_id
+):
+    for url in (
+        f"/api/pending/{staged.name}/export?format=xml",
+        f"/api/matches/{finalized_match_id}/export?format=CSV2",
+    ):
+        response = client.get(url)
+        assert response.status_code == 400, url
+        assert "json or csv" in response.get_json()["error"]
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        ["picked"],
+        {"selection": "picked", "points": "s1g1p1"},
+        {"selection": "longest", "overlay": "false"},
+        {"selection": "longest", "count": True},
+    ],
+)
+def test_a_malformed_highlights_request_is_a_400_and_starts_nothing(
+    client, monkeypatch, webapp_config, tracked_match_id, body
+):
+    folder = webapp_config.media_dir / "2026-08-21_Opponent"
+    folder.mkdir(parents=True)
+    (folder / "rec.mp4").write_bytes(b"video")
+
+    def no_reel(*args, **kwargs):
+        raise AssertionError("no reel for a malformed request")
+
+    monkeypatch.setattr(highlights, "render_reel", no_reel)
+
+    response = client.post(f"/api/matches/{tracked_match_id}/highlights", json=body)
+
+    assert response.status_code == 400

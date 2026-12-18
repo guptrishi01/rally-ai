@@ -535,10 +535,10 @@ def all_match_ids(conn: sqlite3.Connection) -> list[int]:
         conn: An open SQLite connection.
 
     Returns:
-        match_id for every row in `match`, ordered by date. Empty if no
+        match_id for every row in `match`, ordered by date, then id. Empty if no
         match has been finalized yet.
     """
-    rows = conn.execute("SELECT match_id FROM match ORDER BY date").fetchall()
+    rows = conn.execute("SELECT match_id FROM match ORDER BY date, match_id").fetchall()
     return [row[0] for row in rows]
 
 
@@ -611,7 +611,8 @@ def career_stats_from_matches(stats: list[MatchStats]) -> CareerStats:
     total = len(stats)
     wins = sum(1 for m in stats if m.result == "W")
 
-    by_date = sorted(stats, key=lambda m: m.date)
+    # Same-day matches: the one loaded later (higher id) is the later one.
+    by_date = sorted(stats, key=lambda m: (m.date, m.match_id))
     current_streak_result = by_date[-1].result
     current_streak_count = 0
     for m in reversed(by_date):
@@ -621,7 +622,11 @@ def career_stats_from_matches(stats: list[MatchStats]) -> CareerStats:
 
     rated = [m for m in stats if m.point_outcomes.points_won_pct is not None]
     best = max(rated, key=lambda m: m.point_outcomes.points_won_pct) if rated else None
-    most_aces = max(stats, key=lambda m: m.serving.aces)
+    # Latest first, so a tie names the most recent match; no ace at all
+    # is no highlight (a "most aces: 0" would single out a match for nothing).
+    most_aces = max(reversed(by_date), key=lambda m: m.serving.aces)
+    if most_aces.serving.aces == 0:
+        most_aces = None
 
     return CareerStats(
         total_matches=total,
@@ -653,7 +658,9 @@ def career_stats_from_matches(stats: list[MatchStats]) -> CareerStats:
             opponent=most_aces.opponent,
             value=most_aces.serving.aces,
             label="Most aces",
-        ),
+        )
+        if most_aces is not None
+        else None,
     )
 
 

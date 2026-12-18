@@ -151,6 +151,26 @@ def _already_loaded(
     return any(row[0] not in claimed_elsewhere for row in cursor.fetchall())
 
 
+def is_loaded(
+    connection: sqlite3.Connection, record: MatchRecord, claimed_elsewhere: frozenset[int]
+) -> bool:
+    """Whether finalize_and_load would refuse this record as already loaded.
+
+    The same rule, for callers that only ask (the staged-match list), so a
+    file finalized before loaded_match_id existed is not offered for a
+    review whose Finalize would then be refused.
+
+    Args:
+        connection: An open connection to the database.
+        record: The staged match.
+        claimed_elsewhere: match_ids other staged files say they became.
+
+    Returns:
+        True if the match is already in the database.
+    """
+    return _already_loaded(connection.cursor(), record, claimed_elsewhere)
+
+
 def finalize_and_load(
     connection: sqlite3.Connection,
     record: MatchRecord,
