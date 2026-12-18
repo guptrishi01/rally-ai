@@ -15,7 +15,6 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
-from webapp.practice_review import SKELETON_SCRIPT, SkeletonJobs, register_practice_review_routes
 
 from outputs import practice_review as pr
 from tests.outputs.practice_fixtures import PROCESSED, FakePose, FrameSource
@@ -23,6 +22,7 @@ from tests.outputs.practice_fixtures import build_session as fixture_session
 from webapp import companion
 from webapp.app import create_app
 from webapp.practice import PracticeJobs
+from webapp.practice_review import SKELETON_SCRIPT, SkeletonJobs, register_practice_review_routes
 
 _LAN = {"REMOTE_ADDR": "192.168.1.50"}
 SID = "2026-12-18_wall_0123abcd"

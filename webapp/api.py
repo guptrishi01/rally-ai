@@ -92,6 +92,7 @@ from .practice import (
 )
 from .practice_api import PracticeRoutes, media_root
 from .practice_notes import register_practice_note_routes
+from .practice_review import register_practice_review_routes
 from .submissions import (
     InsufficientSpace,
     IntegrityMismatch,
@@ -613,6 +614,7 @@ def create_api_blueprint(
     tracking_jobs.other_work = practice_jobs.busy
     practice_routes = PracticeRoutes(practice_jobs, submissions)
     practice_routes.register(api)
+    register_practice_review_routes(api, practice_jobs, tracking_jobs)
 
     def _connection():
         return get_connection(import_config.db_path, import_config.schema_path)
