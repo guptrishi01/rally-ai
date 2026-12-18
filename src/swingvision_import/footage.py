@@ -1729,7 +1729,9 @@ def estimate_cost(points: int, config: FootageConfig, aspect: float = 16 / 9) ->
     Assumes the most frames a point can get (serve + previous shot +
     finish) and, with corroboration on, that every point needs its second
     reading; single-shot points use fewer frames and a confident or
-    unreadable first reading takes no second, so this errs high.
+    unreadable first reading takes no second, so this errs high. For a
+    rallies-only video (`source == "condensed_rallies"`) it assumes one
+    retrieval call plus one judgement per point instead.
 
     Args:
         points: How many points would be checked.
@@ -1747,7 +1749,15 @@ def estimate_cost(points: int, config: FootageConfig, aspect: float = 16 / 9) ->
         path_height = math.ceil(config.ball_path_width / aspect / 2) * 2
         input_per_point += frame_tokens(config.ball_path_width, path_height) + 260
     output_per_point = config.estimated_output_tokens
-    if config.ball_path and config.corroborate:
+    if config.source == "condensed_rallies":
+        # A rallies-only video: one retrieval call to find the rally, then
+        # one judgement (no second reading on this path). Worst case again:
+        # every rally is found, so every point pays for both calls.
+        input_per_point += (
+            config.retrieval_frames * per_frame + config.retrieval_frames * 12 + 900
+        )
+        output_per_point *= 2
+    elif config.ball_path and config.corroborate:
         # Worst case: every point gets the second, stills-only reading.
         input_per_point += frames * per_frame + frames * 12 + 1100
         output_per_point *= 2

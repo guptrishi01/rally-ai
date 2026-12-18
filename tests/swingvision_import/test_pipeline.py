@@ -1832,6 +1832,43 @@ def test_two_medium_readings_that_match_the_sheet_clear_the_flag(
             assert point.footage_check["second_reading"]["reasoning"] == "stills only"
 
 
+def test_both_readings_are_stored_with_their_winner_and_evidence(
+    timed_xlsx, import_config, tmp_path, monkeypatch
+):
+    """The review modal shows each reading side by side: what it said about
+    the winner in its own words ("unclear" is not a loss) and which images
+    it was given."""
+    pipeline = SwingVisionImportPipeline(import_config)
+    json_path = _stage_timed(pipeline, timed_xlsx)
+    script = [{"confidence": "medium"}, {"confidence": "medium", "winner": "unclear"}]
+
+    _two_readings(pipeline, json_path, tmp_path, monkeypatch, script)
+
+    for set_record in load_pending(json_path).sets:
+        for point in set_record.points:
+            check = point.footage_check
+            assert check["evidence"] == "stills_and_ball_path"
+            assert check["winner"] in ("tracked", "opponent")
+            assert check["second_reading"]["evidence"] == "stills"
+            assert check["second_reading"]["winner"] == "unclear"
+            assert check["second_reading"]["point_won"] is False
+
+
+def test_a_single_reading_records_no_evidence_label(
+    timed_xlsx, import_config, tmp_path, monkeypatch
+):
+    pipeline = SwingVisionImportPipeline(import_config)
+    json_path = _stage_timed(pipeline, timed_xlsx)
+
+    _two_readings(pipeline, json_path, tmp_path, monkeypatch, [{"confidence": "high"}])
+
+    for set_record in load_pending(json_path).sets:
+        for point in set_record.points:
+            assert "second_reading" not in point.footage_check
+            assert "evidence" not in point.footage_check
+            assert point.footage_check["winner"] in ("tracked", "opponent")
+
+
 def test_the_second_reading_is_judged_without_the_ball_path(
     timed_xlsx, import_config, tmp_path, monkeypatch
 ):

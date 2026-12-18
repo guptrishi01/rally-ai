@@ -13,6 +13,7 @@ any needs_review=True point, exactly as before.
 
 from __future__ import annotations
 
+import copy
 import hashlib
 import json
 import logging
@@ -2538,17 +2539,22 @@ def create_api_blueprint(
     # export and probe every video. Process-local on purpose: a lost cache
     # costs one re-parse, never a wrong answer, because the key holds
     # everything the answer is computed from.
-    alignment_cache: dict[tuple, str | None] = {}
+    alignment_cache: dict[tuple, object] = {}
     alignment_guard = threading.Lock()
     alignment_cache_limit = 64
 
     def _file_stamp(path) -> tuple:
-        """(path, mtime in ns, size) - or (path, None, None) when unreadable."""
+        """(path, mtime in ns, size, file id) - or (path, None, None, None).
+
+        The file id changes when a file is replaced (an atomic save writes
+        a new file and renames it over the old), so a replacement is seen
+        even within one mtime tick.
+        """
         try:
             info = Path(path).stat()
         except OSError:
-            return (str(path), None, None)
-        return (str(path), info.st_mtime_ns, info.st_size)
+            return (str(path), None, None, None)
+        return (str(path), info.st_mtime_ns, info.st_size, info.st_ino)
 
     def _alignment_key(purpose: str, record, videos: list[Path], exe: str) -> tuple:
         """Everything an alignment answer depends on, as a hashable key.
@@ -2579,17 +2585,19 @@ def create_api_blueprint(
             shots = ("files", tuple(_file_stamp(name) for name in source_names(record)))
         return (purpose, exe, shots, tuple(_file_stamp(video) for video in videos))
 
-    def _cached_alignment(purpose: str, record, videos: list[Path], compute) -> str | None:
+    def _cached_alignment(purpose: str, record, videos: list[Path], compute):
         """An alignment answer, computed once per unchanged inputs.
 
         Args:
             purpose: See `_alignment_key`.
             record: The staged match record.
             videos: Its videos, in part order.
-            compute: `compute(exe) -> reason or None`, run on a miss.
+            compute: `compute(exe) -> answer`, run on a miss. The games step
+                answers with a reason or None; the points check with
+                `(reason, rallies_only)`.
 
         Returns:
-            Why the footage cannot be used, or None when it lines up.
+            Whatever `compute` answered for these inputs.
 
         Raises:
             footage.FootageError: When no ffmpeg is found (not cached: one
@@ -2607,47 +2615,73 @@ def create_api_blueprint(
             alignment_cache[key] = reason
         return reason
 
-    def _footage_status(record, json_path: Path) -> dict:
+    def _estimate(status: dict, remaining: int, config) -> dict:
+        """The cost and time of checking `remaining` points under `config`.
+
+        Args:
+            status: The status so far (for its backend).
+            remaining: Points the run would check.
+            config: The run's footage settings.
+
+        Returns:
+            `{"estimate_usd", "list_price_usd", "estimate_minutes"}`.
+        """
+        list_price = footage.estimate_cost(remaining, config).usd
+        # A rallies-only check makes two calls a point (find, then judge).
+        calls = 2 if config.source == "condensed_rallies" else 1
+        if status["backend"] == "claude-code":
+            # Drawn from the signed-in subscription: no per-token bill, and
+            # measured at about two minutes a reading.
+            return {
+                "estimate_usd": 0.0,
+                "list_price_usd": list_price,
+                "estimate_minutes": round(remaining * calls * _CLI_MINUTES_PER_POINT),
+            }
+        return {
+            "estimate_usd": list_price,
+            "list_price_usd": list_price,
+            "estimate_minutes": round(remaining * calls * _API_MINUTES_PER_POINT, 1),
+        }
+
+    def _footage_readiness(record, json_path: Path) -> tuple[dict, list[tuple] | None]:
         """Describes whether this match can be checked against footage.
 
         Everything here is read-only and cheap (a duration probe per file),
         so the review UI can show the true state - including *why* it can't
         run - before anyone spends anything.
 
+        When the video is too short to hold the export's shot times - the
+        rallies-only (condensed) export - the full-length check is refused
+        as before, and `condensed` offers the other path: finding each
+        rally by its shots first, never seeking by the sheet's times. That
+        is offered, never chosen: the reviewer starts it by name.
+
         Args:
             record: The staged match record.
             json_path: Its pending JSON path.
 
         Returns:
-            A dict for the review UI.
+            (the status for the review UI, the stamps of every file besides
+            the staged JSON that it was worked out from - or None when it
+            must not be cached: no video yet, or no ffmpeg).
         """
+        set_aside = games_review.not_played_points(record)
+        points = [point for set_record in record.sets for point in set_record.points]
         eligible = sum(
             1
-            for set_record in record.sets
-            for point in set_record.points
+            for point in points
             if point.needs_review
             and point.source_point_number is not None
-            and point.source_point_number not in games_review.not_played_points(record)
+            and point.source_point_number not in set_aside
         )
-        already = sum(
-            1
-            for set_record in record.sets
-            for point in set_record.points
-            if point.footage_check is not None
-        )
+        already = sum(1 for point in points if point.footage_check is not None)
         # The denominator the review UI banner shows alongside every other
         # number. Counted off the record so the caller never has to re-derive
         # it and risk disagreeing with what the pipeline reports.
-        points_played = sum(
-            1
-            for set_record in record.sets
-            for point in set_record.points
-            if point.source_point_number is not None
-        )
+        points_played = sum(1 for point in points if point.source_point_number is not None)
         not_in_footage = sum(
             1
-            for set_record in record.sets
-            for point in set_record.points
+            for point in points
             if point.footage_check is not None
             and point.footage_check.get("verdict") == "not_in_footage"
         )
@@ -2668,13 +2702,25 @@ def create_api_blueprint(
             "estimate_minutes": None,
             "backend": _backend_or_none(),
             "model": footage.FootageConfig().model,
+            # Set only when the video is a rallies-only one: the other path,
+            # offered for the reviewer to start by name.
+            "condensed": None,
         }
         videos, reason = _match_videos(record)
         if reason:
             status["reason"] = reason
-            return status
+            return status, None
+        # Stamped before anything is read, so a change made while this runs
+        # is seen by the next poll rather than hidden under this answer.
+        stamps = [_file_stamp(video) for video in videos]
+        stamps.append(_file_stamp(webapp_config.media_dir / _media_folder(record)))
+        if not (record.tracking and record.tracking.get("shots") is not None):
+            if record.source_archive:
+                stamps.append(_file_stamp(record.source_archive))
+            else:
+                stamps.extend(_file_stamp(name) for name in source_names(record))
 
-        def points_alignment(exe: str) -> str | None:
+        def points_alignment(exe: str) -> tuple[str | None, bool]:
             try:
                 durations = [footage.probe_duration(video, exe) for video in videos]
                 shots_by_point = pipeline.shots_by_point(record) or {}
@@ -2690,45 +2736,116 @@ def create_api_blueprint(
                     return (
                         "This export has no per-shot video timestamps, so points can't be "
                         "located in the footage."
-                    )
+                    ), False
                 footage.check_alignment(latest, durations)
-            except footage.FootageError as exc:  # FootageAlignmentError included
-                return str(exc)
-            return None
+            except footage.FootageAlignmentError as exc:
+                # Every part has its video, which is only too short for the
+                # sheet's times: a rallies-only video, which can still be
+                # searched rally by rally.
+                return str(exc), all(part < len(durations) for part in latest)
+            except footage.FootageError as exc:
+                return str(exc), False
+            return None, False
 
         try:
-            reason = _cached_alignment("points", record, videos, points_alignment)
+            reason, rallies_only = _cached_alignment("points", record, videos, points_alignment)
         except footage.FootageError as exc:
-            reason = str(exc)
+            status["reason"] = str(exc)
+            return status, None  # no ffmpeg: may be installed meanwhile
+        remaining = max(0, eligible - already)
         if reason is not None:
             status["reason"] = reason
-            return status
+            # A tracked match's times are the video's own: a refusal there
+            # is never a rallies-only cut, so nothing else is offered.
+            if rallies_only and not record.tracking:
+                status["condensed"] = {
+                    "available": remaining > 0,
+                    **_estimate(
+                        status, remaining, footage.FootageConfig(source="condensed_rallies")
+                    ),
+                }
+            return status, stamps
 
-        remaining = max(0, eligible - already)
         status["available"] = remaining > 0
-        list_price = footage.estimate_cost(remaining, footage.FootageConfig()).usd
-        status["list_price_usd"] = list_price
-        if status["backend"] == "claude-code":
-            # Drawn from the signed-in subscription: no per-token bill, and
-            # measured at about two minutes a reading.
-            status["estimate_usd"] = 0.0
-            status["estimate_minutes"] = round(remaining * _CLI_MINUTES_PER_POINT)
-        else:
-            status["estimate_usd"] = list_price
-            status["estimate_minutes"] = round(remaining * _API_MINUTES_PER_POINT, 1)
+        status.update(_estimate(status, remaining, footage.FootageConfig()))
         if remaining == 0:
             status["reason"] = "Every eligible point has already been checked against footage."
-        return status
+        return status, stamps
+
+    def _footage_status(record, json_path: Path) -> dict:
+        """The footage status for a staged match, uncached.
+
+        Args:
+            record: The staged match record.
+            json_path: Its pending JSON path.
+
+        Returns:
+            A dict for the review UI (see `_footage_readiness`).
+        """
+        return _footage_readiness(record, json_path)[0]
+
+    # The footage status per staged file. The review modal polls it every
+    # 2 s while a check runs; a poll whose staged JSON, videos, media folder
+    # and exports are all unchanged reads none of them - not even the JSON -
+    # and only the job's progress is fresh. Any review write rewrites the
+    # JSON (an atomic replace: new mtime and file id), so it is never
+    # served stale. Process-local and small, like the alignment cache.
+    status_cache: dict[str, tuple] = {}
+    status_guard = threading.Lock()
+    status_cache_limit = 32
+
+    def _cached_footage_status(json_path: Path, backend: str | None) -> dict | None:
+        """The cached status for a staged file, if nothing it rests on changed.
+
+        Args:
+            json_path: The staged JSON.
+            backend: The footage backend now in force (its estimates differ).
+
+        Returns:
+            A copy of the cached status, or None on a miss.
+        """
+        with status_guard:
+            entry = status_cache.get(str(json_path))
+        if entry is None:
+            return None
+        cached_backend, stamps, status = entry
+        if cached_backend != backend:
+            return None
+        if any(_file_stamp(stamp[0]) != stamp for stamp in stamps):
+            return None
+        return copy.deepcopy(status)
+
+    def _remember_footage_status(
+        json_path: Path, backend: str | None, stamps: list[tuple], status: dict
+    ) -> None:
+        """Caches a computed status under the stamps it was worked out from.
+
+        Args:
+            json_path: The staged JSON.
+            backend: The footage backend it was estimated for.
+            stamps: `_file_stamp`s of the JSON and every other input.
+            status: The status, without its job.
+        """
+        with status_guard:
+            if len(status_cache) >= status_cache_limit:
+                status_cache.clear()
+            status_cache[str(json_path)] = (backend, stamps, copy.deepcopy(status))
 
     @api.get("/pending/<path:json_filename>/footage")
     def footage_status(json_filename: str):
         json_path = _resolve_pending_path(json_filename)
         if json_path is None:
             return jsonify({"error": "Pending match not found."}), 404
-        record, failure = _load(json_path)
-        if failure:
-            return failure
-        status = _footage_status(record, json_path)
+        backend = _backend_or_none()
+        status = _cached_footage_status(json_path, backend)
+        if status is None:
+            json_stamp = _file_stamp(json_path)
+            record, failure = _load(json_path)
+            if failure:
+                return failure
+            status, stamps = _footage_readiness(record, json_path)
+            if stamps is not None:
+                _remember_footage_status(json_path, backend, [json_stamp, *stamps], status)
         status["job"] = _footage_jobs.snapshot(json_path.name)
         return jsonify(status)
 
@@ -2753,6 +2870,20 @@ def create_api_blueprint(
             config = footage.FootageConfig(**_footage_overrides(body))
         except ValueError as exc:
             return jsonify({"error": str(exc)}), 400
+        if config.source == "condensed_rallies" and _footage_status(record, json_path)[
+            "condensed"
+        ] is None:
+            # Searching rally by rally only makes sense in a rallies-only
+            # video. A full recording is checked by its times; anything
+            # else (no ffmpeg, no timestamps, a tracked match) says why
+            # through the status, not by running the wrong check.
+            return jsonify(
+                {
+                    "error": "This video is not a rallies-only cut of the recording, so it "
+                    "is not searched rally by rally. Start the check without choosing "
+                    "the rallies-only path."
+                }
+            ), 400
         # The signed-in Claude Code subscription by default, so no API
         # credit is spent; RALLY_AI_FOOTAGE_BACKEND=api opts back into the
         # per-token API path.

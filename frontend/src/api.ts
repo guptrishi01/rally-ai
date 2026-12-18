@@ -174,10 +174,13 @@ export const api = {
   footageStatus: (jsonFilename: string) =>
     request<FootageStatus>(`/api/pending/${encodeURIComponent(jsonFilename)}/footage`),
 
-  startFootageCheck: (jsonFilename: string) =>
-    request<FootageJob>(`/api/pending/${encodeURIComponent(jsonFilename)}/footage`, {
-      method: 'POST',
-    }),
+  /** With no source, the full-length check exactly as before; the
+   *  rallies-only path is only ever started by naming it. */
+  startFootageCheck: (jsonFilename: string, source?: 'condensed_rallies') =>
+    request<FootageJob>(
+      `/api/pending/${encodeURIComponent(jsonFilename)}/footage`,
+      source ? json({ source }) : { method: 'POST' },
+    ),
 
   confirmPoint: (jsonFilename: string, point: ConfirmPointInput) =>
     request<{ flags_remaining: number; games_remaining?: number }>(

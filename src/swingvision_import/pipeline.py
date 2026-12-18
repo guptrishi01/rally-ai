@@ -1132,17 +1132,26 @@ class SwingVisionImportPipeline:
             "verdict": outcome,
             "point_end_type": verdict.point_end_type,
             "point_won": verdict.winner == "tracked",
+            # The reading's own word, so "unclear" is not shown as a loss
+            # (point_won above is False for it, kept for older readers).
+            "winner": verdict.winner,
             "confidence": verdict.confidence,
             "reasoning": verdict.reasoning,
             "at_net": verdict.tracked_at_net,
             "server_seen": verdict.server_seen,
         }
         if second is not None:
+            # A second reading is only taken when the first saw a ball-path
+            # image to leave out (see check_full), so the evidence each
+            # used is known exactly and shown to the reviewer.
+            point.footage_check["evidence"] = "stills_and_ball_path"
             point.footage_check["second_reading"] = {
                 "point_end_type": second.point_end_type,
                 "point_won": second.winner == "tracked",
+                "winner": second.winner,
                 "confidence": second.confidence,
                 "reasoning": second.reasoning,
+                "evidence": "stills",
             }
         if outcome == "agrees":
             # Nothing is overwritten: the footage agreed with what is
