@@ -1057,3 +1057,35 @@ export interface PointReplay {
     statement: string
   }
 }
+
+/** One game a match's stats can be narrowed to (`GET /api/matches/<id>/scopes`). */
+export interface GameScope {
+  game_number: number
+  is_tiebreak: boolean
+  is_serving: boolean
+  points: number
+}
+
+/** One set of a match, with its games. */
+export interface SetScope {
+  set_id: number
+  set_number: number
+  games_won: number
+  games_lost: number
+  games: GameScope[]
+}
+
+/** A match's stats at match, set or game scope (`GET /api/matches/<id>?set=&game=`). */
+export interface ScopedMatchStats extends MatchStats {
+  scope: { set_number: number | null; game_number: number | null }
+}
+
+/** A note on a hitting session that was not recorded: no match, no stats. */
+export interface PracticeNote {
+  practice_note_id: number
+  date: string
+  notes: string
+  duration_minutes: number | null
+  created_at: string | null
+  updated_at: string | null
+}

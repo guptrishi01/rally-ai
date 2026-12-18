@@ -7,6 +7,7 @@ import Skeleton from '../components/Skeleton'
 import StickyNote from '../components/StickyNote'
 import Reveal from '../components/Reveal'
 import Magnetic from '../components/Magnetic'
+import PracticeNotes from '../components/PracticeNotes'
 
 /** One journal prompt: a labelled textarea with a live character count, so
  *  the three of them read as one entry with three parts. */
@@ -125,12 +126,17 @@ export default function Journal({ initialMatchId, onMatchIdConsumed }: JournalPr
 
   if (matches.length === 0) {
     return (
-      <div className="border-y border-[var(--color-line)] py-14 text-center">
-        <p className="h2">No matches to write about yet.</p>
-        <p className="lede mx-auto mt-4 text-center">
-          Load one on the Overview tab and it will show up here as a card.
-        </p>
-      </div>
+      <>
+        <div className="border-y border-[var(--color-line)] py-14 text-center">
+          <p className="h2">No matches to write about yet.</p>
+          <p className="lede mx-auto mt-4 text-center">
+            Load one on the Overview tab and it will show up here as a card.
+          </p>
+        </div>
+        <div className="mt-16">
+          <PracticeNotes />
+        </div>
+      </>
     )
   }
 
@@ -282,6 +288,11 @@ export default function Journal({ initialMatchId, onMatchIdConsumed }: JournalPr
           </motion.div>
         </AnimatePresence>
       )}
+
+      {/* Separate from the match cards above: sessions with no match row. */}
+      <div className="mt-6 lg:col-span-2">
+        <PracticeNotes />
+      </div>
     </div>
   )
 }

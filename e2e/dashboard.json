@@ -533,6 +533,75 @@
       }
     },
     {
+      "name": "journal-practice-note",
+      "goto": "/",
+      "settle": 800,
+      "actions": [
+        {
+          "click": "header nav button:nth-child(2)"
+        },
+        {
+          "wait_for": "[data-testid='practice-notes-section']"
+        },
+        {
+          "fill": [
+            "[data-testid='practice-duration']",
+            "45"
+          ]
+        },
+        {
+          "fill": [
+            "[data-testid='practice-notes']",
+            "Wall session: forty crosscourt backhands, then serves."
+          ]
+        },
+        {
+          "click": "[data-testid='practice-add']"
+        },
+        {
+          "wait_for": "[data-testid='practice-note']"
+        },
+        {
+          "expect_text": "Wall session: forty crosscourt backhands, then serves."
+        },
+        {
+          "click": "[data-testid='practice-note'] button:has-text('Edit')"
+        },
+        {
+          "fill": [
+            "[data-testid='practice-edit-notes']",
+            "Wall session, edited: serves only."
+          ]
+        },
+        {
+          "click": "[data-testid='practice-save']"
+        },
+        {
+          "expect_text": "Wall session, edited: serves only."
+        }
+      ],
+      "assert": {
+        "selector_present": [
+          "[data-testid='practice-notes-section']",
+          "[data-testid='practice-note']"
+        ],
+        "selector_absent": [
+          "[data-testid='practice-error']"
+        ],
+        "text_present": [
+          "Practice notes",
+          "no match is created, and no stats, streaks or charts come from them",
+          "Wall session, edited: serves only."
+        ],
+        "text_absent": [
+          "undefined",
+          "NaN",
+          "[object Object]"
+        ],
+        "no_horizontal_scroll": true
+      }
+    },
+    {
       "name": "statistics",
       "goto": "/",
       "settle": 800,
@@ -561,6 +630,62 @@
           "[data-testid='point-replay']",
           "[data-testid='toggle-point-replay']"
         ]
+      }
+    },
+    {
+      "name": "statistics-game-picker",
+      "goto": "/",
+      "settle": 800,
+      "actions": [
+        {
+          "click": "header nav button:nth-child(3)"
+        },
+        {
+          "wait_for": "[data-testid='scope-set']"
+        },
+        {
+          "expect_text": "Whole match"
+        },
+        {
+          "select": [
+            "[data-testid='scope-set']",
+            "1"
+          ]
+        },
+        {
+          "expect_text": "in games)"
+        },
+        {
+          "select": [
+            "[data-testid='scope-game']",
+            "1"
+          ]
+        },
+        {
+          "expect_text": "Set 1, game 1 ("
+        },
+        {
+          "wait": 900
+        }
+      ],
+      "assert": {
+        "selector_present": [
+          "[data-testid='stats-scope']",
+          "[data-testid='scope-statement']",
+          "[data-testid='placement-section']"
+        ],
+        "text_present": [
+          "Set 1, game 1 (",
+          "Always the whole match, whatever set or game is picked above."
+        ],
+        "text_absent": [
+          "undefined",
+          "NaN",
+          "[object Object]",
+          "not in that set",
+          "give the set"
+        ],
+        "no_horizontal_scroll": true
       }
     },
     {

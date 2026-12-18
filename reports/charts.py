@@ -311,6 +311,157 @@ def line_chart(chart_id: str, title: str, points: list[LinePoint]) -> str:
     return _svg_open(chart_id, width, height) + body + _svg_close(chart_id)
 
 
+@dataclass(frozen=True)
+class LineSeries:
+    """One series of a multi_line_chart.
+
+    Attributes:
+        name: The series' name, shown in the legend and the hover label.
+        values: One value per x label, in the same order; None where the
+            series has no data (drawn as a gap, never as 0).
+    """
+
+    name: str
+    values: list[float | None]
+
+
+# The categorical slots palette.py defines, in seat order, and each slot's
+# second cue (marker shape and dash), so colour is never the only one.
+_SERIES_SLOTS = (
+    ("var(--categorical-1)", "circle", ""),
+    ("var(--categorical-2)", "square", ' stroke-dasharray="6 4"'),
+)
+
+
+def _marker(shape: str, x: float, y: float, color: str) -> str:
+    if shape == "circle":
+        return (
+            f'<circle cx="{x:.1f}" cy="{y:.1f}" r="4" fill="{color}" '
+            'stroke="var(--surface)" stroke-width="2" />'
+        )
+    return (
+        f'<rect x="{x - 4:.1f}" y="{y - 4:.1f}" width="8" height="8" fill="{color}" '
+        'stroke="var(--surface)" stroke-width="2" />'
+    )
+
+
+def multi_line_chart(
+    chart_id: str,
+    title: str,
+    x_labels: list[str],
+    series: list[LineSeries],
+    *,
+    value_suffix: str = "",
+) -> str:
+    """Line chart of up to two series on a shared x axis (e.g. hold% and return%).
+
+    Each series takes the next categorical slot from palette.py and its own
+    marker shape and dash, and is named in a legend, so colour is never the
+    only cue. A None value breaks the line: the points on either side are
+    not joined, and a lone point between gaps is still drawn as a marker.
+    Hover is per point, as in `line_chart`, labelled with the series and
+    the x label.
+
+    Args:
+        chart_id: Unique DOM id for this chart instance on its page.
+        title: Chart title.
+        x_labels: The shared x axis, oldest first.
+        series: One or two series, each with one value per x label.
+        value_suffix: Appended to each value in the hover and axis labels
+            (e.g. "%").
+
+    Returns:
+        A self-contained HTML fragment.
+
+    Raises:
+        ValueError: If there are more series than palette slots, or a
+            series' values do not line up with x_labels.
+    """
+    if len(series) > len(_SERIES_SLOTS):
+        raise ValueError(f"At most {len(_SERIES_SLOTS)} series: the palette has no more slots.")
+    for one in series:
+        if len(one.values) != len(x_labels):
+            raise ValueError(f"Series {one.name!r} has {len(one.values)} values for "
+                             f"{len(x_labels)} x labels.")
+
+    width, height = _WIDTH, 232
+    plot_left, plot_right = 48, width - 16
+    plot_top, plot_bottom = 56, height - 32
+    plot_width = plot_right - plot_left
+    plot_height = plot_bottom - plot_top
+
+    known = [v for one in series for v in one.values if v is not None] or [0.0]
+    min_value, max_value = min(known), max(known)
+    if max_value == min_value:
+        max_value = min_value + 1
+
+    def x_at(i: int) -> float:
+        if len(x_labels) <= 1:
+            return plot_left + plot_width / 2
+        return plot_left + (i / (len(x_labels) - 1)) * plot_width
+
+    def y_at(value: float) -> float:
+        return plot_bottom - ((value - min_value) / (max_value - min_value)) * plot_height
+
+    parts = [_title(title)]
+    legend = ['<g transform="translate(0,40)">']
+    for index, (one, (color, shape, dash)) in enumerate(zip(series, _SERIES_SLOTS)):
+        x = index * 180
+        legend.append(
+            f'<line x1="{x}" x2="{x + 22}" y1="-4" y2="-4" stroke="{color}" '
+            f'stroke-width="2"{dash} />'
+            + _marker(shape, x + 11, -4, color)
+            + f'<text x="{x + 28}" y="0" fill="var(--ink-secondary)" '
+            f'font-size="12">{html.escape(one.name)}</text>'
+        )
+    legend.append("</g>")
+    parts.append("".join(legend))
+
+    for value, y in ((max_value, plot_top), (min_value, plot_bottom)):
+        parts.append(
+            f'<line x1="{plot_left}" x2="{plot_right}" y1="{y}" y2="{y}" '
+            'stroke="var(--gridline)" stroke-width="1" />'
+            f'<text x="{plot_left - 6}" y="{y + 4}" text-anchor="end" '
+            f'fill="var(--ink-muted)" font-size="11">{value:g}{html.escape(value_suffix)}</text>'
+        )
+    for i, label in enumerate(x_labels):
+        if i in (0, len(x_labels) - 1):
+            anchor = "start" if i == 0 and len(x_labels) > 1 else "end" if i else "middle"
+            parts.append(
+                f'<text x="{x_at(i):.1f}" y="{plot_bottom + 18}" text-anchor="{anchor}" '
+                f'fill="var(--ink-muted)" font-size="11">{html.escape(label)}</text>'
+            )
+
+    for one, (color, shape, dash) in zip(series, _SERIES_SLOTS):
+        runs: list[list[tuple[float, float]]] = [[]]
+        for i, value in enumerate(one.values):
+            if value is None:
+                runs.append([])
+            else:
+                runs[-1].append((x_at(i), y_at(value)))
+        for run in runs:
+            if len(run) > 1:
+                parts.append(
+                    '<polyline points="'
+                    + " ".join(f"{x:.1f},{y:.1f}" for x, y in run)
+                    + f'" fill="none" stroke="{color}" stroke-width="2"{dash} '
+                    'stroke-linejoin="round" stroke-linecap="round" />'
+                )
+        safe_name = html.escape(one.name)
+        for i, value in enumerate(one.values):
+            if value is None:
+                continue
+            x, y = x_at(i), y_at(value)
+            parts.append(
+                _marker(shape, x, y, color)
+                + f'<circle cx="{x:.1f}" cy="{y:.1f}" r="12" fill="transparent" tabindex="0" '
+                f'data-label="{safe_name} — {html.escape(x_labels[i])}" '
+                f'data-value="{value:g}{html.escape(value_suffix)}" />'
+            )
+
+    return _svg_open(chart_id, width, height) + "".join(parts) + _svg_close(chart_id)
+
+
 def stat_tile(label: str, value: str) -> str:
     """A single stat tile: label + value, no chart.
 

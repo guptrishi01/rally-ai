@@ -87,3 +87,22 @@ All stats can be computed at three levels:
 - **Match level** — aggregated across all sets
 - **Set level** — filtered to a specific set
 - **Game level** — filtered to a specific game within a set
+
+Every level runs the same calculation over fewer points
+(`stats.queries.match_stats(conn, match_id, set_id=None, game_number=None)`), so the rules above
+hold at each one. A game is numbered within its set, so a game scope always names its set, and a
+set or game the match does not have is refused (`ScopeError`), never answered with empty figures.
+At game level:
+
+- A service game gives SGT 1 and SGW 1 or 0 if it finished by the rules or was decided in review;
+  otherwise SGT 0 and the game is counted as incomplete. SH% is then 100, 0 or undefined; RW% is
+  undefined in a service game, and SH% in a return game.
+- A tiebreak game counts its serves, points and outcomes, but is never a hold, a break, a break
+  point or a deuce point - exactly as it is excluded from the match and set figures.
+- Every count adds up: the sum over a set's games of any count (FSI, ACE, SGT, BPT, DPP, W, ...)
+  equals the set's count, and the sum over sets equals the match's. Percentages are recomputed from
+  those counts at each level, never averaged.
+
+The dashboard's Statistics tab picks the scope with a set and game picker, through
+`GET /api/matches/<id>?set=<n>&game=<m>` (400 for a scope the match does not have) and
+`GET /api/matches/<id>/scopes` (the sets and games to choose from).

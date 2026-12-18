@@ -275,3 +275,40 @@ class CareerStats:
     avg_points_won_pct: float | None
     best_match_by_points_won_pct: CareerHighlight | None
     most_aces_in_a_match: CareerHighlight | None
+
+
+@dataclass(frozen=True)
+class GameScope:
+    """One game a stats scope can be narrowed to.
+
+    Attributes:
+        game_number: 1-based game number within its set.
+        is_tiebreak: Whether the game is a tiebreak (excluded from hold,
+            break and deuce counts).
+        is_serving: Whether the tracked player served the game's first point.
+        points: How many points the game has in the database.
+    """
+
+    game_number: int
+    is_tiebreak: bool
+    is_serving: bool
+    points: int
+
+
+@dataclass(frozen=True)
+class SetScope:
+    """One set of a match, with the games its stats can be narrowed to.
+
+    Attributes:
+        set_id: The set's database id.
+        set_number: 1-based set number within the match.
+        games_won: The set row's games won by the tracked player.
+        games_lost: The set row's games lost.
+        games: The set's games in order; a set with no points has none.
+    """
+
+    set_id: int
+    set_number: int
+    games_won: int
+    games_lost: int
+    games: list[GameScope]

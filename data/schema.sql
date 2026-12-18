@@ -93,6 +93,23 @@ CREATE TABLE point (
 );
 
 -- ============================================
+-- PRACTICE NOTE TABLE
+-- Free-text notes for hitting sessions that were
+-- not recorded. Deliberately unlinked: no match,
+-- set or point rows, no stats, no streak credit.
+-- Created in place for older databases by
+-- webapp/practice_notes.py (keep the two equal).
+-- ============================================
+CREATE TABLE practice_note (
+    practice_note_id INTEGER PRIMARY KEY AUTOINCREMENT,
+    date             DATE NOT NULL,
+    notes            TEXT NOT NULL,
+    duration_minutes INTEGER CHECK (duration_minutes IS NULL OR duration_minutes > 0),
+    created_at       TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+    updated_at       TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+);
+
+-- ============================================
 -- INDEXES
 -- Optimizes common query patterns
 -- ============================================

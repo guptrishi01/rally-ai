@@ -39,10 +39,13 @@ from shot_map.landscape import (
 )
 from shot_map.placement import match_placement
 from stats.queries import (
+    ScopeError,
     all_match_ids,
     all_match_stats,
     career_stats_from_matches,
+    match_scopes,
     match_stats,
+    resolve_scope,
     update_journal_fields,
 )
 from swingvision_import import corrections, footage, games_review
@@ -80,6 +83,7 @@ from .match_video import NO_VIDEO_UPLOADED, VIDEO_TYPES, tracked_video
 from .match_video import media_folder as _media_folder
 from .output_routes import register_output_routes
 from .pairing import PairingLocked, PairingStore
+from .practice_notes import register_practice_note_routes
 from .submissions import (
     InsufficientSpace,
     IntegrityMismatch,
@@ -646,15 +650,51 @@ def create_api_blueprint(
 
     @api.get("/matches/<int:match_id>")
     def match_detail(match_id: int):
+        """One match's stats: the whole match, one set (`?set=N`) or one game
+        of a set (`?set=N&game=M`). A scope the match does not have is 400."""
+        scope_args = {}
+        for name in ("set", "game"):
+            raw = request.args.get(name)
+            if raw is None or raw == "":
+                scope_args[name] = None
+                continue
+            if not (raw.isascii() and raw.isdigit()) or int(raw) < 1:
+                return jsonify({"error": f"{name} must be a positive whole number."}), 400
+            scope_args[name] = int(raw)
         connection = _connection()
         try:
             try:
-                stats = match_stats(connection, match_id)
+                set_id = resolve_scope(
+                    connection, match_id, scope_args["set"], scope_args["game"]
+                )
+                stats = match_stats(connection, match_id, set_id, scope_args["game"])
+            except ScopeError as exc:
+                if connection.execute(
+                    "SELECT 1 FROM match WHERE match_id = ?", (match_id,)
+                ).fetchone() is None:
+                    return jsonify({"error": "Match not found."}), 404
+                return jsonify({"error": str(exc)}), 400
             except ValueError:
                 return jsonify({"error": "Match not found."}), 404
         finally:
             connection.close()
-        return jsonify(asdict(stats))
+        body = asdict(stats)
+        body["scope"] = {"set_number": scope_args["set"], "game_number": scope_args["game"]}
+        return jsonify(body)
+
+    @api.get("/matches/<int:match_id>/scopes")
+    def match_detail_scopes(match_id: int):
+        """The sets and games a match's stats can be narrowed to."""
+        connection = _connection()
+        try:
+            if connection.execute(
+                "SELECT 1 FROM match WHERE match_id = ?", (match_id,)
+            ).fetchone() is None:
+                return jsonify({"error": "Match not found."}), 404
+            scopes = match_scopes(connection, match_id)
+        finally:
+            connection.close()
+        return jsonify([asdict(scope) for scope in scopes])
 
     @api.put("/matches/<int:match_id>/journal")
     def update_journal(match_id: int):
@@ -2928,6 +2968,7 @@ def create_api_blueprint(
 
     # Raw data export and highlight reels (webapp/output_routes.py).
     register_output_routes(api, pipeline, import_config, webapp_config, _resolve_pending_path)
+    register_practice_note_routes(api, _connection)
     return api
 
 
