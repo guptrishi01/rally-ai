@@ -240,8 +240,11 @@ export default function TrackingJobs({ refreshKey, onReview, onStaged }: Trackin
                       </dd>
                     </div>
                     <div>
-                      <dt className="eyebrow">Time left</dt>
+                      <dt className="eyebrow">Tracking left</dt>
                       <dd className="num mt-1">{clock(p.eta_seconds)}</dd>
+                      <dd className="mt-1 text-[11px] text-[var(--color-dim)]">
+                        then assembling the points, up to ~15 min more
+                      </dd>
                     </div>
                     <div>
                       <dt className="eyebrow">Speed</dt>
