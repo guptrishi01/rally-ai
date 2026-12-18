@@ -586,6 +586,51 @@ def test_practice_waits_while_a_match_is_tracked(client, token, practice_launche
     assert practice_launcher.launches == []
 
 
+def test_practice_and_match_tracking_cannot_both_start_at_once(
+    import_config, webapp_config, client, token, practice_launcher, match_launcher, app
+):
+    """Critic T9: each store asked the other while holding only its own lock, so a
+    match started while a practice launch was under way saw nothing running."""
+    import threading
+
+    _practice(client, token)
+    session_id = _only_session(client)["session_id"]
+    entered, release = threading.Event(), threading.Event()
+    plain_launch = practice_launcher.launch
+
+    def slow_launch(argv, log_path):
+        entered.set()
+        release.wait(5)
+        return plain_launch(argv, log_path)
+
+    practice_launcher.launch = slow_launch
+    answers = {}
+
+    def start_practice():
+        with app.test_client() as other:
+            answers["practice"] = other.post(
+                f"/api/practice/{session_id}/track", json={}
+            ).status_code
+
+    def start_match():
+        with app.test_client() as other:
+            answers["match"] = other.post(
+                "/api/track", data=_track_form(), content_type="multipart/form-data"
+            ).status_code
+
+    practice = threading.Thread(target=start_practice)
+    practice.start()
+    assert entered.wait(5)
+    match = threading.Thread(target=start_match)
+    match.start()
+    match.join(0.5)
+    release.set()
+    practice.join(5)
+    match.join(5)
+    assert answers == {"practice": 202, "match": 409}
+    assert match_launcher.launches == []
+
+
 def test_the_tracking_store_asks_other_work_before_every_start(import_config):
     jobs = TrackingJobs(import_config.pending_dir, FakeLauncher(),
                         other_work=lambda: "Practice is running.")
