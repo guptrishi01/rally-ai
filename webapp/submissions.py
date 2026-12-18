@@ -76,6 +76,10 @@ _BLOCK = 1024 * 1024
 # staging never fills the disk to the last byte (the pending JSON, the
 # export archive and the operating system all need room too).
 DISK_MARGIN_BYTES = 1_000_000_000
+
+# An unstaged upload with no bytes for this long no longer has room kept
+# for it when another upload is admitted (check_free_space).
+RESERVE_QUIET_HOURS = 24
 _GB = 1_000_000_000
 
 
@@ -221,6 +225,26 @@ class SubmissionConflict(SubmissionError):
     Separate from SubmissionError so the API can answer 409 (the client's
     own state is out of step) rather than 400 (the request is nonsense).
     """
+
+
+def _still_coming(submission: Submission) -> bool:
+    """Whether another upload's outstanding bytes should be kept free for it.
+
+    Not when it is staged, failed (it needs someone to act, not room), or
+    has had no bytes for RESERVE_QUIET_HOURS: an abandoned upload must not
+    hold its reservation for ever. If such a phone comes back and the disk
+    is full by then, that chunk is refused in words (write_chunk).
+    """
+    if submission.state in (STATE_STAGED, STATE_FAILED):
+        return False
+    try:
+        changed = datetime.fromisoformat(submission.updated_at)
+    except (TypeError, ValueError):
+        return True
+    if changed.tzinfo is None:
+        changed = changed.replace(tzinfo=timezone.utc)
+    quiet = datetime.now(timezone.utc) - changed
+    return quiet.total_seconds() < RESERVE_QUIET_HOURS * 3600
 
 
 def _disk_full(error: OSError) -> bool:
@@ -956,8 +980,9 @@ class SubmissionStore:
         already received are already on disk (no longer free), so they are
         taken off what is still needed - which is why the same rule gives
         "the files once more, plus the margin" at /complete. When a new
-        file is admitted, what every other unstaged submission still needs
-        is reserved on top (not at /complete). The disk
+        file is admitted, what every other upload still coming needs is
+        reserved on top - not one staged, failed or quiet for
+        RESERVE_QUIET_HOURS, and not at /complete. The disk
         measured is the one holding the submissions directory; the staging
         folders are assumed to share it.
 
@@ -978,7 +1003,7 @@ class SubmissionStore:
                 self._still_needed(other)
                 for other in self.list()
                 if other.submission_id != submission.submission_id
-                and other.state != STATE_STAGED
+                and _still_coming(other)
             )
             # Only when admitting a new file. At /complete (no new file) the
             # files are all here, and an upload that may never finish must

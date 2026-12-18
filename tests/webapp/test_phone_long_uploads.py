@@ -483,3 +483,43 @@ def test_a_chunk_cut_off_mid_body_is_not_an_error_after_the_answer(app, client, 
     finally:
         server.shutdown()
     assert [r.getMessage() for r in caplog.records if r.levelname == "ERROR"] == []
+
+
+def _backdate(store, submission_id, hours):
+    import json
+    from datetime import datetime, timedelta, timezone
+
+    record = store.root / submission_id / "submission.json"
+    data = json.loads(record.read_text(encoding="utf-8"))
+    data["updated_at"] = (datetime.now(timezone.utc) - timedelta(hours=hours)).isoformat()
+    record.write_text(json.dumps(data), encoding="utf-8")
+
+
+def test_a_failed_upload_reserves_nothing(tmp_path, monkeypatch):
+    """Critic P20: a failed submission is not coming; it must not hold space."""
+    store = SubmissionStore(tmp_path)
+    _free(monkeypatch, 45 * _GB)
+    old, _ = store.create({"date": "2026-12-18", "opponent": "Alex", "result": "W"}, "old")
+    store.write_chunk(old.submission_id, "a.mov", 0, 2, 20 * _GB, b"abc")
+    store.mark_failed(old.submission_id, "staged copy did not verify")
+
+    new, _ = store.create({"kind": "practice", "date": "2026-12-18"}, "new")
+    store.write_chunk(new.submission_id, "b.mov", 0, 2, 30 * _GB, b"abc")
+
+
+def test_an_upload_quiet_for_a_day_reserves_nothing(tmp_path, monkeypatch):
+    """Critic P20: an abandoned upload must not hold its reservation for
+    ever. After a day with no bytes it is no longer counted (if its phone
+    comes back and the disk is full by then, it is told so at that chunk)."""
+    store = SubmissionStore(tmp_path)
+    _free(monkeypatch, 45 * _GB)
+    old, _ = store.create({"date": "2026-12-18", "opponent": "Alex", "result": "W"}, "old")
+    store.write_chunk(old.submission_id, "a.mov", 0, 2, 20 * _GB, b"abc")
+    new, _ = store.create({"kind": "practice", "date": "2026-12-18"}, "new")
+
+    _backdate(store, old.submission_id, hours=2)
+    with pytest.raises(submissions_module.InsufficientSpace):
+        store.write_chunk(new.submission_id, "b.mov", 0, 2, 30 * _GB, b"abc")
+
+    _backdate(store, old.submission_id, hours=25)
+    store.write_chunk(new.submission_id, "b.mov", 0, 2, 30 * _GB, b"abc")
