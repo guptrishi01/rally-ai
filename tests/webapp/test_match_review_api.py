@@ -116,3 +116,13 @@ def test_the_routes_answer_only_the_laptop(client, staged, tail):
         _url(staged, tail), environ_base=_LAN, headers={"Authorization": f"Bearer {token}"}
     )
     assert paired.status_code == 403
+
+
+@pytest.mark.parametrize("text", ["{not json", '{"date": 3}', "[]"])
+@pytest.mark.parametrize("tail", ["", "/video"])
+def test_a_corrupt_staged_file_is_said_not_a_500(client, staged, text, tail):
+    """Critic round 3 (R3-X8): a damaged staged file answered 500."""
+    staged.write_text(text, encoding="utf-8")
+    response = client.get(_url(staged, tail))
+    assert response.status_code == 422
+    assert "could not be read" in response.get_json()["error"]

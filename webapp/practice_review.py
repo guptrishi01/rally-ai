@@ -67,6 +67,13 @@ class ReviewConflict(PracticeError):
     """Another heavy job is running (or this one already is)."""
 
 
+def _number(value: object) -> float | None:
+    """A finite number read from a job file, None for anything else."""
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    return float(value) if math.isfinite(value) else None
+
+
 def _gzipped(payload: dict, status: int = 200) -> Response:
     """JSON, gzipped when the browser says it accepts gzip."""
     body = json.dumps(payload, separators=(",", ":")).encode("utf-8")
@@ -97,6 +104,7 @@ class SkeletonJobs:
     # (file key, (session, pose, marks, problem), built document).
     _documents: OrderedDict = field(default_factory=OrderedDict, init=False, repr=False)
     _own_lock: threading.RLock = field(default_factory=threading.RLock, init=False, repr=False)
+    _cache_lock: threading.RLock = field(default_factory=threading.RLock, init=False, repr=False)
 
     cache_size = 2
     """Sessions kept parsed and built: an hour's session is ~11 MB of JSON, far
@@ -171,35 +179,38 @@ class SkeletonJobs:
 
     def _entry(self, session_id: str) -> tuple:
         """The cached (key, parts, document) for a session, read and built when changed."""
-        session_path = self.session_path(session_id)
-        folder = self.folder(session_id)
-        key = (
-            str(session_path),
-            self._stamp(session_path),
-            self._stamp(folder / SKELETON_NAME),
-            self._stamp(folder / WALL_MARKS_NAME),
-        )
-        cached = self._documents.get(session_id)
-        if cached is not None and cached[0] == key:
+        # One request at a time: the cache is shared by the server's threads,
+        # and two requests for a session not yet built would each build it.
+        with self._cache_lock:
+            session_path = self.session_path(session_id)
+            folder = self.folder(session_id)
+            key = (
+                str(session_path),
+                self._stamp(session_path),
+                self._stamp(folder / SKELETON_NAME),
+                self._stamp(folder / WALL_MARKS_NAME),
+            )
+            cached = self._documents.get(session_id)
+            if cached is not None and cached[0] == key:
+                self._documents.move_to_end(session_id)
+                return cached
+            parts = self._read_parts(session_path, folder)
+            session, pose, marks, problem = parts
+            doc = review.review_document(
+                session,
+                video_url=f"/api/practice/{session_id}/review/video",
+                pose=pose,
+                wall_marks=marks,
+            )
+            if problem:
+                doc["wall"]["marks_problem"] = problem
+            doc["session_id"] = session_id
+            entry = (key, parts, doc)
+            self._documents[session_id] = entry
             self._documents.move_to_end(session_id)
-            return cached
-        parts = self._read_parts(session_path, folder)
-        session, pose, marks, problem = parts
-        doc = review.review_document(
-            session,
-            video_url=f"/api/practice/{session_id}/review/video",
-            pose=pose,
-            wall_marks=marks,
-        )
-        if problem:
-            doc["wall"]["marks_problem"] = problem
-        doc["session_id"] = session_id
-        entry = (key, parts, doc)
-        self._documents[session_id] = entry
-        self._documents.move_to_end(session_id)
-        while len(self._documents) > self.cache_size:
-            self._documents.popitem(last=False)
-        return entry
+            while len(self._documents) > self.cache_size:
+                self._documents.popitem(last=False)
+            return entry
 
     def _parts(self, session_id: str) -> tuple[dict, review.PoseTrack | None, object, str | None]:
         """The session, its skeleton, its wall marks (and any problem reading them)."""
@@ -275,7 +286,8 @@ class SkeletonJobs:
         process = self._processes.get(session_id)
         if process is not None and process.pid == job.get("pid"):
             return process.poll() is None
-        return bool(job.get("pid")) and self.practice.launcher.is_alive(int(job["pid"]))
+        pid = _number(job.get("pid"))
+        return bool(pid) and self.practice.launcher.is_alive(int(pid))
 
     def _log(self, session_id: str) -> list[str]:
         try:
@@ -309,13 +321,18 @@ class SkeletonJobs:
                     "message": found["message"].strip(),
                 }
                 break
+        options = job.get("options")
         view = {"state": "running", "progress": progress, "error": None,
-                "options": job.get("options") or {}}  # fmt: skip
+                "options": options if isinstance(options, dict) else {}}  # fmt: skip
         if self._alive(session_id, job):
             return view
         process = self._processes.get(session_id)
         code = process.poll() if process is not None and process.pid == job.get("pid") else None
-        fresh = outcome.is_file() and outcome.stat().st_mtime >= float(job["started_at"]) - 1.0
+        # A job file without a readable start time (damaged, hand-edited)
+        # cannot vouch for the outcome: the run is reported as stopped.
+        started = _number(job.get("started_at"))
+        stamp = self._stamp(outcome)
+        fresh = started is not None and stamp is not None and stamp[0] / 1e9 >= started - 1.0
         if fresh and code in (None, 0):
             return {**view, "state": "done", "progress": None}
         error = next((line for line in reversed(lines) if line.startswith("error:")), None)
