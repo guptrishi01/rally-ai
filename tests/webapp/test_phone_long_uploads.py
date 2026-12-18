@@ -1,0 +1,93 @@
+"""Phone uploads of long recordings: an hour or more of iPhone footage.
+
+Sizes used here are iPhone recording rates (Apple's own figures, Settings >
+Camera > Record Video): 4K at 60 fps is about 400 MB a minute in HEVC and
+440 MB in H.264 ("Most Compatible"), so 90 minutes is 36-40 GB.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import shutil
+
+import pytest
+
+from webapp import submissions as submissions_module
+from webapp.config import WebAppConfig
+from webapp.pairing import PairingStore
+from webapp.submissions import SubmissionError, SubmissionStore
+
+_GB = 1_000_000_000
+NINETY_MINUTES_4K60_H264 = 90 * 440 * 1_000_000  # 39.6 GB
+
+
+@pytest.fixture(autouse=True)
+def _roomy_disk(monkeypatch):
+    def fake_disk_usage(path):
+        return shutil._ntuple_diskusage(1000 * _GB, 100 * _GB, 900 * _GB)
+
+    monkeypatch.setattr(submissions_module.shutil, "disk_usage", fake_disk_usage)
+
+
+@pytest.fixture
+def token(client, webapp_config) -> str:
+    code = PairingStore(webapp_config.pairing_path).new_code()
+    response = client.post("/api/pair", json={"code": code, "device_name": "iPhone"})
+    return response.get_json()["token"]
+
+
+def _auth(token: str) -> dict[str, str]:
+    return {"Authorization": f"Bearer {token}"}
+
+
+def _first_chunk(client, token, submission_id, slot, total):
+    data = b"\x00" * 1024
+    return client.put(
+        f"/api/submissions/{submission_id}/files/{slot}",
+        data=data,
+        headers={
+            **_auth(token),
+            "Content-Range": f"bytes 0-1023/{total}",
+            "X-Chunk-SHA256": hashlib.sha256(data).hexdigest(),
+        },
+    )
+
+
+@pytest.mark.parametrize(
+    "metadata",
+    [
+        {"kind": "practice", "date": "2026-12-18"},
+        {"date": "2026-12-18", "opponent": "Alex", "result": "W"},
+    ],
+    ids=["practice", "match"],
+)
+def test_a_ninety_minute_4k60_recording_is_accepted(client, token, metadata):
+    created = client.post(
+        "/api/submissions",
+        json={"idempotency_key": "long-1", "metadata": metadata},
+        headers=_auth(token),
+    )
+    submission_id = created.get_json()["submission_id"]
+
+    response = _first_chunk(client, token, submission_id, "IMG_0001.MOV", NINETY_MINUTES_4K60_H264)
+
+    assert response.status_code == 200, response.get_json()
+
+
+def test_the_submission_cap_is_its_own_setting_not_the_request_cap():
+    config = WebAppConfig()
+    # Two hours of 4K60 H.264 must fit; the request cap (one 8 MB chunk per
+    # request) is a different thing and stays as it was.
+    assert config.max_submission_bytes >= 2 * 60 * 440 * 1_000_000
+    assert config.max_content_length == 32 * 1024**3
+
+
+def test_over_the_cap_is_said_in_gigabytes(tmp_path):
+    store = SubmissionStore(tmp_path, max_submission_bytes=10 * _GB)
+    submission, _ = store.create({}, "key")
+
+    with pytest.raises(SubmissionError) as refused:
+        store.write_chunk(submission.submission_id, "big.mov", 0, 2, 12 * _GB, b"abc")
+
+    assert "12.0 GB" in str(refused.value)
+    assert "10.0 GB" in str(refused.value)

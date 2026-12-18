@@ -55,6 +55,15 @@ class WebAppConfig:
             doubles it. Override with RALLYAI_MAX_UPLOAD_MB when even this
             isn't enough; the cap exists at all so a runaway request
             fails fast instead of filling the disk.
+        max_submission_bytes: The most every file of one phone submission
+            may declare together. Separate from max_content_length, which
+            caps one request - a phone sends 8 MB a request, so that cap
+            never sees the file's size. A phone recording is one file:
+            4K at 60 fps is about 400-440 MB a minute on an iPhone, so a
+            90-minute match is up to ~40 GB and two hours ~53 GB. 256 GiB
+            leaves room for that; the real guard is the free-space check
+            (webapp/submissions.py check_free_space), which refuses at the
+            first chunk what the laptop's disk cannot hold.
         max_chunk_bytes: The most one phone upload chunk may carry. Each
             chunk is written to disk as it streams in, but a cap keeps a
             single request from being unbounded.
@@ -69,6 +78,7 @@ class WebAppConfig:
     submissions_dir: Path = _REPO_ROOT / "data" / "submissions"
     pairing_code_ttl_seconds: int = 300
     max_content_length: int = field(default_factory=_max_upload_bytes)
+    max_submission_bytes: int = 256 * 1024**3
     max_chunk_bytes: int = 64 * 1024 * 1024
     lan: bool = False
 

@@ -584,7 +584,7 @@ def create_api_blueprint(
     api = Blueprint("api", __name__)
     submissions = SubmissionStore(
         webapp_config.submissions_dir,
-        max_submission_bytes=webapp_config.max_content_length,
+        max_submission_bytes=webapp_config.max_submission_bytes,
         max_chunk_bytes=webapp_config.max_chunk_bytes,
     )
     pairings = PairingStore(

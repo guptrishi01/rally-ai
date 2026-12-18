@@ -975,8 +975,10 @@ class SubmissionStore:
         declared = new_slot_bytes + sum(s.total_bytes for s in submission.slots.values())
         if self.max_submission_bytes is not None and declared > self.max_submission_bytes:
             raise SubmissionError(
-                f"This submission's files would total {declared} bytes; the limit "
-                f"is {self.max_submission_bytes}."
+                f"This upload's files add up to {_gigabytes(declared, up=True)} GB; a phone "
+                f"upload may be at most {_gigabytes(self.max_submission_bytes, up=False)} GB "
+                f"(the limit is {self.max_submission_bytes} bytes). Send a shorter recording, "
+                "or raise WebAppConfig.max_submission_bytes."
             )
 
     # --- chunks --------------------------------------------------------
