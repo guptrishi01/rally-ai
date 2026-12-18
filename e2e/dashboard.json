@@ -1379,6 +1379,57 @@
       }
     },
     {
+      "name": "tab-code-load-failure",
+      "viewports": [
+        "desktop"
+      ],
+      "goto": "/",
+      "settle": 800,
+      "actions": [
+        {
+          "offline": true
+        },
+        {
+          "click": "header nav button:nth-child(4)"
+        },
+        {
+          "wait_for": "[data-testid='section-reload']"
+        },
+        {
+          "expect_text": "could not load"
+        },
+        {
+          "wait": 600
+        },
+        {
+          "offline": false
+        },
+        {
+          "click": "[data-testid='section-reload']"
+        },
+        {
+          "wait_for": "header nav button:nth-child(4)"
+        },
+        {
+          "wait": 1200
+        }
+      ],
+      "assert": {
+        "selector_present": [
+          "header nav"
+        ],
+        "selector_absent": [
+          "[data-testid='section-reload']"
+        ],
+        "text_absent": [
+          "undefined",
+          "NaN",
+          "[object Object]"
+        ],
+        "no_horizontal_scroll": true
+      }
+    },
+    {
       "name": "setup-check",
       "goto": "/",
       "settle": 1200,
