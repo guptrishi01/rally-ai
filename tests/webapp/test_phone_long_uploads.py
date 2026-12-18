@@ -8,6 +8,7 @@ Camera > Record Video): 4K at 60 fps is about 400 MB a minute in HEVC and
 from __future__ import annotations
 
 import hashlib
+import io
 import shutil
 
 import pytest
@@ -254,3 +255,95 @@ def test_a_laptop_killed_mid_staging_an_export_lets_the_phone_finish(
 
     assert again.status_code == 200, again.get_json()
     assert again.get_json()["json_filename"]
+
+
+# --- a refusal must reach a phone still sending the chunk ---------------
+#
+# Measured over a real socket (127.0.0.1, the body sent a second after the
+# headers, as over Wi-Fi): when the laptop answered a chunk without reading
+# its body, it closed the connection with the body unread and the client
+# got "connection aborted" - never the answer. The phone treats that as the
+# network dropping and waits for ever, so "not enough disk space", "over
+# the limit" and "unpaired" never reached the person.
+
+
+class _CountingStream(io.BytesIO):
+    """A request body; how far the server read into it is its position."""
+
+    def __init__(self, data: bytes):
+        super().__init__(data)
+        self.size = len(data)
+
+    @property
+    def consumed(self) -> int:
+        return self.tell()
+
+
+def _refused_chunk(client, token, submission_id, total, *, headers=None, environ=None):
+    data = b"\x05" * (256 * 1024)
+    stream = _CountingStream(data)
+    response = client.put(
+        f"/api/submissions/{submission_id}/files/a.mov",
+        input_stream=stream,
+        content_length=len(data),
+        headers={
+            **(headers if headers is not None else _auth(token)),
+            "Content-Range": f"bytes 0-{len(data) - 1}/{total}",
+            "Content-Length": str(len(data)),
+            "X-Chunk-SHA256": hashlib.sha256(data).hexdigest(),
+        },
+        environ_base=environ or {},
+    )
+    return response, stream
+
+
+def _practice_submission(client, token) -> str:
+    created = client.post(
+        "/api/submissions",
+        json={"idempotency_key": "drain", "metadata": {"kind": "practice", "date": "2026-12-18"}},
+        headers=_auth(token),
+    )
+    return created.get_json()["submission_id"]
+
+
+def test_a_chunk_refused_for_disk_space_is_read_before_the_answer(client, token, monkeypatch):
+    submission_id = _practice_submission(client, token)
+    _free(monkeypatch, 1)
+    response, stream = _refused_chunk(client, token, submission_id, 10 * _GB)
+    assert response.status_code == 409
+    assert stream.consumed == stream.size
+
+
+def test_a_chunk_over_the_cap_is_read_before_the_answer(client, token):
+    submission_id = _practice_submission(client, token)
+    response, stream = _refused_chunk(client, token, submission_id, 300 * 1024**3)
+    assert response.status_code == 400
+    assert stream.consumed == stream.size
+
+
+def test_a_chunk_from_an_unpaired_phone_is_read_before_the_answer(client, token):
+    submission_id = _practice_submission(client, token)
+    client.delete("/api/pair", json={"token": token})  # unpaired on the laptop
+    response, stream = _refused_chunk(
+        client, token, submission_id, 10 * _GB, environ={"REMOTE_ADDR": "192.168.1.50"}
+    )
+    assert response.status_code == 401
+    assert stream.consumed == stream.size
+
+
+def test_a_huge_body_is_not_read_just_to_refuse_it(client, token, webapp_config):
+    """Draining is for a phone's own chunk; anything over the chunk cap is
+    refused without reading it (the connection is closed instead)."""
+    submission_id = _practice_submission(client, token)
+    big = webapp_config.max_chunk_bytes + 1
+    stream = _CountingStream(b"")
+    response = client.put(
+        f"/api/submissions/{submission_id}/files/a.mov",
+        input_stream=stream,
+        headers={
+            **_auth(token),
+            "Content-Range": f"bytes 0-{big - 1}/{big}",
+            "Content-Length": str(big),
+        },
+    )
+    assert response.status_code == 400

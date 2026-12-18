@@ -139,6 +139,30 @@ def create_app(
         webapp_config.pairing_path, code_ttl_seconds=webapp_config.pairing_code_ttl_seconds
     )
 
+    @app.after_request
+    def read_a_phone_chunk_before_answering(response):
+        """Reads the rest of a phone's chunk before any answer goes back.
+
+        A chunk refused before its body was read (unpaired, over the cap,
+        not enough disk, a staged submission) used to be answered with the
+        body still arriving; the server then closed the connection with it
+        unread, and over Wi-Fi the phone got "connection aborted" instead of
+        the answer (measured on a real socket with the body a second behind
+        the headers). The phone reads that as the network dropping and
+        waits for ever, so the person never saw why. Only a body within the
+        chunk cap is read; anything larger is not a phone's chunk and the
+        connection is simply closed.
+        """
+        if request.method == "PUT" and request.path.startswith("/api/submissions/"):
+            length = request.content_length or 0
+            if 0 < length <= webapp_config.max_chunk_bytes:
+                try:
+                    while request.stream.read(1024 * 1024):
+                        pass
+                except OSError:  # the phone went away mid-body; nothing to answer
+                    pass
+        return response
+
     @app.before_request
     def only_the_laptop_or_a_paired_device():
         """Refuses any request from another machine without a paired token.
