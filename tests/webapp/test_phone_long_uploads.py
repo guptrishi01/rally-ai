@@ -428,3 +428,23 @@ def test_two_uploads_at_once_cannot_both_count_on_the_same_free_space(tmp_path, 
     # Once the first is dropped, its reservation goes with it.
     store.delete(first.submission_id)
     store.write_chunk(second.submission_id, "b.mov", 0, 2, 30 * _GB, b"abc")
+
+
+def test_a_finished_upload_is_not_held_up_by_another_still_coming(tmp_path, monkeypatch):
+    """At /complete the files are all here: staging needs this upload's own
+    copy, and another upload that may never finish must not block it (if
+    that one later runs out of room, it is told then)."""
+    store = SubmissionStore(tmp_path)
+    _free(monkeypatch, 45 * _GB)
+    done, _ = store.create({"date": "2026-12-18", "opponent": "Alex", "result": "W"}, "done")
+    coming, _ = store.create({"kind": "practice", "date": "2026-12-18"}, "coming")
+    store.write_chunk(done.submission_id, "a.mov", 0, 2, 3, b"abc")
+    store.write_chunk(coming.submission_id, "b.mov", 0, 2, 43 * _GB, b"abc")
+    _free(monkeypatch, int(43.5 * _GB))  # something else used some since
+
+    finished = store.get(done.submission_id)
+    store.check_free_space(finished)  # /complete's check: passes
+    with pytest.raises(submissions_module.InsufficientSpace):
+        # A new file for it now would have to fit beside the other upload.
+        store.check_free_space(finished, new_slot_bytes=1)
+

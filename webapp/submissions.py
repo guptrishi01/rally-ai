@@ -955,8 +955,9 @@ class SubmissionStore:
         its session rather than copied and so needs its size once. Bytes
         already received are already on disk (no longer free), so they are
         taken off what is still needed - which is why the same rule gives
-        "the files once more, plus the margin" at /complete. What every
-        other unstaged submission still needs is reserved on top. The disk
+        "the files once more, plus the margin" at /complete. When a new
+        file is admitted, what every other unstaged submission still needs
+        is reserved on top (not at /complete). The disk
         measured is the one holding the submissions directory; the staging
         folders are assumed to share it.
 
@@ -972,11 +973,19 @@ class SubmissionStore:
         # Every other upload not yet staged has its outstanding bytes
         # reserved too: two phones sending at once must not both count on
         # the same free space and fill the disk half-way through.
-        reserved = sum(
-            self._still_needed(other)
-            for other in self.list()
-            if other.submission_id != submission.submission_id
-            and other.state != STATE_STAGED
+        reserved = (
+            sum(
+                self._still_needed(other)
+                for other in self.list()
+                if other.submission_id != submission.submission_id
+                and other.state != STATE_STAGED
+            )
+            # Only when admitting a new file. At /complete (no new file) the
+            # files are all here, and an upload that may never finish must
+            # not block one that has; if that one later runs out of room,
+            # it is told then.
+            if new_slot_bytes
+            else 0
         )
         needed = self._still_needed(submission, new_slot_bytes) + self.disk_margin_bytes + reserved
         where = self.root
