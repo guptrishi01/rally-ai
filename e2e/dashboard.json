@@ -2668,6 +2668,114 @@
       }
     },
     {
+      "name": "phone-wait-says-how-long",
+      "viewports": [
+        "phone"
+      ],
+      "goto": "/mobile",
+      "settle": 600,
+      "expected_console": [],
+      "actions": [
+        {
+          "goto_eval": "async () => { const r = await fetch('/api/companion/pairing', { method: 'POST' }); const j = await r.json(); return '/mobile?chunk=262144#code=' + j.code }"
+        },
+        {
+          "expect_text": "from Rally AI on your laptop"
+        },
+        {
+          "click": "[data-testid='pair-button']"
+        },
+        {
+          "expect_text": "How did it go?"
+        },
+        {
+          "fill": [
+            "input[name='date']",
+            "2026-09-15"
+          ]
+        },
+        {
+          "fill": [
+            "input[name='opponent']",
+            "Casey"
+          ]
+        },
+        {
+          "fill": [
+            "[data-testid='final-score']",
+            ""
+          ]
+        },
+        {
+          "click": ".m-segmented label:has(input[name='result'][value='L'])"
+        },
+        {
+          "click": ".m-segmented label:has(input[name='energy_rating'][value='3'])"
+        },
+        {
+          "files": [
+            "[data-testid='export-input']",
+            [
+              "e2e/output/seed/phone/slow_export.xlsx"
+            ]
+          ]
+        },
+        {
+          "files": [
+            "[data-testid='video-input']",
+            [
+              "e2e/output/seed/phone/match_clip.mp4"
+            ]
+          ]
+        },
+        {
+          "click": "[data-testid='consent'] input"
+        },
+        {
+          "click": "[data-testid='upload-button']"
+        },
+        {
+          "expect_text": "Verifying and staging on the laptop",
+          "timeout": 20000
+        },
+        {
+          "expect_text": "Keep this page open",
+          "timeout": 20000
+        },
+        {
+          "eval": "() => { const real = Date.now.bind(Date); Date.now = () => real() + 3 * 60_000 }"
+        },
+        {
+          "wait_for": "[data-testid='wait-elapsed']",
+          "timeout": 15000
+        },
+        {
+          "expect_text": "3 min so far"
+        },
+        {
+          "expect_text": "Open Overview there",
+          "timeout": 60000
+        }
+      ],
+      "assert": {
+        "selector_present": [
+          "[data-testid='upload-done']"
+        ],
+        "text_present": [
+          "Casey"
+        ],
+        "text_absent": [
+          "Nothing was flagged",
+          "unknown - check the laptop",
+          "undefined",
+          "NaN",
+          "[object Object]",
+          "Invalid Date"
+        ],
+        "no_horizontal_scroll": true
+      }
+    },
+    {
       "name": "phone-pair-again",
       "viewports": [
         "phone"
@@ -4633,179 +4741,6 @@
       }
     },
     {
-      "name": "dashboard-practice-inbox",
-      "engines": [
-        "chromium"
-      ],
-      "viewports": [
-        "desktop"
-      ],
-      "goto": "/",
-      "settle": 600,
-      "actions": [
-        {
-          "eval": "async () => { const p = await (await fetch('/api/practice')).json(); for (const s of p.sessions) { if (s.note === 'e2e wall desk') await fetch('/api/practice/' + s.session_id, { method: 'DELETE' }) } const j = await (await fetch('/api/companion')).json(); for (const s of j.submissions) { if (s.metadata.kind === 'practice' && s.metadata.note === 'e2e wall desk') await fetch('/api/companion/submissions/' + s.submission_id, { method: 'DELETE' }) } for (const d of j.devices) { if (d.name === 'e2e practice desk') await fetch('/api/companion/devices/' + d.id, { method: 'DELETE' }) } }"
-        },
-        {
-          "eval": "async () => { const code = (await (await fetch('/api/companion/pairing', { method: 'POST' })).json()).code; const token = (await (await fetch('/api/pair', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ code, device_name: 'e2e practice desk' }) })).json()).token; const auth = { Authorization: 'Bearer ' + token }; const s = await (await fetch('/api/submissions', { method: 'POST', headers: { ...auth, 'Content-Type': 'application/json' }, body: JSON.stringify({ idempotency_key: 'e2e-wall-' + Date.now(), metadata: { kind: 'practice', date: '2026-12-18', note: 'e2e wall desk', recording_consent: 'yes' } }) })).json(); const bytes = new TextEncoder().encode('not really a practice video, but bytes all the same'); const put = await fetch('/api/submissions/' + s.submission_id + '/files/wall.mp4', { method: 'PUT', headers: { ...auth, 'Content-Range': 'bytes 0-' + (bytes.length - 1) + '/' + bytes.length }, body: bytes }); if (!put.ok) throw new Error('chunk ' + put.status); const hex = [...new Uint8Array(await crypto.subtle.digest('SHA-256', bytes))].map((b) => b.toString(16).padStart(2, '0')).join(''); await fetch('/api/submissions/' + s.submission_id + '/files/wall.mp4/sha256', { method: 'POST', headers: { ...auth, 'Content-Type': 'application/json' }, body: JSON.stringify({ sha256: hex }) }); const done = await fetch('/api/submissions/' + s.submission_id + '/complete', { method: 'POST', headers: auth }); if (!done.ok) throw new Error('complete ' + done.status + ' ' + await done.text()) }"
-        },
-        {
-          "reload": true
-        },
-        {
-          "wait_for": "[data-testid='practice-session']"
-        },
-        {
-          "expect_text": "e2e wall desk"
-        },
-        {
-          "eval": "async () => { const j = await (await fetch('/api/companion')).json(); const s = j.submissions.find((x) => x.metadata.kind === 'practice' && x.metadata.note === 'e2e wall desk'); if (!s) throw new Error('not in the inbox'); const li = document.querySelector(\"[data-testid='inbox-\" + s.submission_id + \"']\"); if (!li) throw new Error('no inbox row'); const t = li.innerText.toLowerCase(); if (t.includes('sent to tracking')) throw new Error('a kept practice video reads Sent to tracking: ' + li.innerText); if (!t.includes('kept as practice')) throw new Error('no Kept as practice label: ' + li.innerText) }"
-        },
-        {
-          "expect_text": "READY TO TRACK"
-        },
-        {
-          "fill": [
-            "[data-testid='practice-minutes']",
-            "3"
-          ]
-        },
-        {
-          "click": "[data-testid='practice-start']"
-        },
-        {
-          "wait": 800
-        },
-        {
-          "eval": "async () => { const p = await (await fetch('/api/practice')).json(); const s = p.sessions.find((x) => x.note === 'e2e wall desk'); if (!s) throw new Error('session gone'); if (s.track.launches !== 1) throw new Error('launches ' + s.track.launches); if (s.track.options.minutes !== 3) throw new Error('minutes ' + JSON.stringify(s.track.options)); window.__practiceDesk = s.track.state }"
-        },
-        {
-          "eval": "async () => { const p = await (await fetch('/api/practice')).json(); for (const s of p.sessions) { if (s.note === 'e2e wall desk') await fetch('/api/practice/' + s.session_id, { method: 'DELETE' }) } const j = await (await fetch('/api/companion')).json(); for (const s of j.submissions) { if (s.metadata.kind === 'practice' && s.metadata.note === 'e2e wall desk') await fetch('/api/companion/submissions/' + s.submission_id, { method: 'DELETE' }) } for (const d of j.devices) { if (d.name === 'e2e practice desk') await fetch('/api/companion/devices/' + d.id, { method: 'DELETE' }) } }"
-        }
-      ],
-      "assert": {
-        "eval_true": [
-          "typeof window.__practiceDesk === 'string'"
-        ],
-        "text_absent": [
-          "km/h",
-          "mph",
-          "undefined",
-          "NaN",
-          "[object Object]"
-        ],
-        "no_horizontal_scroll": true
-      }
-    },
-    {
-      "name": "phone-wait-says-how-long",
-      "viewports": [
-        "phone"
-      ],
-      "goto": "/mobile",
-      "settle": 600,
-      "expected_console": [],
-      "actions": [
-        {
-          "goto_eval": "async () => { const r = await fetch('/api/companion/pairing', { method: 'POST' }); const j = await r.json(); return '/mobile?chunk=262144#code=' + j.code }"
-        },
-        {
-          "expect_text": "from Rally AI on your laptop"
-        },
-        {
-          "click": "[data-testid='pair-button']"
-        },
-        {
-          "expect_text": "How did it go?"
-        },
-        {
-          "fill": [
-            "input[name='date']",
-            "2026-09-15"
-          ]
-        },
-        {
-          "fill": [
-            "input[name='opponent']",
-            "Casey"
-          ]
-        },
-        {
-          "fill": [
-            "[data-testid='final-score']",
-            ""
-          ]
-        },
-        {
-          "click": ".m-segmented label:has(input[name='result'][value='L'])"
-        },
-        {
-          "click": ".m-segmented label:has(input[name='energy_rating'][value='3'])"
-        },
-        {
-          "files": [
-            "[data-testid='export-input']",
-            [
-              "e2e/output/seed/phone/slow_export.xlsx"
-            ]
-          ]
-        },
-        {
-          "files": [
-            "[data-testid='video-input']",
-            [
-              "e2e/output/seed/phone/match_clip.mp4"
-            ]
-          ]
-        },
-        {
-          "click": "[data-testid='consent'] input"
-        },
-        {
-          "click": "[data-testid='upload-button']"
-        },
-        {
-          "expect_text": "Verifying and staging on the laptop",
-          "timeout": 20000
-        },
-        {
-          "expect_text": "Keep this page open",
-          "timeout": 20000
-        },
-        {
-          "eval": "() => { const real = Date.now.bind(Date); Date.now = () => real() + 3 * 60_000 }"
-        },
-        {
-          "wait_for": "[data-testid='wait-elapsed']",
-          "timeout": 15000
-        },
-        {
-          "expect_text": "3 min so far"
-        },
-        {
-          "expect_text": "Open Overview there",
-          "timeout": 60000
-        }
-      ],
-      "assert": {
-        "selector_present": [
-          "[data-testid='upload-done']"
-        ],
-        "text_present": [
-          "Casey"
-        ],
-        "text_absent": [
-          "Nothing was flagged",
-          "unknown - check the laptop",
-          "undefined",
-          "NaN",
-          "[object Object]",
-          "Invalid Date"
-        ],
-        "no_horizontal_scroll": true
-      }
-    },
-    {
       "name": "phone-practice-reload-renamed",
       "viewports": [
         "phone"
@@ -5261,44 +5196,63 @@
       }
     },
     {
-      "name": "dashboard-inbox-quiet-upload",
+      "name": "dashboard-practice-inbox",
+      "engines": [
+        "chromium"
+      ],
       "viewports": [
-        "desktop",
-        "phone"
+        "desktop"
       ],
       "goto": "/",
       "settle": 600,
       "actions": [
         {
-          "eval": "async () => { const j = await (await fetch('/api/companion')).json(); for (const s of j.submissions) { if (s.metadata.note === 'e2e quiet') await fetch('/api/companion/submissions/' + s.submission_id, { method: 'DELETE' }) } for (const d of j.devices) { if (d.name === 'e2e quiet') await fetch('/api/companion/devices/' + d.id, { method: 'DELETE' }) } }"
+          "eval": "async () => { const p = await (await fetch('/api/practice')).json(); for (const s of p.sessions) { if (s.note === 'e2e wall desk') await fetch('/api/practice/' + s.session_id, { method: 'DELETE' }) } const j = await (await fetch('/api/companion')).json(); for (const s of j.submissions) { if (s.metadata.kind === 'practice' && s.metadata.note === 'e2e wall desk') await fetch('/api/companion/submissions/' + s.submission_id, { method: 'DELETE' }) } for (const d of j.devices) { if (d.name === 'e2e practice desk') await fetch('/api/companion/devices/' + d.id, { method: 'DELETE' }) } }"
         },
         {
-          "eval": "async () => { const code = (await (await fetch('/api/companion/pairing', { method: 'POST' })).json()).code; const token = (await (await fetch('/api/pair', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ code, device_name: 'e2e quiet' }) })).json()).token; const auth = { Authorization: 'Bearer ' + token }; const s = await (await fetch('/api/submissions', { method: 'POST', headers: { ...auth, 'Content-Type': 'application/json' }, body: JSON.stringify({ idempotency_key: 'e2e-quiet-' + Date.now(), metadata: { kind: 'practice', date: '2026-12-18', note: 'e2e quiet', recording_consent: 'yes' } }) })).json(); const bytes = new Uint8Array(1000).fill(7); const put = await fetch('/api/submissions/' + s.submission_id + '/files/quiet.mov', { method: 'PUT', headers: { ...auth, 'Content-Range': 'bytes 0-999/4000' }, body: bytes }); if (!put.ok) throw new Error('chunk ' + put.status); window.__quietId = s.submission_id }"
+          "eval": "async () => { const code = (await (await fetch('/api/companion/pairing', { method: 'POST' })).json()).code; const token = (await (await fetch('/api/pair', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ code, device_name: 'e2e practice desk' }) })).json()).token; const auth = { Authorization: 'Bearer ' + token }; const s = await (await fetch('/api/submissions', { method: 'POST', headers: { ...auth, 'Content-Type': 'application/json' }, body: JSON.stringify({ idempotency_key: 'e2e-wall-' + Date.now(), metadata: { kind: 'practice', date: '2026-12-18', note: 'e2e wall desk', recording_consent: 'yes' } }) })).json(); const bytes = new TextEncoder().encode('not really a practice video, but bytes all the same'); const put = await fetch('/api/submissions/' + s.submission_id + '/files/wall.mp4', { method: 'PUT', headers: { ...auth, 'Content-Range': 'bytes 0-' + (bytes.length - 1) + '/' + bytes.length }, body: bytes }); if (!put.ok) throw new Error('chunk ' + put.status); const hex = [...new Uint8Array(await crypto.subtle.digest('SHA-256', bytes))].map((b) => b.toString(16).padStart(2, '0')).join(''); await fetch('/api/submissions/' + s.submission_id + '/files/wall.mp4/sha256', { method: 'POST', headers: { ...auth, 'Content-Type': 'application/json' }, body: JSON.stringify({ sha256: hex }) }); const done = await fetch('/api/submissions/' + s.submission_id + '/complete', { method: 'POST', headers: auth }); if (!done.ok) throw new Error('complete ' + done.status + ' ' + await done.text()) }"
         },
         {
-          "eval": "async () => { const t0 = Date.now(); for (;;) { if (document.querySelector(\"[data-testid='inbox-\" + window.__quietId + \"']\")) break; if (Date.now() - t0 > 20000) throw new Error('the upload is not in the inbox'); await new Promise((r) => setTimeout(r, 200)) } if (document.querySelector(\"[data-testid='inbox-quiet-\" + window.__quietId + \"']\")) throw new Error('a fresh upload is called quiet') }"
+          "reload": true
         },
         {
-          "eval": "() => { const real = Date.now.bind(Date); Date.now = () => real() + 5 * 60 * 1000 }"
+          "wait_for": "[data-testid='practice-session']"
         },
         {
-          "wait_for": "[data-testid^='inbox-quiet-']"
+          "expect_text": "e2e wall desk"
         },
         {
-          "expect_text": "it may be locked"
+          "eval": "async () => { const j = await (await fetch('/api/companion')).json(); const s = j.submissions.find((x) => x.metadata.kind === 'practice' && x.metadata.note === 'e2e wall desk'); if (!s) throw new Error('not in the inbox'); const li = document.querySelector(\"[data-testid='inbox-\" + s.submission_id + \"']\"); if (!li) throw new Error('no inbox row'); const t = li.innerText.toLowerCase(); if (t.includes('sent to tracking')) throw new Error('a kept practice video reads Sent to tracking: ' + li.innerText); if (!t.includes('kept as practice')) throw new Error('no Kept as practice label: ' + li.innerText) }"
         },
         {
-          "eval": "() => { window.__quietText = document.querySelector(\"[data-testid='inbox-quiet-\" + window.__quietId + \"']\").innerText }"
+          "expect_text": "READY TO TRACK"
         },
         {
-          "eval": "async () => { const j = await (await fetch('/api/companion')).json(); for (const s of j.submissions) { if (s.metadata.note === 'e2e quiet') await fetch('/api/companion/submissions/' + s.submission_id, { method: 'DELETE' }) } for (const d of j.devices) { if (d.name === 'e2e quiet') await fetch('/api/companion/devices/' + d.id, { method: 'DELETE' }) } }"
+          "fill": [
+            "[data-testid='practice-minutes']",
+            "3"
+          ]
+        },
+        {
+          "click": "[data-testid='practice-start']"
+        },
+        {
+          "wait": 800
+        },
+        {
+          "eval": "async () => { const p = await (await fetch('/api/practice')).json(); const s = p.sessions.find((x) => x.note === 'e2e wall desk'); if (!s) throw new Error('session gone'); if (s.track.launches !== 1) throw new Error('launches ' + s.track.launches); if (s.track.options.minutes !== 3) throw new Error('minutes ' + JSON.stringify(s.track.options)); window.__practiceDesk = s.track.state }"
+        },
+        {
+          "eval": "async () => { const p = await (await fetch('/api/practice')).json(); for (const s of p.sessions) { if (s.note === 'e2e wall desk') await fetch('/api/practice/' + s.session_id, { method: 'DELETE' }) } const j = await (await fetch('/api/companion')).json(); for (const s of j.submissions) { if (s.metadata.kind === 'practice' && s.metadata.note === 'e2e wall desk') await fetch('/api/companion/submissions/' + s.submission_id, { method: 'DELETE' }) } for (const d of j.devices) { if (d.name === 'e2e practice desk') await fetch('/api/companion/devices/' + d.id, { method: 'DELETE' }) } }"
         }
       ],
       "assert": {
         "eval_true": [
-          "/Nothing new from the phone for [5-6] min/.test(window.__quietText || '')"
+          "typeof window.__practiceDesk === 'string'"
         ],
         "text_absent": [
+          "km/h",
+          "mph",
           "undefined",
           "NaN",
           "[object Object]"
@@ -5464,6 +5418,52 @@
         ],
         "eval_true": [
           "document.querySelector(\"[data-testid='match-review-error']\").textContent.includes('own tracking')"
+        ],
+        "no_horizontal_scroll": true
+      }
+    },
+    {
+      "name": "dashboard-inbox-quiet-upload",
+      "viewports": [
+        "desktop",
+        "phone"
+      ],
+      "goto": "/",
+      "settle": 600,
+      "actions": [
+        {
+          "eval": "async () => { const j = await (await fetch('/api/companion')).json(); for (const s of j.submissions) { if (s.metadata.note === 'e2e quiet') await fetch('/api/companion/submissions/' + s.submission_id, { method: 'DELETE' }) } for (const d of j.devices) { if (d.name === 'e2e quiet') await fetch('/api/companion/devices/' + d.id, { method: 'DELETE' }) } }"
+        },
+        {
+          "eval": "async () => { const code = (await (await fetch('/api/companion/pairing', { method: 'POST' })).json()).code; const token = (await (await fetch('/api/pair', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ code, device_name: 'e2e quiet' }) })).json()).token; const auth = { Authorization: 'Bearer ' + token }; const s = await (await fetch('/api/submissions', { method: 'POST', headers: { ...auth, 'Content-Type': 'application/json' }, body: JSON.stringify({ idempotency_key: 'e2e-quiet-' + Date.now(), metadata: { kind: 'practice', date: '2026-12-18', note: 'e2e quiet', recording_consent: 'yes' } }) })).json(); const bytes = new Uint8Array(1000).fill(7); const put = await fetch('/api/submissions/' + s.submission_id + '/files/quiet.mov', { method: 'PUT', headers: { ...auth, 'Content-Range': 'bytes 0-999/4000' }, body: bytes }); if (!put.ok) throw new Error('chunk ' + put.status); window.__quietId = s.submission_id }"
+        },
+        {
+          "eval": "async () => { const t0 = Date.now(); for (;;) { if (document.querySelector(\"[data-testid='inbox-\" + window.__quietId + \"']\")) break; if (Date.now() - t0 > 20000) throw new Error('the upload is not in the inbox'); await new Promise((r) => setTimeout(r, 200)) } if (document.querySelector(\"[data-testid='inbox-quiet-\" + window.__quietId + \"']\")) throw new Error('a fresh upload is called quiet') }"
+        },
+        {
+          "eval": "() => { const real = Date.now.bind(Date); Date.now = () => real() + 5 * 60 * 1000 }"
+        },
+        {
+          "wait_for": "[data-testid^='inbox-quiet-']"
+        },
+        {
+          "expect_text": "it may be locked"
+        },
+        {
+          "eval": "() => { window.__quietText = document.querySelector(\"[data-testid='inbox-quiet-\" + window.__quietId + \"']\").innerText }"
+        },
+        {
+          "eval": "async () => { const j = await (await fetch('/api/companion')).json(); for (const s of j.submissions) { if (s.metadata.note === 'e2e quiet') await fetch('/api/companion/submissions/' + s.submission_id, { method: 'DELETE' }) } for (const d of j.devices) { if (d.name === 'e2e quiet') await fetch('/api/companion/devices/' + d.id, { method: 'DELETE' }) } }"
+        }
+      ],
+      "assert": {
+        "eval_true": [
+          "/Nothing new from the phone for [5-6] min/.test(window.__quietText || '')"
+        ],
+        "text_absent": [
+          "undefined",
+          "NaN",
+          "[object Object]"
         ],
         "no_horizontal_scroll": true
       }
