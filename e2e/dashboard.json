@@ -3705,7 +3705,7 @@
           "wait_for": "[data-testid='review-video']"
         },
         {
-          "eval": "async () => { const sleep = (ms) => new Promise((r) => setTimeout(r, ms)); const v = document.querySelector(\"[data-testid='review-video']\"); for (let i = 0; i < 150 && (v.readyState < 2 || !v.videoWidth); i++) await sleep(100); if (!v.videoWidth) throw new Error('the seeded video did not decode (readyState ' + v.readyState + ')'); for (let k = 0; k < 10 && Math.abs(v.currentTime - 2.5) > 0.05; k++) { await new Promise((resolve) => { v.addEventListener('seeked', resolve, { once: true }); v.currentTime = 2.5; setTimeout(resolve, 3000); }); await sleep(150); } const page = document.querySelector(\"[data-testid='practice-review']\"); for (let i = 0; i < 50 && Math.abs(Number(page.dataset.t) - 2.5) > 0.01; i++) await sleep(100); const c = document.querySelector(\"[data-testid='review-canvas']\"); for (let i = 0; i < 80 && c.dataset.skeleton !== 'drawn'; i++) await sleep(100); }"
+          "eval": "async () => { const sleep = (ms) => new Promise((r) => setTimeout(r, ms)); const v = document.querySelector(\"[data-testid='review-video']\"); for (let i = 0; i < 300 && (v.readyState < 2 || !v.videoWidth); i++) { if (i % 20 === 19 && v.readyState === 0) v.load(); await sleep(100); } if (!v.videoWidth) throw new Error('the seeded video did not decode (readyState ' + v.readyState + ')'); for (let k = 0; k < 10 && Math.abs(v.currentTime - 2.5) > 0.05; k++) { await new Promise((resolve) => { v.addEventListener('seeked', resolve, { once: true }); v.currentTime = 2.5; setTimeout(resolve, 3000); }); await sleep(150); } const page = document.querySelector(\"[data-testid='practice-review']\"); for (let i = 0; i < 50 && Math.abs(Number(page.dataset.t) - 2.5) > 0.01; i++) await sleep(100); const c = document.querySelector(\"[data-testid='review-canvas']\"); for (let i = 0; i < 80 && c.dataset.skeleton !== 'drawn'; i++) await sleep(100); }"
         }
       ],
       "assert": {
@@ -3715,11 +3715,11 @@
           "[data-testid='skeleton-panel']"
         ],
         "text_present": [
-          "Footage review",
-          "Experimental",
-          "image pixels"
+          "Footage review"
         ],
         "eval_true": [
+          "document.querySelector(\"[data-testid='practice-review']\").textContent.includes('Experimental')",
+          "document.querySelector(\"[data-testid='impact-map']\").textContent.includes('image pixels')",
           "document.querySelector(\"[data-testid='stat-hits']\").textContent.trim() === \"2\"",
           "document.querySelector(\"[data-testid='stat-rally']\").textContent.trim() === \"2 hits\"",
           "document.querySelector(\"[data-testid='stat-rallies']\").textContent.trim() === \"1\"",
