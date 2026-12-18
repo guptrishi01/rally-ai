@@ -1,7 +1,7 @@
 import { dashFor } from '../practice/reviewDraw'
-import { lastAtOrBefore, type Fit } from '../practice/reviewMath'
+import type { Fit } from '../practice/reviewMath'
 import type { MatchReviewDocument } from './matchReviewApi'
-import { project, provenanceText } from './matchReviewMath'
+import { lastShotAtOrBefore, project, provenanceText } from './matchReviewMath'
 
 /**
  * Canvas drawing over a match recording: where the last shots landed (from
@@ -84,9 +84,7 @@ export function drawMatchFrame(
     }
   }
   // The shot just hit, in words, for 1.2 s.
-  const times = s.t.map((v) => v ?? -Infinity)
-  let last = lastAtOrBefore(times, t)
-  while (last >= 0 && s.point[last] < 0) last--
+  const last = lastShotAtOrBefore(s.t, s.point, t)
   const at = last >= 0 ? s.t[last] : null
   if (last >= 0 && at !== null && t - at <= CAPTION_SECONDS) {
     const who = s.host[last] === null ? '?' : s.host[last] ? doc.players.host : doc.players.guest

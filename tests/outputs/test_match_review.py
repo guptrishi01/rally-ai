@@ -312,3 +312,38 @@ def test_the_browser_counts_the_same_figures_with_and_without_start_times(record
         pytest.skip("this Node cannot load TypeScript directly")
     assert done.returncode == 0, done.stderr
     assert json.loads(done.stdout) == [[mr.stats_at(d, t) for t in times] for d in docs]
+
+
+@pytest.mark.skipif(shutil.which("node") is None, reason="needs Node to run the browser's rule")
+def test_the_caption_finds_the_latest_shot_even_when_times_are_not_in_order(tmp_path):
+    """Critic round 3 (R3-X7): the caption binary-searched shot times, which
+    a shot with no time or a shot added in review leaves out of order."""
+    source = (_FRONTEND / "match" / "matchReviewMath.ts").read_text(encoding="utf-8")
+    (tmp_path / "math.ts").write_text(
+        source.replace("from './matchReviewApi'", "from './matchReviewApi.ts'"), encoding="utf-8"
+    )
+    (tmp_path / "matchReviewApi.ts").write_text("export const STROKE_GROUPS = []", "utf-8")
+    #            0     1     2    3     4    5 (between points)  6 (added late, earlier time)
+    times = [10.0, None, 12.0, 30.0, 31.0, 33.0, 11.0]
+    point = [0, 0, 0, 1, 1, -1, 0]
+    asked = [9.0, 10.5, 11.5, 12.5, 30.5, 34.0]
+    script = (
+        f"const m = await import({json.dumps((tmp_path / 'math.ts').as_uri())});"
+        f"console.log(JSON.stringify({json.dumps(asked)}.map((t) => "
+        f"m.lastShotAtOrBefore({json.dumps(times)}, {json.dumps(point)}, t))))"
+    )
+    done = subprocess.run(
+        ["node", "--input-type=module", "-e", script],
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        timeout=60,
+    )
+    if done.returncode != 0 and "Unknown file extension" in done.stderr:
+        pytest.skip("this Node cannot load TypeScript directly")
+    assert done.returncode == 0, done.stderr
+    # Nothing yet; shot 0; the added shot 6 (11.0 s); shot 2; shot 3; shot 4
+    # (the 33.0 s ball is between points and never captioned).
+    assert json.loads(done.stdout) == [-1, 0, 6, 2, 3, 4]
+    draw = (_FRONTEND / "match" / "matchDraw.ts").read_text(encoding="utf-8")
+    assert "lastShotAtOrBefore(s.t, s.point, t)" in draw

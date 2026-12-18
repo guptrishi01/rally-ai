@@ -66,6 +66,26 @@ export function matchStatsAt(doc: MatchReviewDocument, t: number): MatchStatsNow
   }
 }
 
+/**
+ * The index of the latest shot of a point hit at or before `t`, -1 for none.
+ * A plain scan: shot times are not guaranteed to be in order (a shot with no
+ * time, or one added in review, sits out of place), so a binary search can
+ * land on the wrong shot. A later row wins a tie.
+ */
+export function lastShotAtOrBefore(times: (number | null)[], point: number[], t: number): number {
+  let best = -1
+  let bestTime = -Infinity
+  for (let i = 0; i < times.length; i++) {
+    const at = times[i]
+    if (at === null || at === undefined || point[i] < 0 || at > t) continue
+    if (at >= bestTime) {
+      best = i
+      bestTime = at
+    }
+  }
+  return best
+}
+
 /** A court position in the calibration picture's pixels, or null behind the camera. */
 export function project(h: number[][], x: number, y: number): [number, number] | null {
   const w = h[2][0] * x + h[2][1] * y + h[2][2]
