@@ -1019,8 +1019,11 @@ a first real session are in [practice-sessions.md](practice-sessions.md),
 
 **Limits on the path, checked for a one-hour video (5-12 GB):** Flask's
 `MAX_CONTENT_LENGTH` (32 GiB) applies per request, i.e. per 8 MB chunk; the
-per-chunk cap is 64 MiB; the per-submission cap is the same 32 GiB on the
-declared total; sizes are Python ints and JavaScript numbers (exact to
+per-chunk cap is 64 MiB; the per-submission cap on the declared total is
+its own setting, `WebAppConfig.max_submission_bytes`, 256 GiB (until
+2026-12-18 it was the same 32 GiB, which refused a 90-minute 4K60
+recording - about 40 GB at an iPhone's 440 MB a minute - at its first
+chunk, in a sentence counting bytes; the refusal now says GB); sizes are Python ints and JavaScript numbers (exact to
 2^53). The phone reads the file with `file.slice(first, last + 1)` per chunk
 in a Web Worker (`hashing.ts readAndHash`) - never the whole file - and keeps
 the running SHA-256 state, saved after every chunk, so a reload resumes
