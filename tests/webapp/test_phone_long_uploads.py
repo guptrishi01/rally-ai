@@ -361,3 +361,50 @@ def test_an_unpaired_device_cannot_keep_the_laptop_awake(client, token, awake_ca
         )
         assert response.status_code == 401
     assert awake_calls == []
+
+
+def test_a_disk_that_fills_mid_upload_is_said_not_retried_for_ever(
+    client, token, monkeypatch
+):
+    """The free-space check happens at a file's first chunk; something else
+    (another upload, a tracking run) can fill the disk later. A chunk the
+    disk cannot take must answer like the first-chunk check - 409, said in
+    words - not a 500 the phone retries silently for ever. Nothing of it is
+    recorded, so it is sent again once there is room."""
+    import errno
+
+    import webapp.submissions as submissions_module
+
+    submission_id = _practice_submission(client, token)
+    first = b"\x01" * 1000
+    put = client.put(
+        f"/api/submissions/{submission_id}/files/a.mov",
+        data=first,
+        headers={**_auth(token), "Content-Range": "bytes 0-999/2000",
+                 "X-Chunk-SHA256": hashlib.sha256(first).hexdigest()},
+    )
+    assert put.status_code == 200
+
+    def full(*args, **kwargs):
+        raise OSError(errno.ENOSPC, "No space left on device")
+
+    monkeypatch.setattr(submissions_module.shutil, "copyfileobj", full)
+    second = b"\x02" * 1000
+    refused = client.put(
+        f"/api/submissions/{submission_id}/files/a.mov",
+        data=second,
+        headers={**_auth(token), "Content-Range": "bytes 1000-1999/2000",
+                 "X-Chunk-SHA256": hashlib.sha256(second).hexdigest()},
+    )
+    assert refused.status_code == 409
+    assert refused.get_json()["disk"] == "insufficient"
+    assert "free" in refused.get_json()["error"]
+
+    monkeypatch.undo()
+    looked = client.get("/api/submissions", headers=_auth(token))
+    assert looked.status_code == 200
+    status = next(
+        s for s in looked.get_json() if s["submission_id"] == submission_id
+    )
+    slot = next(f for f in status["files"] if f["slot"] == "a.mov")
+    assert slot["missing_ranges"] == [[1000, 1999]]

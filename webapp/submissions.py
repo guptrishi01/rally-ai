@@ -30,6 +30,7 @@ form hands it, and the pairing rule stays in one place.
 
 from __future__ import annotations
 
+import errno
 import hashlib
 import json
 import logging
@@ -220,6 +221,12 @@ class SubmissionConflict(SubmissionError):
     Separate from SubmissionError so the API can answer 409 (the client's
     own state is out of step) rather than 400 (the request is nonsense).
     """
+
+
+def _disk_full(error: OSError) -> bool:
+    """Whether an OSError means the disk is full (POSIX ENOSPC, or Windows'
+    ERROR_DISK_FULL / ERROR_HANDLE_DISK_FULL)."""
+    return error.errno == errno.ENOSPC or getattr(error, "winerror", None) in (39, 112)
 
 
 class InsufficientSpace(SubmissionError):
@@ -1121,9 +1128,31 @@ class SubmissionStore:
                     path = self.slot_path(submission_id, name)
                     path.parent.mkdir(parents=True, exist_ok=True)
                     spool.seek(0)
-                    with open(path, "r+b" if path.exists() else "wb") as handle:
-                        handle.seek(start)
-                        shutil.copyfileobj(spool, handle, _BLOCK)
+                    try:
+                        with open(path, "r+b" if path.exists() else "wb") as handle:
+                            handle.seek(start)
+                            shutil.copyfileobj(spool, handle, _BLOCK)
+                    except OSError as exc:
+                        if not _disk_full(exc):
+                            raise
+                        # Free space is checked at a file's first chunk;
+                        # something else can fill the disk later. Said like
+                        # that check (409, in words), not a 500 the phone
+                        # would retry silently for ever. The range is not
+                        # recorded, so it is asked for again.
+                        free = shutil.disk_usage(self.root).free
+                        logger.warning(
+                            "Submission %s: disk full writing %s at %d (%d bytes free)",
+                            submission_id,
+                            name,
+                            start,
+                            free,
+                        )
+                        raise InsufficientSpace(
+                            f"The laptop's disk filled up during the upload ("
+                            f"{_gigabytes(free, up=False)} GB free). Free some space on "
+                            "the laptop and send again - it carries on from here."
+                        ) from exc
                     state.received = merge_range(state.received, (start, end))
                     # The file changed: any earlier whole-file verdict is void.
                     state.revision += 1
