@@ -632,6 +632,58 @@ def test_a_game_missing_a_point_is_decided_in_review_and_counted_by_every_surfac
     assert [(s["games_won"], s["games_lost"]) for s in document["sets"]] == [(6, 4), (7, 6)]
 
 
+def test_a_decided_game_follows_the_decision_not_the_points_that_were_recorded(server):
+    """Critic round 3 (R3-T1): in the test above the decided game is one the
+    host already leads 3-0, so a surface that ignored the decision and went
+    by the recorded points would pass. Here set 1 game 5 (a host hold from
+    0-30) loses its last two points: what is left is 2-2, which names no
+    winner, and the reviewer says the host won it. Every surface must say
+    the host held - which only the decision can tell it. (Dropping three,
+    to leave 1-2 against the host, stages set 2 with other game numbers in
+    this fixture; why was not looked into.)"""
+    sets = build_match()
+    game = sets[0][4]
+    assert game.host_serves
+    assert [p.won for p in game.points] == [False, False, True, True, True, True]
+    del game.points[4:]
+    assert sum(p.won for p in game.points) == sum(not p.won for p in game.points)
+    truth = [p for games in sets for g in games for p in g.points]
+    filename = _stage(server, sets)
+    _review_everything(server, filename, truth)
+
+    status, games = _json("GET", f"{server}/api/pending/{filename}/games")
+    open_items = [d for d in games["discrepancies"] if not d["waiting_on_points"]]
+    assert [(d["kind"], d["set_number"], d["games"]) for d in open_items] == [
+        ("unfinished_game", 1, [5])
+    ]
+    first = int(open_items[0]["id"].split(":")[1])
+    status, body = _json(
+        "POST",
+        f"{server}/api/pending/{filename}/games",
+        {"action": "game_won", "point": first, "winner": "host"},
+    )
+    assert status == 200, body
+    assert [d for d in body["discrepancies"] if not d["waiting_on_points"]] == []
+    status, body = _json("POST", f"{server}/api/pending/{filename}/finalize")
+    assert status == 200, body
+    match_id = body["match_id"]
+
+    status, game_stats = _json("GET", f"{server}/api/matches/{match_id}?set=1&game=5")
+    assert game_stats["serving"]["service_games_won"] == 1
+    assert game_stats["serving"]["service_games_total"] == 1
+    assert game_stats["point_outcomes"]["total_points_played"] == 4
+    # The whole match holds as often as the untouched match does.
+    whole = expected([p for games in build_match() for g in games for p in g.points])
+    status, stats = _json("GET", f"{server}/api/matches/{match_id}")
+    for key in ("service_games_won", "service_games_total"):
+        assert stats["serving"][key] == whole["serving"][key], key
+
+    status, document = _json("GET", f"{server}/api/matches/{match_id}/export?format=json")
+    row = next(g for g in document["games"] if (g["set_number"], g["game_number"]) == (1, 5))
+    assert (row["winner"], row["winner_basis"]) == ("tracked_player", "decision")
+    assert [(s["games_won"], s["games_lost"]) for s in document["sets"]] == [(6, 4), (7, 6)]
+
+
 def test_a_stray_point_marked_not_played_reaches_no_statistic(server):
     """A stray ball served by the other player inside set 1 game 2 is read as
     a point: the step lists a game served by both, the reviewer marks it not
@@ -791,7 +843,11 @@ def test_two_matches_one_day_one_opponent_each_export_their_own_points(server):
     assert status == 200, body
     short_id = body["match_id"]
 
-    for match_id, truth in ((long_id, long_truth), (short_id, short_truth)):
+    assert len(_shot_rows(long_sets)) != len(_shot_rows(short_sets))
+    for match_id, truth, sets in (
+        (long_id, long_truth, long_sets),
+        (short_id, short_truth, short_sets),
+    ):
         status, document = _json("GET", f"{server}/api/matches/{match_id}/export?format=json")
         assert status == 200
         assert len(document["points"]) == len(truth), match_id
@@ -800,6 +856,14 @@ def test_two_matches_one_day_one_opponent_each_export_their_own_points(server):
         assert "differ from the finalized" not in json.dumps(document), match_id
         status, placement = _json("GET", f"{server}/api/matches/{match_id}/placement")
         assert status == 200
-        assert placement.get("available") is not False or "no longer on disk" not in (
-            placement.get("reason") or ""
+        # The placement is read from this match's own staged file: it counts
+        # this match's shots (the two differ), and the only thing missing is
+        # what this fixture's export never carried - bounce positions.
+        assert placement["match_id"] == match_id
+        assert placement["shots"] == len(_shot_rows(sets)), match_id
+        assert placement["available"] is False and placement["with_bounce"] == 0
+        assert placement["reason"] == (
+            f"None of this match's {len(_shot_rows(sets))} shots has a bounce position - "
+            "the export carried no Bounce (x)/(y) values."
         )
+
