@@ -704,6 +704,48 @@
       }
     },
     {
+      "name": "journal-older-reflection",
+      "viewports": [
+        "desktop"
+      ],
+      "goto": "/",
+      "settle": 800,
+      "actions": [
+        {
+          "click": "header nav button:nth-child(2)"
+        },
+        {
+          "wait_for": "[data-testid='journal-save']"
+        },
+        {
+          "eval": "() => { const real = window.fetch; window.fetch = (input, init) => { const url = String(input && input.url ? input.url : input); if (url.endsWith('/coach')) return Promise.resolve(new Response(JSON.stringify({ match_id: 1, generated_at: '2026-11-01T00:00:00+00:00', model: 'm', journal_text: '', feedback: 'ZZ an older reflection.', stats_fingerprint: null, made_from_earlier_stats: true }), { status: 200, headers: { 'Content-Type': 'application/json' } })); return real(input, init) } }"
+        },
+        {
+          "click": "button:has-text('Get a reflection')"
+        },
+        {
+          "expect_text": "ZZ an older reflection."
+        },
+        {
+          "wait": 600
+        }
+      ],
+      "assert": {
+        "selector_present": [
+          "[data-testid='feedback-earlier-stats']"
+        ],
+        "text_present": [
+          "made before Rally AI recorded which stats"
+        ],
+        "text_absent": [
+          "undefined",
+          "NaN",
+          "[object Object]"
+        ],
+        "no_horizontal_scroll": true
+      }
+    },
+    {
       "name": "journal-practice-note",
       "goto": "/",
       "settle": 800,
