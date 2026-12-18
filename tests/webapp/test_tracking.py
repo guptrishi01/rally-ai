@@ -356,12 +356,13 @@ def test_a_failed_run_reports_its_error_and_resumes_with_the_same_arguments(
     _start(client)
     log = import_config.pending_dir / "tracking_work" / "2026-08-21_Alex.log"
     with open(log, "a", encoding="utf-8") as handle:
-        handle.write("[calibrating] Calibrating the court.\n")
-        handle.write("error: Court calibration abstained at 1.0s: no lines.\n")
+        handle.write("[tracking] chunk 3 of 9\n")
+        handle.write("error: [Errno 28] No space left on device\n")
     launcher.processes[0].returncode = 2
     status = client.get(f"/api/tracking/{STAGED}").get_json()
     assert status["state"] == "failed"
-    assert status["error"].startswith("error: Court calibration abstained")
+    assert status["error"].startswith("error: [Errno 28] No space left")
+    assert status["resumable"] is True
 
     resumed = client.post(f"/api/tracking/{STAGED}/resume")
     assert resumed.status_code == 202

@@ -680,6 +680,12 @@ export interface TrackingJob {
   staged_as?: string | null
   alive: boolean
   error: string | null
+  /** Whether Resume would take this job: stopped, and the tracker's log does
+   *  not say another run cannot help. */
+  resumable: boolean
+  /** The tracker's own line saying why another run cannot help and what to
+   *  do instead (no court found, a model file missing), else null. */
+  resume_advice: string | null
   progress: TrackingProgress | null
   /** The database id once the staged match has been finalized, else null. */
   loaded_match_id: number | null

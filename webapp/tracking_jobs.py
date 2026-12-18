@@ -80,6 +80,12 @@ _SAME_PROCESS_SECONDS = 2.0
 # Written into the log before every launch, so an error from an earlier
 # attempt is never reported against the current one.
 _LAUNCH_MARKER = "=== rally-ai: tracking launch"
+# What scripts/track_match.py writes before an error another run cannot get
+# past (no court found, a model file missing): its `NO_RESUME_MARKER`,
+# restated so reading a status never imports the tracker; a test holds the
+# two together. Resume runs the same command, so a job whose latest launch
+# wrote this line is not resumable.
+NO_RESUME_MARKER = "Tracking again will not help: "
 
 # OpenMP threads (PyTorch's person and pose models) sleep while waiting
 # instead of spinning. The laptop's overnight queue (run_overnight.cmd) has
@@ -498,6 +504,31 @@ class TrackingJobs:
                 return line
         return None
 
+    def _resume_ruled_out(self, json_filename: str) -> str | None:
+        """The tracker's own line saying another run cannot help, from the latest launch.
+
+        Read from the log rather than judged from the exit code or the
+        error's wording: the log survives a server restart, and only the
+        tracker knows which of its failures are certain to repeat.
+
+        Returns:
+            The whole line (why, and what to do instead), or None when the
+            latest launch wrote none.
+        """
+        try:
+            with open(self.log_path(json_filename), "rb") as log:
+                log.seek(0, os.SEEK_END)
+                log.seek(max(0, log.tell() - _LOG_TAIL_BYTES))
+                tail = log.read().decode("utf-8", "replace")
+        except OSError:
+            return None
+        for line in reversed([line.strip() for line in tail.splitlines()]):
+            if line.startswith(_LAUNCH_MARKER):
+                return None
+            if line.startswith(NO_RESUME_MARKER):
+                return line
+        return None
+
     def _staged_elsewhere(self, json_filename: str) -> str | None:
         """The file the latest launch says it staged, when that is not this job's name.
 
@@ -540,7 +571,11 @@ class TrackingJobs:
             "failed" (the process exited with an error, shown in
             `error`) or "interrupted" (the process is gone without
             staging or an error - the server or machine restarted; resume
-            it). `alive` and `progress` (the tracker's latest
+            it). `resumable` says whether `resume` would take it: a
+            stopped ("failed" or "interrupted") job, unless the tracker's
+            own log says another run cannot help (no court found, a model
+            file missing) - then `resume_advice` carries that line, why
+            and what to do instead. `alive` and `progress` (the tracker's latest
             `TrackingProgress`, or None) are included either way, and
             `loaded_match_id`: the database id once the staged match has
             been finalized (`MatchRecord.loaded_match_id`), else None - a
@@ -555,6 +590,7 @@ class TrackingJobs:
         staged = (self.pending_dir / json_filename).exists()
         error = None
         staged_as = None
+        resume_advice = None
         if staged and (not alive or (progress or {}).get("stage") in ("staged", "skipped")):
             state = "staged"
         elif alive:
@@ -573,6 +609,7 @@ class TrackingJobs:
                 error = error or f"The tracking process stopped with exit code {code}."
             else:
                 state = "interrupted"
+            resume_advice = self._resume_ruled_out(json_filename)
         return {
             "json_filename": json_filename,
             "date": record.get("date"),
@@ -584,6 +621,8 @@ class TrackingJobs:
             "prepared_by": record.get("prepared_by"),
             "alive": alive,
             "error": error,
+            "resumable": state in ("failed", "interrupted") and resume_advice is None,
+            "resume_advice": resume_advice,
             "progress": progress,
             "staged_as": staged_as,
             "loaded_match_id": (
@@ -826,7 +865,8 @@ class TrackingJobs:
         Raises:
             TrackingJobError: If there is no such job.
             TrackingJobConflict: If it is still running, already staged,
-                or another job is running.
+                stopped for a reason another run cannot fix (the message
+                says what to do instead), or another job is running.
         """
         record = self._read_record(json_filename)
         if record is None:
@@ -843,6 +883,13 @@ class TrackingJobs:
         if current["state"] == "staged_elsewhere":
             raise TrackingJobConflict(
                 f"This match is already staged, as {current['staged_as']} - review it instead."
+            )
+        if current["resume_advice"]:
+            # The same command on the same video stops the same way: hours
+            # of CPU are not committed to that.
+            raise TrackingJobConflict(
+                f"This match was not resumed. {current['resume_advice']} Dismiss this job "
+                "when you have read it."
             )
         if self.running():
             raise TrackingJobConflict(

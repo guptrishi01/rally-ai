@@ -76,6 +76,7 @@ from tracking.config import (  # noqa: E402
     TrackerConfig,
 )
 from tracking.pipeline import (  # noqa: E402
+    CalibrationFailedError,
     CheckpointMismatchError,
     ManualKeypoints,
     TrackerPipeline,
@@ -743,6 +744,62 @@ def _match_date(args: argparse.Namespace) -> str:
     return found
 
 
+# Written before the error when running the same command again cannot change the
+# outcome. The web app's job list reads it from the job's log (restated as
+# `webapp.tracking_jobs.NO_RESUME_MARKER`; a test holds the two together) and
+# withholds Resume, which runs exactly the same command.
+NO_RESUME_MARKER = "Tracking again will not help: "
+
+
+def no_resume_advice(error: Exception) -> str | None:
+    """Why running the same command again cannot get past an error, if it cannot.
+
+    Only failures that are certain to repeat are named: the same frames give
+    the same calibration, the same folder holds the same model file and the
+    same checkpoints. A full disk, a decode that died or a checkpoint that
+    could not be read back may well go through next time, so they get None.
+
+    Args:
+        error: What stopped the run.
+
+    Returns:
+        A sentence saying why and what to do instead, or None when another
+        run may help.
+    """
+    if isinstance(error, CalibrationFailedError):
+        return (
+            "the court was not found in this video, and another run reads the same frames. "
+            "Use the camera check on the Overview to see what the camera position needs and "
+            "record again, or track from the command line with --keypoints (the court's "
+            "keypoints marked by hand)."
+        )
+    if isinstance(error, CheckpointMismatchError):
+        return (
+            "the progress saved for this video was made with other settings, and another run "
+            "finds the same checkpoints. The message below says how to track again from the "
+            "start."
+        )
+    if isinstance(error, models.ModelError):
+        return (
+            "a model this run was asked to use could not be loaded, and another run looks for "
+            "the same file. Install it as the message below says or choose another ball "
+            "detector, then start the video again (in the dashboard: dismiss this job first)."
+        )
+    if isinstance(error, video_stage.VariableFrameRateError):
+        return (
+            "this video's frame rate varies and this configuration refuses such files; "
+            "another run reads the same file. Convert it to a constant frame rate or record "
+            "again."
+        )
+    return None
+
+
+def _error_exit_text(error: Exception) -> str:
+    """The text an error exit writes: the no-resume line, when one applies, then the error."""
+    advice = no_resume_advice(error)
+    return (f"{NO_RESUME_MARKER}{advice}\n" if advice else "") + f"error: {error}\n"
+
+
 @awake_while
 def main(argv: list[str] | None = None) -> int:
     """Parses the arguments, tracks and stages the match, and reports.
@@ -758,7 +815,12 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
     configure_logging()
     if not args.video.is_file():
-        parser.exit(2, f"error: no such video: {args.video}\n")
+        parser.exit(
+            2,
+            f"{NO_RESUME_MARKER}the video file is not where this run was told to find it. "
+            "Send the video again.\n"
+            f"error: no such video: {args.video}\n",
+        )
     try:
         setup = MatchSetup.from_start_end(
             args.host,
@@ -838,7 +900,7 @@ def main(argv: list[str] | None = None) -> int:
         # WeightsChecksumError): something the user fixes, not a crash. Lines
         # already printed (a fallback, say) go out first, so a log reads in order.
         sys.stdout.flush()
-        parser.exit(2,f"error: {error}\n")
+        parser.exit(2, _error_exit_text(error))
     timing = getattr(used[-1], "last_timing", None) if used else None
     if timing:
         # Per-stage totals; chunk_NNNN_timing.json and timing_summary.json in the work

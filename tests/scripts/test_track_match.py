@@ -140,7 +140,8 @@ def test_lines_printed_before_an_error_exit_reach_the_log_before_it(
 
     def build(_args):
         print("The hybrid stroke classifier was not used.")
-        raise CalibrationFailedError("Re-aim the camera.")
+        # A failure with no "will not help" line, so the error is the whole write.
+        raise track_match.TrackingError("Re-aim the camera.")
 
     monkeypatch.setattr(sys, "stdout", Buffered())
     monkeypatch.setattr(sys, "stderr", Direct())
