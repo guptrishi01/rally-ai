@@ -118,3 +118,41 @@ def test_hover_moves_the_real_mouse_to_a_point_inside_the_element():
 
     assert problems == []
     assert ("move", 150.0, 70.0) in page.calls
+
+
+def _step(name: str) -> dict:
+    return next(step for step in _steps() if step["name"] == name)
+
+
+def test_review_corrections_waits_for_each_answer_it_then_relies_on():
+    """`review-corrections` failed once on a busy machine (2026-12-18).
+
+    It clicked "frame" and asserted the preview 1.5 s later; the first frame
+    of a freshly started server takes ~0.4 s on an idle machine and longer
+    than the pause on a loaded one. Every request the step starts - the
+    shots, the save, the frame - is now waited for by what it puts on (or
+    takes off) the page, and no fixed pause stands in for one.
+    """
+    actions = _step("review-corrections")["actions"]
+    waited = {a["wait_for"] for a in actions if "wait_for" in a}
+    gone = {a["wait_gone"] for a in actions if "wait_gone" in a}
+
+    # The staged list and the match's points are requests too; a click alone
+    # gives each 5 s, which a loaded machine overran.
+    assert "[data-testid='resume-2026-09-02_Sam.json']" in waited
+    assert "[data-testid='toggle-shot-corrections']" in waited
+    assert "[data-testid='shot-corrections']" in waited  # the shots loaded
+    # The save answered: the add-shot row is taken down only on success.
+    # (The history is no signal - at phone width it is there from desktop.)
+    assert "[data-testid='add-shot']" in waited
+    assert "[data-testid='add-shot']" in gone
+    assert "[data-testid='frame-preview'] img" in waited  # the frame arrived
+    assert [a for a in actions if "wait" in a] == []
+
+    def position(key: str, selector: str) -> int:
+        return next(i for i, a in enumerate(actions) if a.get(key) == selector)
+
+    save = next(i for i, a in enumerate(actions) if "has-text('correction')" in a.get("click", ""))
+    frame = next(i for i, a in enumerate(actions) if "has-text('frame')" in a.get("click", ""))
+    assert save < position("wait_gone", "[data-testid='add-shot']") < frame
+    assert frame < position("wait_for", "[data-testid='frame-preview'] img")
