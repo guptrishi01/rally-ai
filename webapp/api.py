@@ -725,16 +725,23 @@ def create_api_blueprint(
 
     @api.put("/matches/<int:match_id>/journal")
     def update_journal(match_id: int):
-        body = request.get_json(force=True, silent=True) or {}
+        """Replaces the journal fields it is sent (text or null); others are kept."""
+        body = request.get_json(force=True, silent=True)
+        if not isinstance(body, dict):
+            return jsonify({"error": "Send the journal as a JSON object."}), 400
+        for name in ("pros", "cons", "notes"):
+            if name in body and body[name] is not None and not isinstance(body[name], str):
+                return jsonify({"error": f"{name} must be text."}), 400
         connection = _connection()
         try:
             try:
+                current = match_stats(connection, match_id).self_assessment
                 update_journal_fields(
                     connection,
                     match_id,
-                    pros=body.get("pros"),
-                    cons=body.get("cons"),
-                    notes=body.get("notes"),
+                    pros=body["pros"] if "pros" in body else current.pros,
+                    cons=body["cons"] if "cons" in body else current.cons,
+                    notes=body["notes"] if "notes" in body else current.notes,
                 )
             except ValueError:
                 return jsonify({"error": "Match not found."}), 404
