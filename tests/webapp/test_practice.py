@@ -32,7 +32,12 @@ from webapp.tracking_jobs import TrackingJobConflict, TrackingJobs
 
 _LAN = {"REMOTE_ADDR": "192.168.1.50"}
 VIDEO = b"wall practice bytes, as the phone holds them " * 40
-PRACTICE = {"kind": "practice", "date": "2026-12-18", "note": "forehands then backhands"}
+PRACTICE = {
+    "kind": "practice",
+    "date": "2026-12-18",
+    "note": "forehands then backhands",
+    "recording_consent": True,
+}
 
 
 class FakeProcess:
@@ -202,7 +207,10 @@ def test_practice_metadata_keeps_only_a_date_and_a_note():
     cleaned = validate_practice_metadata(
         {**PRACTICE, "opponent": "Alex", "result": "W", "note": "  ok  "}
     )
-    assert cleaned == {"kind": "practice", "date": "2026-12-18", "note": "ok"}
+    # The recording-consent tick is kept too: /complete checks it.
+    assert cleaned == {
+        "kind": "practice", "date": "2026-12-18", "note": "ok", "recording_consent": True
+    }
     assert is_practice_metadata(PRACTICE)
     assert not is_practice_metadata({"date": "2026-12-18"})
     assert not is_practice_metadata("practice")

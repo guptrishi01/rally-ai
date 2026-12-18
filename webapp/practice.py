@@ -54,6 +54,7 @@ from werkzeug.utils import secure_filename
 from swingvision_import.review import retry_while_busy
 
 from .integrity import sha256_file
+from .submissions import CONSENT_FIELD, consent_given
 from .tracking_jobs import Process, pid_alive, process_started, tracker_env
 
 logger = logging.getLogger(__name__)
@@ -108,14 +109,17 @@ def is_practice_metadata(raw: object) -> bool:
 def validate_practice_metadata(raw: object) -> dict[str, object]:
     """Validates a practice session's metadata: a date and an optional note.
 
-    Nothing a match asks for (opponent, result, score, consent) is read or
-    kept: a practice session films only the player and is never scored.
+    Nothing a match asks for (opponent, result, score) is read or kept: a
+    practice session films only the player and is never scored. The
+    recording-consent tick is kept (``recording_consent``), since /complete
+    checks it.
 
     Args:
         raw: The submitted metadata, a JSON object with kind "practice".
 
     Returns:
-        {"kind": "practice", "date": ..., "note": ... (only when given)}.
+        {"kind": "practice", "date": ..., "note": ... (only when given),
+        "recording_consent": True (only when ticked)}.
 
     Raises:
         PracticeError: If the date is missing or not a real ISO date, or the
@@ -133,6 +137,10 @@ def validate_practice_metadata(raw: object) -> dict[str, object]:
     except ValueError as exc:
         raise PracticeError(f"date is not a real date: {date}.") from exc
     cleaned: dict[str, object] = {"kind": PRACTICE_KIND, "date": date}
+    # Only the player should be in frame; the tick is their word that anyone
+    # else filmed agreed (checked at /complete, webapp/submissions.py).
+    if consent_given(raw.get(CONSENT_FIELD)):
+        cleaned[CONSENT_FIELD] = True
     note = raw.get("note")
     if note not in (None, ""):
         if not isinstance(note, str):

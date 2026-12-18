@@ -103,6 +103,8 @@ from .submissions import (
     SubmissionStore,
     assembled_uploads,
     check_final_score,
+    consent_given,
+    consent_refusal,
     parse_content_range,
     validate_metadata,
 )
@@ -2041,6 +2043,29 @@ def create_api_blueprint(
         """
         return f"{', '.join(names[:-1])} and {names[-1]}"
 
+    @api.post("/submissions/<submission_id>/consent")
+    def confirm_consent(submission_id: str):
+        """Records the uploader's recording-consent tick on their upload.
+
+        For an upload already on the laptop that was sent without it (an
+        older phone page): /complete refuses it with ``consent: "missing"``
+        and the phone confirms here, then completes - nothing is sent
+        again. Ownership and the staging lock are enforced by
+        require_paired_device, as for every route under a submission.
+        """
+        body = request.get_json(force=True, silent=True) or {}
+        if not consent_given(body.get("recording_consent")):
+            return jsonify(
+                {"error": "Tick the box to confirm everyone filmed agreed to being recorded."}
+            ), 400
+        try:
+            confirmed = submissions.record_consent(submission_id)
+        except SubmissionConflict as exc:
+            return jsonify({"error": str(exc)}), 409
+        if confirmed is None:
+            return _unknown_submission()
+        return jsonify(confirmed.phone_view())
+
     @api.post("/submissions/<submission_id>/complete")
     def complete_submission(submission_id: str):
         submission = submissions.get(submission_id)
@@ -2053,6 +2078,11 @@ def create_api_blueprint(
             # when iOS suspended the page mid-staging, and would otherwise
             # report no flags).
             return jsonify(_already_staged(submission))
+        refusal = consent_refusal(submission.metadata)
+        if refusal is not None:
+            # Checked by the laptop, not only by the phone's form. Nothing is
+            # changed: the phone confirms (POST .../consent) and asks again.
+            return jsonify({"error": refusal, "consent": "missing"}), 409
         # Staging a 10 GB recording takes minutes (hash, copy, re-read). A
         # phone that timed out and retried, or the laptop's "Stage now"
         # pressed meanwhile, must not start a second copy over the first.

@@ -54,7 +54,7 @@ from webapp.app import create_app  # noqa: E402
 from webapp.config import WebAppConfig  # noqa: E402
 
 _MB = 1024 * 1024
-_METADATA = {"date": "2026-12-01", "opponent": "Soak", "result": "W"}
+_METADATA = {"date": "2026-12-01", "opponent": "Soak", "result": "W", "recording_consent": True}
 
 
 class SoakFailure(AssertionError):
@@ -280,7 +280,10 @@ def soak(size: int, chunk: int, seed: int, workdir: Path, stage: bool) -> dict:
         stage_started = time.perf_counter()
         completed = phone.client.post(f"/api/submissions/{sid}/complete", headers=phone.auth())
         _check(completed.status_code == 200, f"/complete answered {completed.get_json()}")
-        manifest = completed.get_json()["manifest"]
+        # The phone's answer carries no laptop paths (Submission.phone_view);
+        # the laptop's inbox has the full manifest.
+        inbox = phone.client.get("/api/companion").get_json()["submissions"]
+        manifest = next(x for x in inbox if x["submission_id"] == sid)["manifest"]
         video = next(f for f in manifest["files"] if f["slot"] == slot)
         _check(
             video["phone_sha256"] == video["server_sha256"] == video["staged_sha256"] == source_sha,
@@ -434,7 +437,10 @@ def soak_practice_http(size: int, chunk: int, seed: int, workdir: Path) -> dict:
             "/api/submissions",
             json_body={
                 "idempotency_key": f"practice-soak-{seed}",
-                "metadata": {"kind": "practice", "date": "2026-12-18", "note": "soak"},
+                "metadata": {
+                    "kind": "practice", "date": "2026-12-18", "note": "soak",
+                    "recording_consent": True,
+                },
             },
         )
         _check(status == 201, f"create answered {status}: {created}")
@@ -523,8 +529,13 @@ _HTTP_KINDS = ("practice", "match-video", "match-export")
 def _http_metadata(kind: str, seed: int) -> dict:
     """The metadata a phone sends for each kind of HTTP soak."""
     if kind == "practice":
-        return {"kind": "practice", "date": "2026-12-18", "note": f"soak {seed}"}
-    metadata = {"date": "2026-12-18", "opponent": f"Soak{seed}", "result": "W"}
+        return {
+            "kind": "practice", "date": "2026-12-18", "note": f"soak {seed}",
+            "recording_consent": True,
+        }
+    metadata = {
+        "date": "2026-12-18", "opponent": f"Soak{seed}", "result": "W", "recording_consent": True
+    }
     if kind == "match-video":
         # No export: the laptop registers the video for tracking (never started).
         metadata.update({"host_name": "Me", "host_starts": "near"})

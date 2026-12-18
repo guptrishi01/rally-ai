@@ -206,6 +206,37 @@ _CHOICE_FIELDS = {
     "guest_hand": (("right", "left"), "guest hand must be right or left."),
 }
 _RATING_FIELDS = ("energy_rating", "mental_rating")
+# The uploader's word that everyone filmed agreed to being recorded
+# (CLAUDE.md, Consent): the phone's tick, kept on the submission only.
+CONSENT_FIELD = "recording_consent"
+_CONSENT_YES = (True, "true", "yes", "on", "1")
+
+
+def consent_given(value: object) -> bool:
+    """Whether a submitted consent answer is a yes (the box was ticked)."""
+    return value in _CONSENT_YES
+
+
+def consent_refusal(metadata: dict) -> str | None:
+    """Why /complete must not keep this upload yet, or None when it may.
+
+    Args:
+        metadata: The submission's stored metadata.
+
+    Returns:
+        The sentence the phone shows (it says what to do next), or None.
+    """
+    if metadata.get(CONSENT_FIELD) is True:
+        return None
+    who = (
+        "that only you are in the video, or that anyone else filmed agreed to it"
+        if metadata.get("kind") == "practice"
+        else "that the other player agreed to being recorded"
+    )
+    return (
+        f"The laptop keeps a recording only with your word {who}. Tick the box "
+        "on the phone and press Confirm - nothing has to be sent again."
+    )
 _SET_NUMBERS = (1, 2, 3)
 _SERVERS = ("me", "opponent")
 _RESULTS = ("W", "L")
@@ -456,6 +487,9 @@ def validate_metadata(raw: object) -> dict[str, object]:
         if not 1 <= rating <= 5:
             raise SubmissionError(f"{name} must be a whole number from 1 to 5.")
         cleaned[name] = rating
+
+    if consent_given(raw.get(CONSENT_FIELD)):
+        cleaned[CONSENT_FIELD] = True
 
     try:
         rally_count = parse_footage_rally_count(raw.get("footage_rally_count"))
@@ -1372,6 +1406,32 @@ class SubmissionStore:
         return True
 
     # --- completion ----------------------------------------------------
+
+    def record_consent(self, submission_id: str) -> Submission | None:
+        """Records the uploader's recording-consent tick on a submission.
+
+        For an upload sent before the phone carried the tick: it is already
+        on the laptop, and must be confirmable rather than stranded. Only
+        this one field changes; the rest of the metadata stays as created.
+
+        Args:
+            submission_id: The submission.
+
+        Returns:
+            The updated submission, or None if the id is unknown.
+
+        Raises:
+            SubmissionConflict: If it is already staged.
+        """
+        with self._lock:
+            submission = self.get(submission_id)
+            if submission is None:
+                return None
+            if submission.state == STATE_STAGED:
+                raise SubmissionConflict("This upload is already on the laptop.")
+            submission.metadata[CONSENT_FIELD] = True
+            self._save(submission)
+            return submission
 
     def mark_staged(
         self,

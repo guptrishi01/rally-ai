@@ -19,6 +19,8 @@ from webapp.pairing import PairingStore
 from webapp.submissions import SubmissionError, SubmissionStore
 
 _GB = 1_000_000_000
+_PRACTICE_META = {"kind": "practice", "date": "2026-12-18", "recording_consent": True}
+_MATCH_META = {"date": "2026-12-18", "opponent": "Alex", "result": "W", "recording_consent": True}
 NINETY_MINUTES_4K60_H264 = 90 * 440 * 1_000_000  # 39.6 GB
 
 
@@ -57,8 +59,8 @@ def _first_chunk(client, token, submission_id, slot, total):
 @pytest.mark.parametrize(
     "metadata",
     [
-        {"kind": "practice", "date": "2026-12-18"},
-        {"date": "2026-12-18", "opponent": "Alex", "result": "W"},
+        _PRACTICE_META,
+        _MATCH_META,
     ],
     ids=["practice", "match"],
 )
@@ -104,8 +106,8 @@ def _free(monkeypatch, free_bytes):
 @pytest.mark.parametrize(
     ("metadata", "accepted"),
     [
-        ({"kind": "practice", "date": "2026-12-18"}, True),
-        ({"date": "2026-12-18", "opponent": "Alex", "result": "W"}, False),
+        (_PRACTICE_META, True),
+        (_MATCH_META, False),
     ],
     ids=["practice-is-moved", "match-is-copied"],
 )
@@ -138,7 +140,7 @@ def test_a_practice_video_still_needs_its_own_size_free(client, token, monkeypat
     _free(monkeypatch, size)  # no margin left
     created = client.post(
         "/api/submissions",
-        json={"idempotency_key": "disk-2", "metadata": {"kind": "practice", "date": "2026-12-18"}},
+        json={"idempotency_key": "disk-2", "metadata": _PRACTICE_META},
         headers=_auth(token),
     )
     response = _first_chunk(client, token, created.get_json()["submission_id"], "a.mov", size)
@@ -176,7 +178,7 @@ def awake_calls(monkeypatch) -> list:
 def test_every_chunk_keeps_the_laptop_awake(client, token, awake_calls):
     created = client.post(
         "/api/submissions",
-        json={"idempotency_key": "awake-1", "metadata": {"kind": "practice", "date": "2026-12-18"}},
+        json={"idempotency_key": "awake-1", "metadata": _PRACTICE_META},
         headers=_auth(token),
     )
     submission_id = created.get_json()["submission_id"]
@@ -217,7 +219,7 @@ def test_a_laptop_killed_mid_staging_an_export_lets_the_phone_finish(
     created = client.post(
         "/api/submissions",
         json={"idempotency_key": "kill-1",
-              "metadata": {"date": "2026-08-06", "opponent": "Alex", "result": "W"}},
+              "metadata": {**_MATCH_META, "date": "2026-08-06"}},
         headers=_auth(token),
     )
     submission_id = created.get_json()["submission_id"]
@@ -300,7 +302,7 @@ def _refused_chunk(client, token, submission_id, total, *, headers=None, environ
 def _practice_submission(client, token) -> str:
     created = client.post(
         "/api/submissions",
-        json={"idempotency_key": "drain", "metadata": {"kind": "practice", "date": "2026-12-18"}},
+        json={"idempotency_key": "drain", "metadata": _PRACTICE_META},
         headers=_auth(token),
     )
     return created.get_json()["submission_id"]
@@ -417,8 +419,8 @@ def test_two_uploads_at_once_cannot_both_count_on_the_same_free_space(tmp_path, 
     are reserved for it until it is staged or dropped."""
     store = SubmissionStore(tmp_path)
     _free(monkeypatch, 45 * _GB)
-    first, _ = store.create({"kind": "practice", "date": "2026-12-18"}, "one")
-    second, _ = store.create({"kind": "practice", "date": "2026-12-18"}, "two")
+    first, _ = store.create(_PRACTICE_META, "one")
+    second, _ = store.create(_PRACTICE_META, "two")
 
     store.write_chunk(first.submission_id, "a.mov", 0, 2, 30 * _GB, b"abc")
     with pytest.raises(submissions_module.InsufficientSpace) as refused:
@@ -436,8 +438,8 @@ def test_a_finished_upload_is_not_held_up_by_another_still_coming(tmp_path, monk
     that one later runs out of room, it is told then)."""
     store = SubmissionStore(tmp_path)
     _free(monkeypatch, 45 * _GB)
-    done, _ = store.create({"date": "2026-12-18", "opponent": "Alex", "result": "W"}, "done")
-    coming, _ = store.create({"kind": "practice", "date": "2026-12-18"}, "coming")
+    done, _ = store.create(_MATCH_META, "done")
+    coming, _ = store.create(_PRACTICE_META, "coming")
     store.write_chunk(done.submission_id, "a.mov", 0, 2, 3, b"abc")
     store.write_chunk(coming.submission_id, "b.mov", 0, 2, 43 * _GB, b"abc")
     _free(monkeypatch, int(43.5 * _GB))  # something else used some since
@@ -499,11 +501,11 @@ def test_a_failed_upload_reserves_nothing(tmp_path, monkeypatch):
     """Critic P20: a failed submission is not coming; it must not hold space."""
     store = SubmissionStore(tmp_path)
     _free(monkeypatch, 45 * _GB)
-    old, _ = store.create({"date": "2026-12-18", "opponent": "Alex", "result": "W"}, "old")
+    old, _ = store.create(_MATCH_META, "old")
     store.write_chunk(old.submission_id, "a.mov", 0, 2, 20 * _GB, b"abc")
     store.mark_failed(old.submission_id, "staged copy did not verify")
 
-    new, _ = store.create({"kind": "practice", "date": "2026-12-18"}, "new")
+    new, _ = store.create(_PRACTICE_META, "new")
     store.write_chunk(new.submission_id, "b.mov", 0, 2, 30 * _GB, b"abc")
 
 
@@ -513,9 +515,9 @@ def test_an_upload_quiet_for_a_day_reserves_nothing(tmp_path, monkeypatch):
     comes back and the disk is full by then, it is told so at that chunk)."""
     store = SubmissionStore(tmp_path)
     _free(monkeypatch, 45 * _GB)
-    old, _ = store.create({"date": "2026-12-18", "opponent": "Alex", "result": "W"}, "old")
+    old, _ = store.create(_MATCH_META, "old")
     store.write_chunk(old.submission_id, "a.mov", 0, 2, 20 * _GB, b"abc")
-    new, _ = store.create({"kind": "practice", "date": "2026-12-18"}, "new")
+    new, _ = store.create(_PRACTICE_META, "new")
 
     _backdate(store, old.submission_id, hours=2)
     with pytest.raises(submissions_module.InsufficientSpace):

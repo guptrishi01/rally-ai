@@ -32,7 +32,7 @@ from webapp.pairing import PairingStore
 from webapp.submissions import Submission
 
 _LAN = {"REMOTE_ADDR": "192.168.1.50"}
-_METADATA = {"date": "2026-08-06", "opponent": "Alex", "result": "W"}
+_METADATA = {"date": "2026-08-06", "opponent": "Alex", "result": "W", "recording_consent": True}
 
 
 @pytest.fixture(autouse=True)

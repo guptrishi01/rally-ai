@@ -23,6 +23,7 @@ _LAN = {"REMOTE_ADDR": "192.168.1.50"}
 STAGED = "2026-08-21_Alex.json"
 VIDEO = b"fake video bytes, the phone's own" * 50
 TRACK_METADATA = {
+    "recording_consent": True,
     "date": "2026-08-21",
     "opponent": "Alex",
     "result": "W",
@@ -228,7 +229,7 @@ def test_the_tracker_answers_are_checked_when_the_phone_creates_the_submission(c
 def test_a_video_alone_without_the_tracker_answers_is_refused_in_words(
     client, token, launcher, webapp_config
 ):
-    metadata = {"date": "2026-08-21", "opponent": "Alex", "result": "W"}
+    metadata = {"date": "2026-08-21", "opponent": "Alex", "result": "W", "recording_consent": True}
     submission_id = _video_submission(client, token, metadata)
     assert client.get("/api/companion").get_json()["submissions"][0]["ready"] is False
 
