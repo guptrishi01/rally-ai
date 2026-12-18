@@ -305,6 +305,57 @@
       }
     },
     {
+      "name": "review-replay-load-retry",
+      "viewports": [
+        "desktop"
+      ],
+      "goto": "/",
+      "settle": 1200,
+      "actions": [
+        {
+          "eval": "() => { const real = window.fetch; window.__failReplay = true; window.fetch = (input, init) => { const url = String(input && input.url ? input.url : input); if (window.__failReplay && /\\/replay(\\?|$)/.test(url)) return Promise.reject(new TypeError('Failed to fetch')); return real(input, init) } }"
+        },
+        {
+          "click": "[data-testid='resume-2026-09-02_Sam.json']"
+        },
+        {
+          "wait": 900
+        },
+        {
+          "click": "[data-testid='toggle-point-replay']"
+        },
+        {
+          "wait_for": "[data-testid='replay-retry']"
+        },
+        {
+          "eval": "() => { window.__failReplay = false }"
+        },
+        {
+          "click": "[data-testid='replay-retry']"
+        },
+        {
+          "wait_for": "[data-testid='replay-canvas'] canvas"
+        },
+        {
+          "wait": 600
+        }
+      ],
+      "assert": {
+        "selector_absent": [
+          "[data-testid='replay-retry']"
+        ],
+        "selector_present": [
+          "[data-testid='point-replay']"
+        ],
+        "text_absent": [
+          "undefined",
+          "NaN",
+          "[object Object]"
+        ],
+        "no_horizontal_scroll": true
+      }
+    },
+    {
       "name": "review-corrections",
       "goto": "/",
       "settle": 1200,
@@ -1129,6 +1180,51 @@
           "NaN",
           "[object Object]",
           "FAINT: BOUNCE NOT MEASURED"
+        ],
+        "no_horizontal_scroll": true
+      }
+    },
+    {
+      "name": "placement-load-retry",
+      "viewports": [
+        "desktop"
+      ],
+      "goto": "/",
+      "settle": 800,
+      "actions": [
+        {
+          "eval": "() => { const real = window.fetch; window.__failPlacement = true; window.fetch = (input, init) => { const url = String(input && input.url ? input.url : input); if (window.__failPlacement && /\\/placement$/.test(url)) return Promise.reject(new TypeError('Failed to fetch')); return real(input, init) } }"
+        },
+        {
+          "click": "header nav button:nth-child(3)"
+        },
+        {
+          "wait_for": "[data-testid='placement-retry']"
+        },
+        {
+          "eval": "() => { window.__failPlacement = false }"
+        },
+        {
+          "click": "[data-testid='placement-retry']"
+        },
+        {
+          "wait_for": "[data-testid='placement-who-opponent']"
+        },
+        {
+          "wait": 500
+        }
+      ],
+      "assert": {
+        "selector_absent": [
+          "[data-testid='placement-retry']"
+        ],
+        "selector_present": [
+          "[data-testid='placement-who-opponent']"
+        ],
+        "text_absent": [
+          "undefined",
+          "NaN",
+          "[object Object]"
         ],
         "no_horizontal_scroll": true
       }
