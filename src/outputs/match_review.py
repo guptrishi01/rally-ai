@@ -291,7 +291,8 @@ def stats_at(doc: Mapping, t: float) -> dict:
     Returns:
         points_started, current_point (its id, None between points),
         shots (in points), rally_shots (the current point's rally so far: its
-        last serve attempt and what followed, a fault before it not counted), strokes (the tracked player's, by group), serve (first
+        last serve attempt and what followed, a fault before it not counted),
+        strokes (the tracked player's, by group), serve (first
         serves of the tracked player's service points: in / out / unknown),
         confirmed (finished points: won / lost by a confirmed winner, and
         awaiting review), bounces (seen / estimated so far).
