@@ -1,0 +1,83 @@
+# requirements.lock - every package requirements-dev.txt (and so requirements.txt) installs,
+# direct and transitive, each at its exact version. docs/engineering-rubric.md 6.8.
+# Resolved on Python 3.13.5, platform Windows 11 x86_64 (win_amd64),
+# 2026-12-18, from the environment the project runs in: walked from the requirement files
+# through each installed package's own declared requirements (environment markers evaluated
+# for this platform), not a pip freeze of everything on the machine. On another platform
+# markers can differ (colorama is here only because this is Windows).
+# torch is PyTorch's CPU build, which is not on PyPI. Install with:
+#   python -m pip install -r requirements.lock --extra-index-url https://download.pytorch.org/whl/cpu
+# then `python -m playwright install chromium webkit` for the behaviour checks.
+# No hashes: see docs/engineering-rubric.md 6.8.
+
+annotated-types==0.6.0  # via pydantic
+anthropic==0.121.0  # direct (requirements.txt)
+anyio==4.14.2  # via anthropic, httpx
+blinker==1.9.0  # via flask
+certifi==2025.7.14  # via httpcore, httpx, requests
+charset-normalizer==3.3.2  # via requests
+click==8.4.2  # via flask
+colorama==0.4.6  # via click, pytest
+contourpy==1.3.2  # via matplotlib
+coverage==7.15.4  # via pytest-cov
+cycler==0.12.1  # via matplotlib
+distro==1.9.0  # via anthropic
+docstring_parser==0.18.0  # via anthropic
+et_xmlfile==2.0.0  # via openpyxl
+filelock==4.2.4  # via torch
+Flask==3.1.3  # direct (requirements.txt)
+flatbuffers==25.12.19  # via onnxruntime
+fonttools==4.59.0  # via matplotlib
+fsspec==2026.9.0  # via torch
+greenlet==3.5.5  # via playwright
+h11==0.16.0  # via httpcore
+httpcore==1.0.9  # via httpx
+httpx==0.28.1  # direct (requirements-dev.txt); via anthropic, ultralytics-platform
+idna==3.7  # via anyio, httpx, requests
+imageio-ffmpeg==0.6.0  # direct (requirements.txt)
+iniconfig==2.3.0  # via pytest
+itsdangerous==2.2.0  # via flask
+Jinja2==3.1.6  # direct (requirements.txt); via flask, torch
+jiter==0.16.0  # via anthropic
+kiwisolver==1.4.8  # via matplotlib
+MarkupSafe==3.0.3  # via flask, jinja2, werkzeug
+matplotlib==3.10.6  # via ultralytics
+mpmath==1.3.0  # via sympy
+networkx==3.7  # via torch
+numpy==2.3.2  # direct (requirements.txt); via contourpy, matplotlib, onnxruntime, opencv-python, torchvision, ultralytics, ultralytics-thop
+nvidia-ml-py==13.615.71  # via ultralytics
+onnxruntime==1.32.0  # direct (requirements.txt)
+opencv-python==5.1.0.95  # direct (requirements.txt); via ultralytics
+openpyxl==3.1.5  # direct (requirements.txt)
+packaging==24.2  # direct (requirements-dev.txt); via matplotlib, onnxruntime, pytest
+pillow==11.3.0  # via matplotlib, torchvision, ultralytics
+playwright==1.62.0  # direct (requirements-dev.txt)
+pluggy==1.5.0  # via pytest, pytest-cov
+polars==2.2.0  # via ultralytics
+polars-runtime-32==2.2.0  # via polars
+protobuf==7.36.2  # via onnxruntime
+psutil==7.0.0  # direct (requirements-dev.txt); via ultralytics
+pydantic==2.11.7  # via anthropic
+pydantic_core==2.33.2  # via pydantic
+pyee==13.0.1  # via playwright
+Pygments==2.19.1  # via pytest
+pyparsing==3.2.3  # via matplotlib
+pytest==9.1.1  # direct (requirements-dev.txt); via pytest-cov
+pytest-cov==7.1.0  # direct (requirements-dev.txt)
+python-dateutil==2.9.0.post0  # via matplotlib
+python-dotenv==1.2.3  # direct (requirements.txt)
+requests==2.34.2  # via ultralytics
+ruff==0.16.1  # direct (requirements-dev.txt)
+setuptools==78.1.1  # via torch
+six==1.17.0  # via python-dateutil
+sniffio==1.3.1  # via anthropic
+sympy==1.14.0  # via torch
+torch==2.15.0+cpu  # direct (requirements.txt); via torchvision, ultralytics, ultralytics-thop
+torchvision==0.29.2  # via ultralytics
+typing_extensions==4.16.0  # via anthropic, pydantic, pydantic-core, pyee, torch, typing-inspection
+typing-inspection==0.4.0  # via pydantic
+ultralytics==8.4.218  # direct (requirements.txt)
+ultralytics-platform==0.1.121  # via ultralytics
+ultralytics-thop==2.2.5  # via ultralytics
+urllib3==2.5.0  # via requests
+Werkzeug==3.1.8  # direct (requirements.txt); via flask
