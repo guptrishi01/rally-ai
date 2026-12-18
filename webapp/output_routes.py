@@ -42,6 +42,9 @@ from .uploads import match_slug
 logger = logging.getLogger(__name__)
 
 
+EXPORT_FORMATS = ("json", "csv")
+
+
 def _download(document: dict, stem: str, fmt: str) -> Response:
     """The export as a JSON file or a zip of CSV tables."""
     if fmt == "csv":
@@ -78,16 +81,30 @@ def register_output_routes(
     """
     jobs = JobRegistry()
 
+    def _format():
+        """The requested format, or None for one that is not offered."""
+        fmt = request.args.get("format", "json")
+        return fmt if fmt in EXPORT_FORMATS else None
+
+    def _bad_format():
+        return jsonify({"error": "format must be json or csv."}), 400
+
     @api.get("/pending/<path:json_filename>/export")
     def export_pending(json_filename: str):
+        fmt = _format()
+        if fmt is None:
+            return _bad_format()
         json_path = resolve_pending(json_filename)
         if json_path is None:
             return jsonify({"error": "Pending match not found."}), 404
         document = raw_export.export_staged(json_path, pipeline)
-        return _download(document, json_path.stem, request.args.get("format", "json"))
+        return _download(document, json_path.stem, fmt)
 
     @api.get("/matches/<int:match_id>/export")
     def export_match(match_id: int):
+        fmt = _format()
+        if fmt is None:
+            return _bad_format()
         connection = get_connection(import_config.db_path, import_config.schema_path)
         try:
             try:
@@ -98,7 +115,7 @@ def register_output_routes(
                 return jsonify({"error": "Match not found."}), 404
         finally:
             connection.close()
-        return _download(document, f"match_{match_id}", request.args.get("format", "json"))
+        return _download(document, f"match_{match_id}", fmt)
 
     def _match_source(match_id: int):
         """(record, video, highlights folder, reason): what a reel needs."""
