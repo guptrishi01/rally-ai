@@ -82,6 +82,34 @@
       }
     },
     {
+      "name": "staged-already-loaded",
+      "viewports": [
+        "desktop"
+      ],
+      "goto": "/",
+      "settle": 800,
+      "actions": [
+        {
+          "wait_for": "[data-testid='resume-2026-09-02_Sam.json']"
+        },
+        {
+          "wait": 300
+        }
+      ],
+      "assert": {
+        "selector_present": [
+          "[data-testid='loaded-2026-08-14_Alex.json']"
+        ],
+        "selector_absent": [
+          "[data-testid='resume-2026-08-14_Alex.json']"
+        ],
+        "text_present": [
+          "cannot be loaded again"
+        ],
+        "no_horizontal_scroll": true
+      }
+    },
+    {
       "name": "track-intake",
       "goto": "/",
       "settle": 1200,

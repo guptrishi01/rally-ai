@@ -136,6 +136,10 @@ export interface StagedMatch {
   confirmed_by_footage: number
   /** "tracker" when staged from video by the independent tracker. */
   source: 'export' | 'tracker'
+  /** Already in the database (staged before loaded_match_id existed). */
+  loaded?: boolean
+  /** Why a loaded file cannot be reviewed or loaded again. */
+  note?: string
 }
 
 export interface FlaggedPointShot {

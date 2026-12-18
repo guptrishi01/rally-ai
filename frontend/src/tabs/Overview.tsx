@@ -404,13 +404,22 @@ export default function Overview({ onMatchFinalized }: OverviewProps) {
                         Label for the benchmark
                       </a>
                     )}
-                    <button
-                      className="btn btn-ghost btn-sm"
-                      data-testid={`resume-${match.json_filename}`}
-                      onClick={() => resumeReview(match.json_filename)}
-                    >
-                      Resume review
-                    </button>
+                    {match.loaded ? (
+                      <p
+                        className="max-w-[44ch] text-[13px] text-[var(--color-dim)]"
+                        data-testid={`loaded-${match.json_filename}`}
+                      >
+                        {match.note}
+                      </p>
+                    ) : (
+                      <button
+                        className="btn btn-ghost btn-sm"
+                        data-testid={`resume-${match.json_filename}`}
+                        onClick={() => resumeReview(match.json_filename)}
+                      >
+                        Resume review
+                      </button>
+                    )}
                   </div>
                 </div>
               ))}

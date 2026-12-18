@@ -51,7 +51,7 @@ from stats.queries import (
 from swingvision_import import corrections, footage, games_review
 from swingvision_import.config import ImportConfig
 from swingvision_import.db import get_connection
-from swingvision_import.load import EmptyReconstructionError
+from swingvision_import.load import EmptyReconstructionError, is_loaded
 from swingvision_import.parse import SwingVisionParser, UnreadableExportError
 from swingvision_import.pipeline import SwingVisionImportPipeline
 from swingvision_import.records import MatchRecord, parse_footage_rally_count
@@ -2377,34 +2377,56 @@ def create_api_blueprint(
         pending_dir = import_config.pending_dir
         if not pending_dir.is_dir():
             return jsonify([])
-        staged = []
+        records = []
         for json_path in sorted(pending_dir.glob("*.json")):
             try:
-                record = load_pending(json_path)
+                records.append((json_path, load_pending(json_path)))
             except (OSError, ValueError):
                 continue  # a half-written or hand-edited file isn't fatal here
-            if record.loaded_match_id is not None:
-                continue  # finalized: it is in the stats now, not waiting on review
-            points = [p for set_record in record.sets for p in set_record.points]
-            staged.append(
-                {
-                    "json_filename": json_path.name,
-                    "date": record.date,
-                    "opponent": record.opponent,
-                    "total_points": len(points),
-                    # The same count finalize() gates on, so "0 left" really
-                    # means it can be finalized.
-                    "flags_remaining": len(unresolved_flags(record)),
-                    # Open "Games & sets" discrepancies: finalize gates on
-                    # these too.
-                    "games_remaining": len(games_review.unresolved(record)),
-                    "loaded": False,
-                    "confirmed_by_footage": sum(1 for p in points if p.confirmed_by == "footage"),
-                    # Tracked from video rather than imported from an export.
-                    "source": "tracker" if record.tracking else "export",
-                }
-            )
+        claimed = frozenset(
+            r.loaded_match_id for _, r in records if r.loaded_match_id is not None
+        )
+        connection = _connection() if import_config.db_path.exists() else None
+        staged = []
+        try:
+            for json_path, record in records:
+                if record.loaded_match_id is not None:
+                    continue  # finalized: it is in the stats now, not waiting on review
+                # Finalized before loaded_match_id was recorded: finalize would
+                # refuse it, so it is listed as loaded, with why, not as waiting.
+                legacy = connection is not None and is_loaded(connection, record, claimed)
+                staged.append(_pending_entry(json_path, record, legacy))
+        finally:
+            if connection is not None:
+                connection.close()
         return jsonify(staged)
+
+    def _pending_entry(json_path: Path, record, legacy: bool) -> dict:
+        """One staged match as GET /api/pending lists it."""
+        points = [p for set_record in record.sets for p in set_record.points]
+        entry = {
+            "json_filename": json_path.name,
+            "date": record.date,
+            "opponent": record.opponent,
+            "total_points": len(points),
+            # The same count finalize() gates on, so "0 left" really
+            # means it can be finalized.
+            "flags_remaining": len(unresolved_flags(record)),
+            # Open "Games & sets" discrepancies: finalize gates on these too.
+            "games_remaining": len(games_review.unresolved(record)),
+            "loaded": legacy,
+            "confirmed_by_footage": sum(1 for p in points if p.confirmed_by == "footage"),
+            # Tracked from video rather than imported from an export.
+            "source": "tracker" if record.tracking else "export",
+        }
+        if legacy:
+            entry["note"] = (
+                f"A match on {record.date} against {record.opponent} is already in your "
+                "stats, and this file was staged before Rally AI recorded which match it "
+                "became - so it cannot be loaded again. If it is a different match, stage "
+                "it again with its own date or opponent."
+            )
+        return entry
 
     @api.get("/pending/<path:json_filename>")
     def pending_detail(json_filename: str):
