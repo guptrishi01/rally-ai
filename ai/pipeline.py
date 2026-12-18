@@ -17,6 +17,7 @@ from pathlib import Path
 
 from stats.models import MatchStats
 from stats.queries import match_stats
+from swingvision_import.games_review import not_played_points
 from swingvision_import.review import load_pending, pending_path_for_match
 
 from .client import AnthropicClientLike
@@ -50,10 +51,16 @@ def _lookup_shot_pattern_summary(
     if path is None:
         return None
     try:
-        return load_pending(path).shot_pattern_summary
+        record = load_pending(path)
     except (OSError, ValueError, TypeError) as exc:
         logger.info("Couldn't load shot_pattern_summary from %s: %s", path, exc)
         return None
+    if not_played_points(record):
+        # Computed at staging over every point; the review has since marked
+        # some as not played, so the figure no longer describes the match.
+        logger.info("shot_pattern_summary for %s left out: points were set aside", path)
+        return None
+    return record.shot_pattern_summary
 
 
 def stats_fingerprint(stats: MatchStats) -> str:
