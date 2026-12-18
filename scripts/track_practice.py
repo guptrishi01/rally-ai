@@ -54,6 +54,7 @@ from tracking.practice.pipeline import (  # noqa: E402
     PracticeProgress,
     PracticeStages,
 )
+from tracking.practice.positions import positions_statement  # noqa: E402
 from tracking.practice.session import load_session  # noqa: E402
 
 
@@ -135,6 +136,7 @@ def summary_lines(session: dict) -> list[str]:
             f"Tempo: median {tempo['median']:.2f}s between hits (IQR {tempo['iqr']:.2f}s, "
             f"n={tempo['n']})"
         )
+    lines.append(f"Positions: {positions_statement(session)}")
     if "position_m" in stats:
         position = stats["position_m"]
         lines.append(
