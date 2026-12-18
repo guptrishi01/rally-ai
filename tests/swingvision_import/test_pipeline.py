@@ -2198,3 +2198,54 @@ def test_suggest_skips_a_point_marked_as_not_played(synthetic_non_pro_xlsx, impo
     pipeline.suggest(client, json_path)
 
     assert len(client.messages.calls) == len(flagged) - 1
+
+
+def _mark_not_in_footage(json_path):
+    record = load_pending(json_path)
+    for set_record in record.sets:
+        for point in set_record.points:
+            SwingVisionImportPipeline._apply_not_in_footage(point, "not in the rallies-only cut")
+    save_pending(record, json_path.parent)
+
+
+def test_a_point_not_in_the_rallies_only_video_is_checked_against_the_full_recording(
+    timed_xlsx, import_config, tmp_path, monkeypatch
+):
+    """not_in_footage is a fact about that video, not about the point (critic S1)."""
+    pipeline = SwingVisionImportPipeline(import_config)
+    json_path = _stage_timed(pipeline, timed_xlsx)
+    _mark_not_in_footage(json_path)
+    monkeypatch.setattr(footage, "ffmpeg_exe", lambda: "ffmpeg")
+    monkeypatch.setattr(footage, "probe_duration", lambda *a, **k: 10_000.0)
+    client = _StubFootageClient([{"confidence": "low"}] * 5)
+
+    summary = pipeline.verify_footage(
+        client, json_path, [tmp_path / "video.mp4"], frame_source=_no_frames
+    )
+
+    assert summary.checked == 2 and client.calls >= 2
+    verdicts = {
+        p.footage_check["verdict"] for s in load_pending(json_path).sets for p in s.points
+    }
+    assert "not_in_footage" not in verdicts
+
+
+def test_a_rallies_only_run_does_not_search_again_for_a_point_it_could_not_find(
+    timed_xlsx, import_config, tmp_path, monkeypatch
+):
+    pipeline = SwingVisionImportPipeline(import_config)
+    json_path = _stage_timed(pipeline, timed_xlsx)
+    _mark_not_in_footage(json_path)
+    monkeypatch.setattr(footage, "ffmpeg_exe", lambda: "ffmpeg")
+    monkeypatch.setattr(footage, "probe_duration", lambda *a, **k: 5.0)
+    client = _StubFootageClient([])
+
+    summary = pipeline.verify_footage(
+        client,
+        json_path,
+        [tmp_path / "video.mp4"],
+        footage_config=footage.FootageConfig(source="condensed_rallies"),
+        frame_source=_no_frames,
+    )
+
+    assert summary.checked == 0 and client.calls == 0
