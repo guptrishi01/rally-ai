@@ -1099,6 +1099,266 @@
       }
     },
     {
+      "name": "journal-load-retry",
+      "viewports": [
+        "desktop"
+      ],
+      "goto": "/",
+      "settle": 800,
+      "actions": [
+        {
+          "click": "header nav button:nth-child(2)"
+        },
+        {
+          "wait_gone": "main .shimmer"
+        },
+        {
+          "click": "header nav button:nth-child(1)"
+        },
+        {
+          "wait": 400
+        },
+        {
+          "offline": true
+        },
+        {
+          "click": "header nav button:nth-child(2)"
+        },
+        {
+          "wait_for": "[data-testid='load-retry']"
+        },
+        {
+          "expect_text": "Could not load"
+        },
+        {
+          "offline": false
+        },
+        {
+          "click": "[data-testid='load-retry']"
+        },
+        {
+          "wait_gone": "[data-testid='load-retry']"
+        },
+        {
+          "wait_gone": "main .shimmer"
+        },
+        {
+          "expect_text": "What you felt, beside what happened.",
+          "timeout": 20000
+        },
+        {
+          "wait": 400
+        }
+      ],
+      "assert": {
+        "selector_absent": [
+          "[data-testid='load-retry']",
+          "main .shimmer"
+        ],
+        "text_present": [
+          "What you felt, beside what happened."
+        ],
+        "text_absent": [
+          "Could not load",
+          "undefined",
+          "NaN",
+          "[object Object]"
+        ],
+        "no_horizontal_scroll": true
+      }
+    },
+    {
+      "name": "statistics-load-retry",
+      "viewports": [
+        "desktop"
+      ],
+      "goto": "/",
+      "settle": 800,
+      "actions": [
+        {
+          "click": "header nav button:nth-child(3)"
+        },
+        {
+          "wait_gone": "main .shimmer"
+        },
+        {
+          "click": "header nav button:nth-child(1)"
+        },
+        {
+          "wait": 400
+        },
+        {
+          "offline": true
+        },
+        {
+          "click": "header nav button:nth-child(3)"
+        },
+        {
+          "wait_for": "[data-testid='load-retry']"
+        },
+        {
+          "expect_text": "Could not load"
+        },
+        {
+          "offline": false
+        },
+        {
+          "click": "[data-testid='load-retry']"
+        },
+        {
+          "wait_gone": "[data-testid='load-retry']"
+        },
+        {
+          "wait_gone": "main .shimmer"
+        },
+        {
+          "expect_text": "The numbers, and where they came from.",
+          "timeout": 20000
+        },
+        {
+          "wait": 400
+        }
+      ],
+      "assert": {
+        "selector_absent": [
+          "[data-testid='load-retry']",
+          "main .shimmer"
+        ],
+        "text_present": [
+          "The numbers, and where they came from."
+        ],
+        "text_absent": [
+          "Could not load",
+          "undefined",
+          "NaN",
+          "[object Object]"
+        ],
+        "no_horizontal_scroll": true
+      }
+    },
+    {
+      "name": "film-load-retry",
+      "viewports": [
+        "desktop"
+      ],
+      "goto": "/",
+      "settle": 800,
+      "actions": [
+        {
+          "click": "header nav button:nth-child(4)"
+        },
+        {
+          "wait_gone": "main .shimmer"
+        },
+        {
+          "click": "header nav button:nth-child(1)"
+        },
+        {
+          "wait": 400
+        },
+        {
+          "offline": true
+        },
+        {
+          "click": "header nav button:nth-child(4)"
+        },
+        {
+          "wait_for": "[data-testid='load-retry']"
+        },
+        {
+          "expect_text": "Could not load"
+        },
+        {
+          "offline": false
+        },
+        {
+          "click": "[data-testid='load-retry']"
+        },
+        {
+          "wait_gone": "[data-testid='load-retry']"
+        },
+        {
+          "wait_gone": "main .shimmer"
+        },
+        {
+          "expect_text": "The footage behind the flags.",
+          "timeout": 20000
+        },
+        {
+          "wait": 400
+        }
+      ],
+      "assert": {
+        "selector_absent": [
+          "[data-testid='load-retry']",
+          "main .shimmer"
+        ],
+        "text_present": [
+          "The footage behind the flags."
+        ],
+        "text_absent": [
+          "Could not load",
+          "undefined",
+          "NaN",
+          "[object Object]"
+        ],
+        "no_horizontal_scroll": true
+      }
+    },
+    {
+      "name": "overview-load-retry",
+      "viewports": [
+        "desktop"
+      ],
+      "goto": "/",
+      "settle": 800,
+      "actions": [
+        {
+          "wait_for": "header nav button:nth-child(2)"
+        },
+        {
+          "click": "header nav button:nth-child(2)"
+        },
+        {
+          "offline": true
+        },
+        {
+          "click": "header nav button:nth-child(1)"
+        },
+        {
+          "wait_for": "[data-testid='load-retry']"
+        },
+        {
+          "expect_text": "Could not load"
+        },
+        {
+          "offline": false
+        },
+        {
+          "click": "[data-testid='load-retry']"
+        },
+        {
+          "wait_gone": "[data-testid='load-retry']"
+        },
+        {
+          "wait": 600
+        }
+      ],
+      "assert": {
+        "selector_absent": [
+          "[data-testid='load-retry']"
+        ],
+        "text_absent": [
+          "Could not load",
+          "Nothing on record yet",
+          "undefined",
+          "NaN",
+          "[object Object]"
+        ],
+        "no_horizontal_scroll": true
+      }
+    },
+    {
       "name": "setup-check",
       "goto": "/",
       "settle": 1200,
