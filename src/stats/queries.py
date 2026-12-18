@@ -622,7 +622,11 @@ def career_stats_from_matches(stats: list[MatchStats]) -> CareerStats:
 
     rated = [m for m in stats if m.point_outcomes.points_won_pct is not None]
     best = max(rated, key=lambda m: m.point_outcomes.points_won_pct) if rated else None
-    most_aces = max(stats, key=lambda m: m.serving.aces)
+    # Latest first, so a tie names the most recent match; no ace at all
+    # is no highlight (a "most aces: 0" would single out a match for nothing).
+    most_aces = max(reversed(by_date), key=lambda m: m.serving.aces)
+    if most_aces.serving.aces == 0:
+        most_aces = None
 
     return CareerStats(
         total_matches=total,
@@ -654,7 +658,9 @@ def career_stats_from_matches(stats: list[MatchStats]) -> CareerStats:
             opponent=most_aces.opponent,
             value=most_aces.serving.aces,
             label="Most aces",
-        ),
+        )
+        if most_aces is not None
+        else None,
     )
 
 

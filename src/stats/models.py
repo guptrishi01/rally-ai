@@ -261,8 +261,8 @@ class CareerStats:
             points.
         best_match_by_points_won_pct: The match with the highest PW%, or
             None if there are no matches.
-        most_aces_in_a_match: The match with the most aces, or None if
-            there are no matches.
+        most_aces_in_a_match: The match with the most aces (the latest
+            on a tie), or None if there are no matches or no aces.
     """
 
     total_matches: int
