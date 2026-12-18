@@ -26,6 +26,8 @@ type Who = 'both' | 'host' | 'guest'
 
 interface Mark {
   index: number
+  /** Position in time order among all landings. */
+  order: number
   t: number
   x: number
   y: number
@@ -116,6 +118,7 @@ export default function CourtMap({ doc, t }: { doc: MatchReviewDocument; t: numb
       const stroke = s.stroke[i] && s.stroke[i] !== 'Unclear' ? s.stroke[i] : 'stroke unknown'
       marks.push({
         index: i,
+        order: 0,
         t: at,
         x: where[0],
         y: where[1],
@@ -130,7 +133,9 @@ export default function CourtMap({ doc, t }: { doc: MatchReviewDocument; t: numb
         } · ${s.result[i] ?? 'result unknown'}`,
       })
     }
-    return marks.sort((a, b) => a.t - b.t)
+    marks.sort((a, b) => a.t - b.t)
+    marks.forEach((m, i) => (m.order = i))
+    return marks
   }, [s, host, guest])
   const times = useMemo(() => all.map((m) => m.t), [all])
   const shownCount = lastAtOrBefore(times, t) + 1
@@ -142,6 +147,17 @@ export default function CourtMap({ doc, t }: { doc: MatchReviewDocument; t: numb
         .filter((m) => estimates || !m.estimated),
     [all, shownCount, who, estimates],
   )
+  // Marks older than 1.5 s only change when a shot is hit, so they are drawn
+  // once per shot rather than on every tick of the clock.
+  const settledCount = lastAtOrBefore(times, t - 1.5) + 1
+  const settled = useMemo(
+    () =>
+      shown
+        .filter((m) => m.order < settledCount)
+        .map((m) => <Shape key={m.index} m={m} r={5} recent={false} />),
+    [shown, settledCount],
+  )
+  const recent = shown.filter((m) => m.order >= settledCount)
   const seen = shown.filter((m) => !m.estimated).length
   const counts: Record<string, number> = {}
   for (const m of shown) counts[m.group] = (counts[m.group] ?? 0) + 1
@@ -193,8 +209,9 @@ export default function CourtMap({ doc, t }: { doc: MatchReviewDocument; t: numb
         <text x={sx(HALF_DOUBLES + 0.25)} y={sy(NET) - 5} textAnchor="end" className="placement-label">
           net
         </text>
-        {shown.map((m) => (
-          <Shape key={m.index} m={m} r={5} recent={t - m.t < 1.5} />
+        {settled}
+        {recent.map((m) => (
+          <Shape key={m.index} m={m} r={5} recent />
         ))}
       </svg>
       <p className="num mt-2 text-[12px]" data-testid="court-count">

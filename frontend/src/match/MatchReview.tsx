@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from 'react'
+import { memo, useCallback, useEffect, useRef, useState } from 'react'
 import { clock, fitPicture } from '../practice/reviewMath'
 import CourtMap from './CourtMap'
 import { drawMatchFrame } from './matchDraw'
@@ -154,14 +154,15 @@ export default function MatchReview({ file }: Props) {
     }
   }, [doc, draw])
 
-  function seek(to: number) {
-    const video = videoRef.current
-    if (video && doc?.video_available && !videoFailed) {
-      video.currentTime = Math.max(0, to)
-    } else {
-      setT(Math.max(0, to))
-    }
-  }
+  const playable = Boolean(doc?.video_available) && !videoFailed
+  const seek = useCallback(
+    (to: number) => {
+      const video = videoRef.current
+      if (video && playable) video.currentTime = Math.max(0, to)
+      else setT(Math.max(0, to))
+    },
+    [playable],
+  )
 
   if (error) {
     return (
@@ -357,55 +358,72 @@ export default function MatchReview({ file }: Props) {
         </aside>
       </div>
 
-      <section className="panel mt-6 p-5" aria-label="Points">
-        <p className="eyebrow">Points ({doc.counts.points})</p>
-        <div className="mt-3 max-h-[420px] overflow-auto">
-          <table className="w-full text-left text-[13px]" data-testid="match-review-points">
-            <thead className="text-[11px] text-[var(--color-dim)]">
-              <tr>
-                <th className="py-1 pr-3 font-normal">Point</th>
-                <th className="py-1 pr-3 font-normal">Starts</th>
-                <th className="py-1 pr-3 font-normal">Server</th>
-                <th className="py-1 pr-3 font-normal">Shots</th>
-                <th className="py-1 font-normal">Winner</th>
-              </tr>
-            </thead>
-            <tbody>
-              {p.id.map((id, i) => {
-                const confirmed = WINNER_WORDS[p.status[i]]
-                const winner = p.winner[i]
-                return (
-                  <tr
-                    key={id}
-                    data-point={id}
-                    className={i === currentIndex ? 'bg-[var(--color-paper-3)]' : undefined}
-                  >
-                    <td className="num py-1 pr-3">
-                      set {p.set[i]} &middot; game {p.game[i]}
-                    </td>
-                    <td className="num py-1 pr-3">
-                      <button className="link" onClick={() => seek(p.start[i] - 2)}>
-                        {clock(p.start[i])}
-                      </button>
-                    </td>
-                    <td className="py-1 pr-3">{p.server[i] === 'host' ? host : guest}</td>
-                    <td className="num py-1 pr-3">{p.rally_length[i] ?? '?'}</td>
-                    <td className="py-1" data-winner={confirmed && winner !== null ? String(winner) : 'none'}>
-                      {confirmed && winner !== null ? (
-                        `${winner ? host : guest} (${confirmed})`
-                      ) : (
-                        <span className="text-[var(--color-dim)]">
-                          {p.status[i] === 'unknown' ? 'no confident winner' : 'awaiting review'}
-                        </span>
-                      )}
-                    </td>
-                  </tr>
-                )
-              })}
-            </tbody>
-          </table>
-        </div>
-      </section>
+      <PointsTable doc={doc} currentIndex={currentIndex} onSeek={seek} />
     </main>
   )
 }
+
+/** Every point, its start (a link that seeks there) and a winner only once confirmed. */
+const PointsTable = memo(function PointsTable({
+  doc,
+  currentIndex,
+  onSeek,
+}: {
+  doc: MatchReviewDocument
+  currentIndex: number
+  onSeek: (t: number) => void
+}) {
+  const p = doc.points
+  const { host, guest } = doc.players
+  return (
+    <section className="panel mt-6 p-5" aria-label="Points">
+      <p className="eyebrow">Points ({doc.counts.points})</p>
+      <div className="mt-3 max-h-[420px] overflow-auto">
+        <table className="w-full text-left text-[13px]" data-testid="match-review-points">
+          <thead className="text-[11px] text-[var(--color-dim)]">
+            <tr>
+              <th className="py-1 pr-3 font-normal">Point</th>
+              <th className="py-1 pr-3 font-normal">Starts</th>
+              <th className="py-1 pr-3 font-normal">Server</th>
+              <th className="py-1 pr-3 font-normal">Shots</th>
+              <th className="py-1 font-normal">Winner</th>
+            </tr>
+          </thead>
+          <tbody>
+            {p.id.map((id, i) => {
+              const confirmed = WINNER_WORDS[p.status[i]]
+              const winner = p.winner[i]
+              return (
+                <tr
+                  key={id}
+                  data-point={id}
+                  className={i === currentIndex ? 'bg-[var(--color-paper-3)]' : undefined}
+                >
+                  <td className="num py-1 pr-3">
+                    set {p.set[i]} &middot; game {p.game[i]}
+                  </td>
+                  <td className="num py-1 pr-3">
+                    <button className="link" onClick={() => onSeek(p.start[i] - 2)}>
+                      {clock(p.start[i])}
+                    </button>
+                  </td>
+                  <td className="py-1 pr-3">{p.server[i] === 'host' ? host : guest}</td>
+                  <td className="num py-1 pr-3">{p.rally_length[i] ?? '?'}</td>
+                  <td className="py-1" data-winner={confirmed && winner !== null ? String(winner) : 'none'}>
+                    {confirmed && winner !== null ? (
+                      `${winner ? host : guest} (${confirmed})`
+                    ) : (
+                      <span className="text-[var(--color-dim)]">
+                        {p.status[i] === 'unknown' ? 'no confident winner' : 'awaiting review'}
+                      </span>
+                    )}
+                  </td>
+                </tr>
+              )
+            })}
+          </tbody>
+        </table>
+      </div>
+    </section>
+  )
+})
