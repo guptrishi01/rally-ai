@@ -28,7 +28,7 @@ sys.path.insert(0, str(_REPO_ROOT / "src"))
 sys.path.insert(0, str(_REPO_ROOT))
 
 from flask import Flask, jsonify, request, send_from_directory  # noqa: E402
-from werkzeug.exceptions import RequestEntityTooLarge  # noqa: E402
+from werkzeug.exceptions import ClientDisconnected, RequestEntityTooLarge  # noqa: E402
 
 from ai.config import AICoachConfig  # noqa: E402
 from ai.records import CoachingReport  # noqa: E402
@@ -159,7 +159,9 @@ def create_app(
                 try:
                     while request.stream.read(1024 * 1024):
                         pass
-                except OSError:  # the phone went away mid-body; nothing to answer
+                except (OSError, ClientDisconnected):
+                    # The phone went away mid-body: nothing left to read, and
+                    # nobody to answer.
                     pass
         return response
 

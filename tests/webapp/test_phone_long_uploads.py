@@ -448,3 +448,38 @@ def test_a_finished_upload_is_not_held_up_by_another_still_coming(tmp_path, monk
         # A new file for it now would have to fit beside the other upload.
         store.check_free_space(finished, new_slot_bytes=1)
 
+
+
+def test_a_chunk_cut_off_mid_body_is_not_an_error_after_the_answer(app, client, token, caplog):
+    """Found by companion_soak --http: a request cut off mid-body was
+    answered, and then the read-before-answering hook raised
+    ClientDisconnected - an ERROR and two tracebacks for every dropped
+    chunk. Nothing is left to read and nobody to answer; it must pass
+    quietly. Over a real socket: the test client never disconnects."""
+    import socket
+    import threading
+    import time
+
+    from werkzeug.serving import make_server
+
+    submission_id = _practice_submission(client, token)
+    server = make_server("127.0.0.1", 0, app, threaded=True)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        with caplog.at_level("ERROR"):
+            with socket.create_connection(("127.0.0.1", server.server_port), timeout=10) as sock:
+                sock.sendall(
+                    (
+                        f"PUT /api/submissions/{submission_id}/files/a.mov HTTP/1.1\r\n"
+                        f"Host: x\r\nAuthorization: Bearer {token}\r\n"
+                        "Content-Range: bytes 0-4095/8192\r\nContent-Length: 4096\r\n\r\n"
+                    ).encode()
+                    + b"\x01" * 100  # then the phone loses the Wi-Fi
+                )
+                sock.shutdown(socket.SHUT_WR)
+                sock.recv(4096)
+            time.sleep(0.5)  # let the server finish with the request
+    finally:
+        server.shutdown()
+    assert [r.getMessage() for r in caplog.records if r.levelname == "ERROR"] == []
