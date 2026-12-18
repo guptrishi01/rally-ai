@@ -571,3 +571,51 @@ def test_a_reviewed_match_reaches_every_surface_with_hand_computed_figures(serve
         (1, 6, 4),
         (2, 7, 6),
     ]
+
+
+def test_a_game_missing_a_point_is_decided_in_review_and_counted_by_every_surface(server):
+    """Set 1 game 3 (a love hold) loses its last point to a recording gap:
+    3 points do not finish a game, so the Games & sets step lists it,
+    finalize refuses, the reviewer says the host won it, and stats, the
+    report and the export all count it as a hold - from the decision."""
+    sets = build_match()
+    dropped = sets[0][2].points.pop()
+    assert dropped.won and sets[0][2].host_serves
+    truth = [p for games in sets for g in games for p in g.points]
+    filename = _stage(server, sets)
+    _review_everything(server, filename, truth)
+
+    status, games = _json("GET", f"{server}/api/pending/{filename}/games")
+    open_items = [d for d in games["discrepancies"] if not d["waiting_on_points"]]
+    assert [(d["kind"], d["set_number"], d["games"]) for d in open_items] == [
+        ("unfinished_game", 1, [3])
+    ]
+    status, refused = _json("POST", f"{server}/api/pending/{filename}/finalize")
+    assert status == 409 and refused["flags"]
+
+    first = int(open_items[0]["id"].split(":")[1])
+    status, body = _json(
+        "POST",
+        f"{server}/api/pending/{filename}/games",
+        {"action": "game_won", "point": first, "winner": "host"},
+    )
+    assert status == 200, body
+    assert [d for d in body["discrepancies"] if not d["waiting_on_points"]] == []
+
+    status, body = _json("POST", f"{server}/api/pending/{filename}/finalize")
+    assert status == 200, body
+    match_id = body["match_id"]
+
+    want = expected(truth)  # counts game 3 as held: 3-0 to the server
+    status, stats = _json("GET", f"{server}/api/matches/{match_id}")
+    for section, figures in want.items():
+        assert {k: stats[section][k] for k in figures} == figures, section
+    status, game = _json("GET", f"{server}/api/matches/{match_id}?set=1&game=3")
+    assert game["serving"]["service_games_won"] == 1
+    assert game["serving"]["service_games_total"] == 1
+    assert game["point_outcomes"]["total_points_played"] == 3
+
+    status, document = _json("GET", f"{server}/api/matches/{match_id}/export?format=json")
+    row = next(g for g in document["games"] if (g["set_number"], g["game_number"]) == (1, 3))
+    assert (row["winner"], row["winner_basis"]) == ("tracked_player", "decision")
+    assert [(s["games_won"], s["games_lost"]) for s in document["sets"]] == [(6, 4), (7, 6)]
