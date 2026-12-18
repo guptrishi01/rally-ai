@@ -386,3 +386,29 @@ def test_an_abandoned_matchs_last_game_counts_as_incomplete_not_a_hold_or_break(
     assert receiving.return_win_pct == 16.7
     assert serving.service_games_incomplete == (1 if fragment_on_serve else 0)
     assert receiving.return_games_incomplete == (0 if fragment_on_serve else 1)
+
+
+def test_two_matches_on_one_day_the_later_finalized_ends_the_streak():
+    """Same date: the match loaded later (higher id) is the latest, whatever
+    order the list arrives in."""
+    matches = [
+        _match_stats(2, "2026-08-22", "Casey", "L"),
+        _match_stats(1, "2026-08-22", "Alex", "W"),
+    ]
+
+    stats = career_stats_from_matches(matches)
+
+    assert (stats.current_streak_result, stats.current_streak_count) == ("L", 1)
+
+
+def test_all_match_ids_orders_one_days_matches_by_id(tmp_path):
+    connection = sqlite3.connect(tmp_path / "ids.db")
+    connection.executescript(_SCHEMA_PATH.read_text(encoding="utf-8"))
+    for match_id, date in ((5, "2026-08-22"), (3, "2026-08-22"), (4, "2026-08-01")):
+        connection.execute(
+            "INSERT INTO match (match_id, date, opponent, result) VALUES (?, ?, 'A', 'W')",
+            (match_id, date),
+        )
+    connection.execute("DROP INDEX idx_match_date")
+
+    assert all_match_ids(connection) == [4, 3, 5]
