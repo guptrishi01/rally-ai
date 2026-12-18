@@ -68,6 +68,51 @@ def _parse_final_score(final_score: str | None) -> tuple:
         raise ValueError(f"Final score: {exc}") from exc
 
 
+def _empty_numbers_note(reconstruction: reconstruct.ReconstructionResult) -> str:
+    """The import note for point numbers with no shots: a count and what
+    the sheet shows around them, never a guessed cause.
+
+    Args:
+        reconstruction: A Shots reconstruction with at least one empty
+            point number.
+
+    Returns:
+        One note.
+    """
+    empty = reconstruction.skipped_points
+    context = reconstruction.empty_number_context
+    parts = []
+    labels = (
+        (
+            "fault_then_second_serve",
+            "sat between a fault and its second serve and were folded across (see below)",
+        ),
+        (
+            "between_alternating_serves",
+            "sit between two serves by the same server from alternating sides - the "
+            "pattern of two consecutive points, so the serving order shows no point "
+            "missing there",
+        ),
+        (
+            "before_server_change",
+            "come just before a change of server, where the serving order cannot show "
+            "whether a point is missing",
+        ),
+        ("undetermined", "cannot be placed from the sheet"),
+    )
+    for key, text in labels:
+        numbers = context.get(key, [])
+        if numbers:
+            parts.append(f"{len(numbers)} {text}")
+    shown = "; ".join(parts)
+    return (
+        f"{len(empty)} of the export's point numbers have no shots, so no point was built "
+        f"from them. The cause is not recorded: such a number may be a point the "
+        f"recording lost or a number SwingVision skipped. Of the {len(empty)}: {shown}. "
+        f"Numbers: {empty}"
+    )
+
+
 class SwingVisionImportPipeline:
     """Orchestrates the SwingVision import flow.
 
@@ -385,11 +430,7 @@ class SwingVisionImportPipeline:
         notes = []
         if reconstruction is not None:
             if reconstruction.skipped_points:
-                notes.append(
-                    f"{len(reconstruction.skipped_points)} point(s) had no shot data "
-                    f"and were skipped (likely a recording gap): "
-                    f"{reconstruction.skipped_points}"
-                )
+                notes.append(_empty_numbers_note(reconstruction))
             if reconstruction.merged_fault_points:
                 notes.append(
                     f"{len(reconstruction.merged_fault_points)} first-serve fault(s) were "
