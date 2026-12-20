@@ -919,3 +919,43 @@ def test_a_fold_across_a_gap_needs_a_serve_and_a_side_on_both_attempts():
     unzoned = replace(serve, point_number=3, video_time=110.0, hit_zone=None)
     assert not _folds_across_gap([serve], [rally], 25.0)
     assert not _folds_across_gap([serve], [unzoned], 25.0)
+
+
+# --- Empty point numbers: what the sheet shows around them, never a cause ---
+
+
+def test_empty_numbers_are_described_by_the_serves_around_them_not_given_a_cause():
+    """Measured on the 2026-08-21 export: 35 of 49 empty numbers sit between
+    two serves by one server from alternating sides, spaced like consecutive
+    points - the serving order shows no point missing there. A change of
+    server cannot show either way; anything else is left undetermined."""
+    shots = [
+        RawShotRow(1, 1, HOST, "first_serve", "Serve", "In", 10.0, hit_zone="deuce"),
+        RawShotRow(1, 2, GUEST, "first_return", "Forehand", "Out", 11.0),
+        # 2 empty: host's next serve is from the other side
+        RawShotRow(3, 1, HOST, "first_serve", "Serve", "In", 38.0, hit_zone="ad"),
+        RawShotRow(3, 2, GUEST, "first_return", "Forehand", "Out", 39.0),
+        # 4 and 5 empty: the next serve is the guest's
+        RawShotRow(6, 1, GUEST, "first_serve", "Serve", "In", 90.0, hit_zone="deuce"),
+        RawShotRow(6, 2, HOST, "first_return", "Forehand", "Out", 91.0),
+        # 7 empty: the guest serves again from the same side after a point
+        RawShotRow(8, 1, GUEST, "first_serve", "Serve", "In", 130.0, hit_zone="deuce"),
+        RawShotRow(8, 2, HOST, "first_return", "Forehand", "Out", 131.0),
+    ]
+
+    result = reconstruct_all(shots, HOST)
+
+    assert result.skipped_points == [2, 4, 5, 7]
+    assert result.empty_number_context == {
+        "fault_then_second_serve": [],
+        "between_alternating_serves": [2],
+        "before_server_change": [4, 5],
+        "undetermined": [7],
+    }
+
+
+def test_an_empty_number_a_fault_was_folded_across_is_described_as_such():
+    result = reconstruct_all(_gap_pair(116.6), HOST)
+
+    assert result.empty_number_context["fault_then_second_serve"] == [2]
+    assert result.empty_number_context["undetermined"] == []

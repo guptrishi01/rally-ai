@@ -52,7 +52,7 @@ from pathlib import Path
 
 from swingvision_import import corrections
 from swingvision_import.records import MatchRecord, PointRecord, SetRecord
-from swingvision_import.review import find_pending_path, load_pending
+from swingvision_import.review import load_pending, pending_path_for_match
 
 from . import match_view
 from .artifacts import TrackerArtifacts, load_artifacts, match_bounce, work_folder_of
@@ -1137,7 +1137,7 @@ def export_finalized(
     database = record_from_database(connection, match_id)
     staged = None
     if pending_dir is not None:
-        path = find_pending_path(database.date, database.opponent, pending_dir)
+        path = pending_path_for_match(match_id, database.date, database.opponent, pending_dir)
         if path is not None:
             try:
                 staged = load_pending(path)

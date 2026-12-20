@@ -15,6 +15,7 @@ from .models import (
     CareerHighlight,
     CareerStats,
     ClutchStats,
+    GameScope,
     MatchStats,
     NetStats,
     PointOutcomeStats,
@@ -22,6 +23,7 @@ from .models import (
     ReceivingStats,
     SelfAssessment,
     ServingStats,
+    SetScope,
 )
 from .scoring import game_winner, reconstruct
 
@@ -40,9 +42,19 @@ _FETCH_POINTS_SQL = """
         p.notes
     FROM point p
     JOIN "set" s ON p.set_id = s.set_id
-    WHERE s.match_id = ?{set_filter}
+    WHERE s.match_id = ?{set_filter}{game_filter}
     ORDER BY s.set_number, p.game_number, p.point_number
 """
+
+
+class ScopeError(ValueError):
+    """A stats scope that does not exist in the match (or is incomplete).
+
+    Raised for a set that is not one of the match's, a game that is not in
+    that set, or a game given without its set. A subclass of ValueError so
+    existing callers that catch ValueError still do, while the API can tell
+    a bad scope (400) from a missing match (404).
+    """
 
 
 def _pct(numerator: int, denominator: int) -> float | None:
@@ -86,23 +98,35 @@ def _game_finished(game: list[PointRow], ad_scoring: bool) -> bool | None:
 
 
 def _fetch_points(
-    conn: sqlite3.Connection, match_id: int, set_id: int | None = None
+    conn: sqlite3.Connection,
+    match_id: int,
+    set_id: int | None = None,
+    game_number: int | None = None,
 ) -> list[PointRow]:
-    """Fetches a match's (or one set's) points, ordered for aggregation.
+    """Fetches a match's (or one set's, or one game's) points, ordered for aggregation.
 
     Args:
         conn: An open SQLite connection.
         match_id: The match to fetch points for.
         set_id: If given, restricts to this one set (set-level scope);
             otherwise all sets in the match (match-level scope).
+        game_number: If given (with set_id), restricts further to this one
+            game of that set (game-level scope).
 
     Returns:
         Ordered PointRow list, ready for the *_from_points functions or
         scoring.reconstruct.
     """
     set_filter = " AND s.set_id = ?" if set_id is not None else ""
-    params = (match_id, set_id) if set_id is not None else (match_id,)
-    cursor = conn.execute(_FETCH_POINTS_SQL.format(set_filter=set_filter), params)
+    game_filter = " AND p.game_number = ?" if game_number is not None else ""
+    params: tuple[int, ...] = (match_id,)
+    if set_id is not None:
+        params += (set_id,)
+    if game_number is not None:
+        params += (game_number,)
+    cursor = conn.execute(
+        _FETCH_POINTS_SQL.format(set_filter=set_filter, game_filter=game_filter), params
+    )
     return [
         PointRow(
             set_number=row[0],
@@ -316,20 +340,36 @@ def clutch_stats_from_points(
     )
 
 
-def match_stats(conn: sqlite3.Connection, match_id: int, set_id: int | None = None) -> MatchStats:
-    """Assembles the full derived-stats bundle for a match or one of its sets.
+def match_stats(
+    conn: sqlite3.Connection,
+    match_id: int,
+    set_id: int | None = None,
+    game_number: int | None = None,
+) -> MatchStats:
+    """Assembles the full derived-stats bundle for a match, one set, or one game.
+
+    Every scope runs the same `*_from_points` aggregation over a narrower
+    set of points, so a game's figures follow exactly the rules the match's
+    do: a game counts as held or broken only when it finished by the rules
+    or a reviewer decided it, a tiebreak is never a hold, break or deuce,
+    and a ratio with nothing to divide by is None.
 
     Args:
         conn: An open SQLite connection.
         match_id: The match to aggregate.
         set_id: If given, scopes every stat to this one set; otherwise
             aggregates across the whole match.
+        game_number: If given, scopes every stat to this one game of the
+            set named by set_id (which is then required).
 
     Returns:
         The full MatchStats bundle.
 
     Raises:
         ValueError: If no match with this match_id exists.
+        ScopeError: If set_id is not one of this match's sets, game_number
+            is not a game of that set, or game_number is given without
+            set_id.
     """
     row = conn.execute(
         "SELECT date, opponent, result, energy_rating, mental_rating, pros, cons, notes "
@@ -340,7 +380,8 @@ def match_stats(conn: sqlite3.Connection, match_id: int, set_id: int | None = No
         raise ValueError(f"No match with match_id={match_id}")
     date, opponent, result, energy_rating, mental_rating, pros, cons, notes = row
 
-    points = _fetch_points(conn, match_id, set_id)
+    _check_scope(conn, match_id, set_id, game_number)
+    points = _fetch_points(conn, match_id, set_id, game_number)
     ad_scoring = _ad_scoring(conn, match_id)
 
     return MatchStats(
@@ -361,6 +402,112 @@ def match_stats(conn: sqlite3.Connection, match_id: int, set_id: int | None = No
             notes=notes,
         ),
     )
+
+
+def _check_scope(
+    conn: sqlite3.Connection, match_id: int, set_id: int | None, game_number: int | None
+) -> None:
+    """Refuses a scope that does not exist in the match.
+
+    Args:
+        conn: An open SQLite connection.
+        match_id: The match (already known to exist).
+        set_id: The set asked for, if any.
+        game_number: The game asked for, if any.
+
+    Raises:
+        ScopeError: If a game is given without its set, the set is not one
+            of the match's, or the set has no points in that game.
+    """
+    if game_number is not None and set_id is None:
+        raise ScopeError("A game is numbered within its set: give the set too.")
+    if set_id is None:
+        return
+    found = conn.execute(
+        'SELECT 1 FROM "set" WHERE set_id = ? AND match_id = ?', (set_id, match_id)
+    ).fetchone()
+    if found is None:
+        raise ScopeError(f"Set {set_id} is not one of match {match_id}'s sets.")
+    if game_number is None:
+        return
+    found = conn.execute(
+        "SELECT 1 FROM point WHERE set_id = ? AND game_number = ? LIMIT 1",
+        (set_id, game_number),
+    ).fetchone()
+    if found is None:
+        raise ScopeError(f"Game {game_number} is not in that set.")
+
+
+def resolve_scope(
+    conn: sqlite3.Connection,
+    match_id: int,
+    set_number: int | None,
+    game_number: int | None,
+) -> int | None:
+    """Turns a set number (as people say it) into the set's id, checking the scope.
+
+    Args:
+        conn: An open SQLite connection.
+        match_id: The match.
+        set_number: 1-based set number within the match, or None for the
+            whole match.
+        game_number: 1-based game number within that set, or None for the
+            whole set.
+
+    Returns:
+        The set's id, or None for match scope.
+
+    Raises:
+        ScopeError: As `match_stats`, and when the match has no set with
+            this number.
+    """
+    if set_number is None:
+        _check_scope(conn, match_id, None, game_number)
+        return None
+    row = conn.execute(
+        'SELECT set_id FROM "set" WHERE match_id = ? AND set_number = ?',
+        (match_id, set_number),
+    ).fetchone()
+    if row is None:
+        raise ScopeError(f"Match {match_id} has no set {set_number}.")
+    _check_scope(conn, match_id, row[0], game_number)
+    return row[0]
+
+
+def match_scopes(conn: sqlite3.Connection, match_id: int) -> list[SetScope]:
+    """Lists the sets and games a match's stats can be narrowed to.
+
+    Args:
+        conn: An open SQLite connection.
+        match_id: The match.
+
+    Returns:
+        Each set in order with its games in order (empty for an unknown
+        match). A game's serving side is its first point's.
+    """
+    sets = conn.execute(
+        'SELECT set_id, set_number, games_won, games_lost FROM "set" '
+        "WHERE match_id = ? ORDER BY set_number",
+        (match_id,),
+    ).fetchall()
+    scopes = []
+    for set_id, set_number, games_won, games_lost in sets:
+        rows = conn.execute(
+            "SELECT game_number, MAX(is_tiebreak_game), COUNT(*), "
+            "(SELECT q.is_serving FROM point q WHERE q.set_id = p.set_id "
+            " AND q.game_number = p.game_number ORDER BY q.point_number LIMIT 1) "
+            "FROM point p WHERE set_id = ? GROUP BY game_number ORDER BY game_number",
+            (set_id,),
+        ).fetchall()
+        games = [
+            GameScope(
+                game_number=game, is_tiebreak=bool(tiebreak), is_serving=bool(serving),
+                points=count,
+            )
+            for game, tiebreak, count, serving in rows
+        ]
+        scopes.append(SetScope(set_id, set_number, games_won, games_lost, games))
+    return scopes
 
 
 def _ad_scoring(conn: sqlite3.Connection, match_id: int) -> bool:
@@ -388,10 +535,10 @@ def all_match_ids(conn: sqlite3.Connection) -> list[int]:
         conn: An open SQLite connection.
 
     Returns:
-        match_id for every row in `match`, ordered by date. Empty if no
+        match_id for every row in `match`, ordered by date, then id. Empty if no
         match has been finalized yet.
     """
-    rows = conn.execute("SELECT match_id FROM match ORDER BY date").fetchall()
+    rows = conn.execute("SELECT match_id FROM match ORDER BY date, match_id").fetchall()
     return [row[0] for row in rows]
 
 
@@ -464,7 +611,8 @@ def career_stats_from_matches(stats: list[MatchStats]) -> CareerStats:
     total = len(stats)
     wins = sum(1 for m in stats if m.result == "W")
 
-    by_date = sorted(stats, key=lambda m: m.date)
+    # Same-day matches: the one loaded later (higher id) is the later one.
+    by_date = sorted(stats, key=lambda m: (m.date, m.match_id))
     current_streak_result = by_date[-1].result
     current_streak_count = 0
     for m in reversed(by_date):
@@ -474,7 +622,11 @@ def career_stats_from_matches(stats: list[MatchStats]) -> CareerStats:
 
     rated = [m for m in stats if m.point_outcomes.points_won_pct is not None]
     best = max(rated, key=lambda m: m.point_outcomes.points_won_pct) if rated else None
-    most_aces = max(stats, key=lambda m: m.serving.aces)
+    # Latest first, so a tie names the most recent match; no ace at all
+    # is no highlight (a "most aces: 0" would single out a match for nothing).
+    most_aces = max(reversed(by_date), key=lambda m: m.serving.aces)
+    if most_aces.serving.aces == 0:
+        most_aces = None
 
     return CareerStats(
         total_matches=total,
@@ -506,7 +658,9 @@ def career_stats_from_matches(stats: list[MatchStats]) -> CareerStats:
             opponent=most_aces.opponent,
             value=most_aces.serving.aces,
             label="Most aces",
-        ),
+        )
+        if most_aces is not None
+        else None,
     )
 
 

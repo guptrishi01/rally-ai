@@ -39,7 +39,11 @@ function clock(seconds: number | null | undefined): string {
 
 /** A staged job whose match has been finalized: nothing left to review. */
 function isLoaded(job: TrackingJob): boolean {
-  return job.state === 'staged' && job.loaded_match_id !== null && job.loaded_match_id !== undefined
+  return (
+    (job.state === 'staged' || job.state === 'staged_elsewhere') &&
+    job.loaded_match_id !== null &&
+    job.loaded_match_id !== undefined
+  )
 }
 
 function stateLabel(job: TrackingJob): { text: string; color: string } {
@@ -50,6 +54,7 @@ function stateLabel(job: TrackingJob): { text: string; color: string } {
     case 'running':
       return { text: 'Tracking', color: 'var(--color-accent-deep)' }
     case 'staged':
+    case 'staged_elsewhere':
       return { text: 'Ready to review', color: 'var(--color-win)' }
     case 'failed':
       return { text: 'Stopped with an error', color: 'var(--color-loss)' }
@@ -61,7 +66,9 @@ function stateLabel(job: TrackingJob): { text: string; color: string } {
 /**
  * Video-tracking jobs: each one is its own OS process, hours long, so this
  * only reads how far it has got. A stopped job is never restarted on its
- * own - the person presses Resume, and finished chunks are kept.
+ * own - the person presses Resume, and finished chunks are kept. A job the
+ * tracker itself says another run cannot help (`resume_advice`) gets the
+ * reason and what to do instead, and no Resume.
  */
 export default function TrackingJobs({ refreshKey, onReview, onStaged }: TrackingJobsProps) {
   const [jobs, setJobs] = useState<TrackingJob[]>([])
@@ -71,23 +78,27 @@ export default function TrackingJobs({ refreshKey, onReview, onStaged }: Trackin
   const [detectors, setDetectors] = useState<Record<string, string>>({})
   const seenStaged = useRef<Set<string>>(new Set())
 
-  const load = useCallback(async () => {
-    try {
-      const fresh = await api.trackingJobs()
-      setJobs(fresh)
-      let newlyStaged = false
-      for (const job of fresh) {
-        if (job.state === 'staged' && !seenStaged.current.has(job.json_filename)) {
-          seenStaged.current.add(job.json_filename)
-          newlyStaged = true
-        }
-      }
-      if (newlyStaged) onStaged()
-    } catch {
-      // A failed poll is not worth interrupting anyone for; the next one
-      // will try again.
-    }
-  }, [onStaged])
+  const load = useCallback(
+    () =>
+      api
+        .trackingJobs()
+        .then((fresh) => {
+          setJobs(fresh)
+          let newlyStaged = false
+          for (const job of fresh) {
+            if (job.state === 'staged' && !seenStaged.current.has(job.json_filename)) {
+              seenStaged.current.add(job.json_filename)
+              newlyStaged = true
+            }
+          }
+          if (newlyStaged) onStaged()
+        })
+        .catch(() => {
+          // A failed poll is not worth interrupting anyone for; the next one
+          // will try again.
+        }),
+    [onStaged],
+  )
 
   useEffect(() => {
     load()
@@ -231,8 +242,11 @@ export default function TrackingJobs({ refreshKey, onReview, onStaged }: Trackin
                       </dd>
                     </div>
                     <div>
-                      <dt className="eyebrow">Time left</dt>
+                      <dt className="eyebrow">Tracking left</dt>
                       <dd className="num mt-1">{clock(p.eta_seconds)}</dd>
+                      <dd className="mt-1 text-[11px] text-[var(--color-dim)]">
+                        then assembling the points, up to ~15 min more
+                      </dd>
                     </div>
                     <div>
                       <dt className="eyebrow">Speed</dt>
@@ -262,7 +276,19 @@ export default function TrackingJobs({ refreshKey, onReview, onStaged }: Trackin
                   {job.error}
                 </p>
               )}
-              {job.state === 'interrupted' && (
+              {job.state === 'staged_elsewhere' && (
+                <p className="mt-3 text-[13px] text-[var(--color-dim)]">
+                  Finished, and staged as <span className="num">{job.staged_as}</span> rather than
+                  under this job&rsquo;s own name. Review it from there; there is nothing to resume.
+                </p>
+              )}
+              {job.resume_advice && (
+                <p className="mt-3 break-words text-[13px]" data-testid="tracking-no-resume">
+                  {job.resume_advice} There is no Resume here because it would run the same
+                  way and stop at the same place. Dismiss this job when you have read it.
+                </p>
+              )}
+              {job.state === 'interrupted' && job.resumable && (
                 <p className="mt-3 text-[13px] text-[var(--color-dim)]">
                   The tracking process is no longer running and did not finish. Resume carries
                   on from the last finished chunk.
@@ -285,7 +311,17 @@ export default function TrackingJobs({ refreshKey, onReview, onStaged }: Trackin
                     Review the points
                   </button>
                 )}
-                {(job.state === 'interrupted' || job.state === 'failed') && (
+                {job.state === 'staged_elsewhere' && job.staged_as && !isLoaded(job) && (
+                  <button className="btn btn-sm" onClick={() => onReview(job.staged_as!)}>
+                    Review the points
+                  </button>
+                )}
+                {job.state === 'staged' && (
+                  <a className="btn btn-sm btn-ghost" href={`#/match-review/${encodeURIComponent(job.json_filename)}`}>
+                    Footage review (experimental)
+                  </a>
+                )}
+                {job.resumable && (
                   <button
                     className="btn btn-sm"
                     disabled={busy === job.json_filename}

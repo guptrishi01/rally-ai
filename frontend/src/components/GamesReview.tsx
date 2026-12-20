@@ -56,15 +56,19 @@ export default function GamesReviewStep({
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState<string | null>(null)
 
-  const load = useCallback(async () => {
-    try {
-      const fresh = await api.games(jsonFilename)
-      setReview(fresh)
-      onChanged(fresh.open, fresh.not_played)
-    } catch (err) {
-      setError(err instanceof Error ? err.message : 'Failed to load the games.')
-    }
-  }, [jsonFilename, onChanged])
+  const load = useCallback(
+    () =>
+      api
+        .games(jsonFilename)
+        .then((fresh) => {
+          setReview(fresh)
+          onChanged(fresh.open, fresh.not_played)
+        })
+        .catch((err) => {
+          setError(err instanceof Error ? err.message : 'Failed to load the games.')
+        }),
+    [jsonFilename, onChanged],
+  )
 
   useEffect(() => {
     void load()
@@ -86,9 +90,20 @@ export default function GamesReviewStep({
 
   if (!review) {
     return error ? (
-      <p className="mt-6 text-[14px]" style={{ color: 'var(--color-loss)' }}>
-        {error}
-      </p>
+      <div className="mt-6 flex flex-wrap items-center gap-4 text-[14px]" role="alert">
+        <span style={{ color: 'var(--color-loss)' }}>Could not load the games. {error}</span>
+        <button
+          type="button"
+          className="btn btn-ghost btn-sm"
+          data-testid="games-load-retry"
+          onClick={() => {
+            setError(null)
+            void load()
+          }}
+        >
+          Try again
+        </button>
+      </div>
     ) : (
       <p className="mt-6 text-[14px] text-[var(--color-dim)]">Loading the games…</p>
     )
@@ -131,6 +146,15 @@ export default function GamesReviewStep({
                 <td className="num py-2 pr-4">{s.games.length}</td>
                 <td className="num py-2 pr-4">
                   {s.counted[0]}-{s.counted[1]}
+                  {s.games.length > 0 && (s.unreviewed_points > 0 || s.known_games < s.games.length) && (
+                    <span
+                      className="block font-sans text-[12px] leading-snug text-[var(--color-dim)]"
+                      data-testid={`games-counted-note-${s.set_number}`}
+                    >
+                      {s.unreviewed_points > 0 ? 'from unreviewed point winners - ' : ''}
+                      {s.known_games} of {s.games.length} games have a known finish
+                    </span>
+                  )}
                 </td>
                 <td className="num py-2 pr-4">{s.target ? `${s.target[0]}-${s.target[1]}` : '-'}</td>
                 <td className="num py-2 pr-4">

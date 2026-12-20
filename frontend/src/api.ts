@@ -16,6 +16,9 @@ import type {
   Landscape,
   MatchStats,
   PendingDetail,
+  PracticeNote,
+  ScopedMatchStats,
+  SetScope,
   PointReplay,
   Placement,
   SetupCheckResult,
@@ -69,6 +72,30 @@ export const api = {
   matches: () => request<MatchStats[]>('/api/matches'),
 
   matchDetail: (matchId: number) => request<MatchStats>(`/api/matches/${matchId}`),
+
+  /** One match's stats narrowed to a set, or to one game of a set. */
+  scopedStats: (matchId: number, setNumber: number | null, gameNumber: number | null) => {
+    const query = new URLSearchParams()
+    if (setNumber !== null) query.set('set', String(setNumber))
+    if (gameNumber !== null) query.set('game', String(gameNumber))
+    const suffix = query.toString() ? `?${query}` : ''
+    return request<ScopedMatchStats>(`/api/matches/${matchId}${suffix}`)
+  },
+
+  matchScopes: (matchId: number) => request<SetScope[]>(`/api/matches/${matchId}/scopes`),
+
+  practiceNotes: () => request<PracticeNote[]>('/api/practice-notes'),
+
+  addPracticeNote: (note: { date: string; notes: string; duration_minutes: number | null }) =>
+    request<PracticeNote>('/api/practice-notes', json(note)),
+
+  updatePracticeNote: (
+    noteId: number,
+    note: { date: string; notes: string; duration_minutes: number | null },
+  ) => request<PracticeNote>(`/api/practice-notes/${noteId}`, { ...json(note), method: 'PUT' }),
+
+  deletePracticeNote: (noteId: number) =>
+    request<null>(`/api/practice-notes/${noteId}`, { method: 'DELETE' }),
 
   updateJournal: (matchId: number, fields: { pros: string; cons: string; notes: string }) =>
     request<MatchStats>(`/api/matches/${matchId}/journal`, { ...json(fields), method: 'PUT' }),
@@ -147,10 +174,13 @@ export const api = {
   footageStatus: (jsonFilename: string) =>
     request<FootageStatus>(`/api/pending/${encodeURIComponent(jsonFilename)}/footage`),
 
-  startFootageCheck: (jsonFilename: string) =>
-    request<FootageJob>(`/api/pending/${encodeURIComponent(jsonFilename)}/footage`, {
-      method: 'POST',
-    }),
+  /** With no source, the full-length check exactly as before; the
+   *  rallies-only path is only ever started by naming it. */
+  startFootageCheck: (jsonFilename: string, source?: 'condensed_rallies') =>
+    request<FootageJob>(
+      `/api/pending/${encodeURIComponent(jsonFilename)}/footage`,
+      source ? json({ source }) : { method: 'POST' },
+    ),
 
   confirmPoint: (jsonFilename: string, point: ConfirmPointInput) =>
     request<{ flags_remaining: number; games_remaining?: number }>(

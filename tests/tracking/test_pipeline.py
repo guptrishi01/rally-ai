@@ -2315,3 +2315,54 @@ def test_the_jump_limit_is_part_of_the_settings_fingerprint(
 
 def test_an_old_checkpoint_without_a_jump_field_reads_as_no_jump():
     assert stitch.ChunkResult.__dataclass_fields__["jump_px"].default is None
+
+
+# --------------------------------------------------------------------------
+# A run that found nothing, or was filmed upright, says so
+# --------------------------------------------------------------------------
+
+
+def test_an_upright_recording_is_named_with_what_to_do():
+    assert tp.orientation_notes("m.mp4", 960, 540, 12) == []
+    assert tp.orientation_notes("m.mp4", 720, 720, 12) == []
+    (note,) = tp.orientation_notes("m.mp4", 540, 960, 12)
+    assert note.startswith("m.mp4 is upright (portrait, 540x960)")
+    assert "landscape" in note and "No point was found" not in note
+    (empty,) = tp.orientation_notes("m.mp4", 540, 960, 0)
+    assert "landscape" in empty and "No point was found in it." in empty
+
+
+def test_a_run_with_no_hit_and_no_point_is_reported_not_passed_over():
+    # Hits with no point among them have their own note (`no_point_notes`).
+    assert tp.no_play_notes("m.mp4", 3, 20) == [] and tp.no_play_notes("m.mp4", 0, 6) == []
+    (note,) = tp.no_play_notes("m.mp4", 0, 0)
+    assert note.startswith("Nothing in m.mp4 was read as play: no hit and no point was found")
+    assert "landscape" in note
+
+
+def test_an_upright_video_stages_with_the_orientation_note_after_the_headline(
+    calibration, scripted, import_config, tmp_path
+):
+    """A synthetic portrait clip was calibrated, tracked and staged with no
+    word about its orientation. Detection is unchanged; the staged match says it."""
+    upright, _ = make_pipeline(
+        calibration, scripted, import_config, video=SyntheticVideo(size=(540, 960))
+    )
+    notes = review.load_pending(ingest(upright, tmp_path)).import_notes
+    assert notes[0].startswith("Staged by the independent tracker")
+    assert notes[1].startswith("match.mp4 is upright (portrait, 540x960)")
+    usual, _ = make_pipeline(calibration, scripted, import_config)
+    notes = review.load_pending(ingest(usual, tmp_path, date="2026-08-24")).import_notes
+    assert not any("upright" in note for note in notes)
+
+
+def test_a_run_that_found_nothing_stages_saying_so(calibration, import_config, tmp_path):
+    nothing = (EventTrack((), (), (), (), P.EMPTY_BALL), [])
+    pipeline, _ = make_pipeline(
+        calibration, nothing, import_config, video=SyntheticVideo(size=(540, 960))
+    )
+    record = review.load_pending(ingest(pipeline, tmp_path))
+    assert sum(len(s.points) for s in record.sets) == 0
+    notes = record.import_notes
+    assert "No point was found in it." in notes[1]
+    assert any(note.startswith("Nothing in match.mp4 was read as play") for note in notes)

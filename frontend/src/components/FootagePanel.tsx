@@ -3,6 +3,10 @@ import { AnimatePresence, motion } from 'motion/react'
 import { api, ApiError } from '../api'
 import type { FootageStatus } from '../types'
 
+/** Polled this often only while a run is going; never while idle. Each
+ *  poll is cheap (the server caches everything but the run's progress). */
+const RUNNING_POLL_MS = 2000
+
 interface FootagePanelProps {
   jsonFilename: string
   /** Called when a run finishes, so the caller can reload the points it
@@ -20,7 +24,9 @@ interface FootagePanelProps {
  * shown first and nothing starts until it's clicked. When footage can't be
  * used — most often SwingVision's condensed export, whose timestamps point
  * at the full recording — this says so plainly instead of offering a button
- * that would check the wrong rallies.
+ * that would check the wrong rallies. A rallies-only video can still be
+ * checked rally by rally, but only when the reviewer picks that path by
+ * name: each rally is found by its shots first, never by the sheet's times.
  */
 export default function FootagePanel({
   jsonFilename,
@@ -60,17 +66,17 @@ export default function FootagePanel({
       }
       return
     }
-    const id = window.setInterval(load, 2000)
+    const id = window.setInterval(load, RUNNING_POLL_MS)
     return () => window.clearInterval(id)
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [running, status?.job?.state])
 
-  async function start() {
+  async function start(source?: 'condensed_rallies') {
     setStarting(true)
     setError(null)
     finishedRef.current = false
     try {
-      await api.startFootageCheck(jsonFilename)
+      await api.startFootageCheck(jsonFilename, source)
       await load()
     } catch (err) {
       setError(err instanceof ApiError ? err.message : 'Failed to start the footage check.')
@@ -79,7 +85,26 @@ export default function FootagePanel({
     }
   }
 
-  if (!status) return null
+  if (!status) {
+    // A failed first read is said (with a retry), not hidden: the panel
+    // vanishing looked like "no footage check for this match".
+    return error ? (
+      <div className="panel-sunk mt-5 flex flex-wrap items-center gap-4 p-5 text-[14px]" role="alert">
+        <span className="text-[var(--color-dim)]">{error}</span>
+        <button
+          type="button"
+          className="btn"
+          data-testid="footage-status-retry"
+          onClick={() => {
+            setError(null)
+            void load()
+          }}
+        >
+          Try again
+        </button>
+      </div>
+    ) : null
+  }
 
   const job = status.job
   const progress = job?.progress
@@ -88,12 +113,15 @@ export default function FootagePanel({
   // What the run costs on the backend it will actually use: nothing billed
   // on the subscription (the API price only as a labelled reference).
   const subscription = status.backend === 'claude-code'
-  const minutes = status.estimate_minutes ?? null
-  const time =
-    minutes === null ? '' : minutes >= 90 ? `~${Math.round(minutes / 60)} h` : `~${minutes} min`
-  const price = subscription
-    ? `no API charge${status.list_price_usd != null ? ` (API list price ~$${status.list_price_usd.toFixed(2)}, reference only)` : ''}`
-    : `~$${status.estimate_usd?.toFixed(2)}`
+  const timeOf = (m: number | null) =>
+    m === null ? '' : m >= 90 ? `~${Math.round(m / 60)} h` : `~${m} min`
+  const priceOf = (usd: number | null, listPrice: number | null) =>
+    subscription
+      ? `no API charge${listPrice != null ? ` (API list price ~$${listPrice.toFixed(2)}, reference only)` : ''}`
+      : `~$${usd?.toFixed(2)}`
+  const time = timeOf(status.estimate_minutes ?? null)
+  const price = priceOf(status.estimate_usd, status.list_price_usd)
+  const condensed = status.condensed ?? null
   // The uploader's rally count caps what any check can reach, so it sits
   // with the denominator wherever the denominator is shown.
   const coverage = (played: number, rallies: number | null) => (
@@ -138,10 +166,47 @@ export default function FootagePanel({
             : {price}
             {time && `, ${time}`}.
           </p>
-          <button className="btn btn-sm mt-4" onClick={start} disabled={starting}>
+          <button className="btn btn-sm mt-4" onClick={() => start()} disabled={starting}>
             {starting ? 'Starting…' : `Check ${total} points`}
           </button>
         </>
+      )}
+
+      {/* A rallies-only video: refused above for the full check, offered
+          here as its own explicit choice, with its own estimate first. */}
+      {!status.available && !job && condensed && (
+        <div
+          className="mt-4 border-t border-[var(--color-line)] pt-4"
+          data-testid="footage-condensed"
+        >
+          <p className="eyebrow">Check the rallies-only video instead</p>
+          <p className="mt-2 text-[13px] leading-relaxed text-[var(--color-dim)]">
+            This video is shorter than the times the sheet records, which is usually
+            SwingVision&rsquo;s rallies-only cut. It can still be checked rally by rally: Claude
+            first looks for each point&rsquo;s rally by its shots, then judges only the rallies
+            it finds. Points whose rally is not found in this video stay flagged for you, marked
+            &ldquo;not in this footage&rdquo;.
+          </p>
+          <p
+            className="num mt-2 text-[12px] text-[var(--color-dim)]"
+            data-testid="footage-condensed-estimate"
+          >
+            {total} points &middot;{' '}
+            {subscription ? 'through your Claude Code subscription' : 'through the Anthropic API'}
+            : {priceOf(condensed.estimate_usd, condensed.list_price_usd)}
+            {timeOf(condensed.estimate_minutes) && `, ${timeOf(condensed.estimate_minutes)}`}.
+          </p>
+          {condensed.available && (
+            <button
+              className="btn btn-sm mt-4"
+              data-testid="footage-start-condensed"
+              onClick={() => start('condensed_rallies')}
+              disabled={starting}
+            >
+              {starting ? 'Starting…' : `Check ${total} points in the rallies-only video`}
+            </button>
+          )}
+        </div>
       )}
 
       <AnimatePresence>

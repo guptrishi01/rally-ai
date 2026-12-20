@@ -154,8 +154,10 @@ Review stays on the laptop.
 ## Tracking overnight
 
 - It runs as its own process; the Overview card shows the stage, chunks done,
-  minutes of video done, speed and time left (time left appears after the first
-  chunk, which is 150 s of video).
+  minutes of video done, speed and tracking time left (it appears after the first
+  chunk, which is 150 s of video). It counts tracking only: assembling the points
+  afterwards takes up to ~15 minutes more on a full match (the landing fits), and
+  shows "unknown" time left while it runs.
 - **Which detector (chosen at Start, or on the fallback form):**
   - **Default** (learned ball model with the classic one): the screen says "about
     7-12 hours for a 90-minute match". Measured 282-468 s per minute of video on a
@@ -215,6 +217,37 @@ Review stays on the laptop.
    is left open. Finalizing twice is refused ("already loaded"), so nothing is
    duplicated. After finalizing, the tracking card on Overview says **Loaded** with
    the match number, and no longer offers a review.
+
+### Footage review (experimental)
+
+Before (or during) review you can watch the recording with the tracker's reading
+drawn over it: Overview -> the tracking card -> **Footage review (experimental)**
+(or `#/match-review/<staged file>`). It works on a staged match that Rally AI tracked
+itself; a SwingVision import is refused, because its shot times do not index a
+video. What it shows, all on the video's own clock:
+
+- **Over the video:** where each shot landed (for 1.5 s, projected through the
+  court calibration) and the shot just hit, in words (hitter, stroke, result).
+- **A court map that fills in as it plays**, in court metres with the camera's end
+  at the bottom. Shape is the stroke, colour the hitter, and the line the one
+  provenance rule: filled measured, dashed interpolated, dotted inferred, grey "?"
+  unknown. A landing **estimated from the ball's flight** (physics-v1) is its own
+  symbol, a dotted ring with a cross, and is counted apart from seen bounces.
+- **Running figures:** points so far, shots in points, the current point's shots,
+  your first serves in (only those whose result was read; the rest are counted as
+  unknown), your stroke mix.
+- **Points won only once confirmed:** a point's winner appears only after you or
+  the footage check confirmed it. Until then it says *awaiting review* (or *no
+  confident winner*), and the running total counts confirmed points only.
+
+Corrections made in review are applied. No ball speed is shown. Without the
+recording on disk, the figures and the map still work from a slider. A browser that
+cannot decode the video (iPhone HEVC in a browser without HEVC support) gets a
+notice, and the figures still follow the video's clock.
+
+**Limits.** A staged match keeps each shot's hit time, not its bounce time. A
+landing therefore appears when its shot is hit, not when the ball lands. Nothing
+on this page is a statistic: it is the tracker's reading before review.
 
 ## After finalize
 

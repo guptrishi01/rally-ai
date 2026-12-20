@@ -6,6 +6,8 @@ import os
 from dataclasses import dataclass, field
 from pathlib import Path
 
+from ai.config import AICoachConfig
+
 _REPO_ROOT = Path(__file__).resolve().parents[1]
 
 _DEFAULT_MAX_UPLOAD_MB = 32 * 1024  # 32 GB
@@ -55,6 +57,15 @@ class WebAppConfig:
             doubles it. Override with RALLYAI_MAX_UPLOAD_MB when even this
             isn't enough; the cap exists at all so a runaway request
             fails fast instead of filling the disk.
+        max_submission_bytes: The most every file of one phone submission
+            may declare together. Separate from max_content_length, which
+            caps one request - a phone sends 8 MB a request, so that cap
+            never sees the file's size. A phone recording is one file:
+            4K at 60 fps is about 400-440 MB a minute on an iPhone, so a
+            90-minute match is up to ~40 GB and two hours ~53 GB. 256 GiB
+            leaves room for that; the real guard is the free-space check
+            (webapp/submissions.py check_free_space), which refuses at the
+            first chunk what the laptop's disk cannot hold.
         max_chunk_bytes: The most one phone upload chunk may carry. Each
             chunk is written to disk as it streams in, but a cap keeps a
             single request from being unbounded.
@@ -62,6 +73,10 @@ class WebAppConfig:
             every interface so a phone on the same Wi-Fi can reach it.
             Only describes the bind - it opens nothing by itself - so the
             pairing panel can say plainly when a phone cannot connect yet.
+        coach: Where the AI tips are cached (`reports_dir` read by
+            /report, `journal_feedback_dir` written by the Journal's
+            reflection). Injected like every other folder here, so a test
+            app never reads or overwrites the real ones in ai/.
     """
 
     uploads_dir: Path = _REPO_ROOT / "data" / "uploads"
@@ -69,8 +84,10 @@ class WebAppConfig:
     submissions_dir: Path = _REPO_ROOT / "data" / "submissions"
     pairing_code_ttl_seconds: int = 300
     max_content_length: int = field(default_factory=_max_upload_bytes)
+    max_submission_bytes: int = 256 * 1024**3
     max_chunk_bytes: int = 64 * 1024 * 1024
     lan: bool = False
+    coach: AICoachConfig = field(default_factory=AICoachConfig)
 
     @property
     def pairing_path(self) -> Path:

@@ -5,6 +5,7 @@ import type { CareerStats, ImportResult, PendingDetail, StagedMatch } from '../t
 import Panel from '../components/Panel'
 import StatTile from '../components/StatTile'
 import Skeleton from '../components/Skeleton'
+import LoadFailure from '../components/LoadFailure'
 import ReviewModal from '../components/ReviewModal'
 import TennisBallProgress from '../components/TennisBallProgress'
 import Reveal from '../components/Reveal'
@@ -16,6 +17,7 @@ import TrackingJobs from '../components/TrackingJobs'
 import { TRACK_DETECTORS, TRACK_TIME_CAVEAT } from '../trackDetectors'
 import SetupCheck from '../components/SetupCheck'
 import PhoneCompanion from '../components/PhoneCompanion'
+import PracticeInbox from '../components/PracticeInbox'
 
 type Phase = 'idle' | 'uploading' | 'reviewing' | 'ready' | 'finalizing' | 'done'
 /** Where the shots come from: a SwingVision export, or the tracker reading the video. */
@@ -41,6 +43,8 @@ function SectionHead({ index, title, lede }: { index: string; title: string; led
 export default function Overview({ onMatchFinalized }: OverviewProps) {
   const [overview, setOverview] = useState<CareerStats | null>(null)
   const [loadingOverview, setLoadingOverview] = useState(true)
+  // A failed overview is said, never shown as "Nothing on record yet".
+  const [overviewError, setOverviewError] = useState<unknown>(null)
 
   const [phase, setPhase] = useState<Phase>('idle')
   const [importResult, setImportResult] = useState<ImportResult | null>(null)
@@ -53,6 +57,7 @@ export default function Overview({ onMatchFinalized }: OverviewProps) {
   // Matches staged by an earlier upload that still need reviewing - without
   // this they'd be reachable only in the browser session that staged them.
   const [staged, setStaged] = useState<StagedMatch[]>([])
+  const [stagedError, setStagedError] = useState<unknown>(null)
   // Mirrors of what's currently selected in the two dropzones, purely so
   // the pairing preview can react as files are picked - the inputs
   // themselves still own the files, and FormData still reads them.
@@ -64,21 +69,28 @@ export default function Overview({ onMatchFinalized }: OverviewProps) {
   const [trackingKey, setTrackingKey] = useState(0)
   const [trackingNotice, setTrackingNotice] = useState<string | null>(null)
 
-  async function loadOverview() {
-    setLoadingOverview(true)
-    try {
-      setOverview(await api.overview())
-    } finally {
-      setLoadingOverview(false)
-    }
+  // The caller marks the overview as loading first (it starts out loading).
+  function loadOverview() {
+    return api
+      .overview()
+      .then((fresh) => {
+        setOverview(fresh)
+        setOverviewError(null)
+      })
+      .catch((err: unknown) => setOverviewError(err))
+      .finally(() => setLoadingOverview(false))
   }
 
-  async function loadStaged() {
-    try {
-      setStaged(await api.pendingMatches())
-    } catch {
-      setStaged([]) // a listing failure shouldn't block the upload form
-    }
+  function loadStaged() {
+    return api
+      .pendingMatches()
+      .then((fresh) => {
+        setStaged(fresh)
+        setStagedError(null)
+      })
+      // A listing failure does not block the upload form, and it is not "no
+      // staged matches": the last list stays, with the reason and a retry.
+      .catch((err: unknown) => setStagedError(err))
   }
 
   useEffect(() => {
@@ -186,6 +198,7 @@ export default function Overview({ onMatchFinalized }: OverviewProps) {
       const { match_id } = await api.finalize(importResult.json_filename)
       setFinalizedMatchId(match_id)
       setPhase('done')
+      setLoadingOverview(true)
       loadOverview()
     } catch (err) {
       setFormError(err instanceof ApiError ? err.message : 'Failed to finalize this match.')
@@ -231,6 +244,15 @@ export default function Overview({ onMatchFinalized }: OverviewProps) {
             <Skeleton key={i} className="h-28" />
           ))}
         </div>
+      ) : overviewError !== null ? (
+        <LoadFailure
+          what="your record"
+          error={overviewError}
+          onRetry={() => {
+            setLoadingOverview(true)
+            loadOverview()
+          }}
+        />
       ) : hasMatches && overview ? (
         <section className="space-y-10">
           <div className="grid grid-cols-2 gap-x-8 gap-y-10 sm:grid-cols-3 lg:grid-cols-5">
@@ -348,6 +370,25 @@ export default function Overview({ onMatchFinalized }: OverviewProps) {
 
       <PhoneCompanion onReview={resumeReview} onStaged={loadStaged} />
 
+      <PracticeInbox />
+
+      {stagedError !== null && (
+        <div data-testid="staged-failure">
+          <LoadFailure
+            what={
+              staged.length > 0
+                ? 'the latest list of matches awaiting review (the list below may be out of date)'
+                : 'the matches awaiting review'
+            }
+            error={stagedError}
+            onRetry={() => {
+              setStagedError(null)
+              loadStaged()
+            }}
+          />
+        </div>
+      )}
+
       {staged.length > 0 && (
         <Reveal>
           <section>
@@ -384,13 +425,22 @@ export default function Overview({ onMatchFinalized }: OverviewProps) {
                         Label for the benchmark
                       </a>
                     )}
-                    <button
-                      className="btn btn-ghost btn-sm"
-                      data-testid={`resume-${match.json_filename}`}
-                      onClick={() => resumeReview(match.json_filename)}
-                    >
-                      Resume review
-                    </button>
+                    {match.loaded ? (
+                      <p
+                        className="max-w-[44ch] text-[13px] text-[var(--color-dim)]"
+                        data-testid={`loaded-${match.json_filename}`}
+                      >
+                        {match.note}
+                      </p>
+                    ) : (
+                      <button
+                        className="btn btn-ghost btn-sm"
+                        data-testid={`resume-${match.json_filename}`}
+                        onClick={() => resumeReview(match.json_filename)}
+                      >
+                        Resume review
+                      </button>
+                    )}
                   </div>
                 </div>
               ))}

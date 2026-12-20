@@ -10,7 +10,9 @@ the handling lives here once rather than being copied per caller.
 
 from __future__ import annotations
 
+import copy
 import io
+import threading
 import zipfile
 from pathlib import Path
 
@@ -87,9 +89,55 @@ def parse_sources(record: MatchRecord, parser: SwingVisionParser) -> list[RawMat
     names = source_names(record)
     if not names:
         return []
+    key = _cache_key(record, names, parser)
+    if key is not None:
+        with _parsed_lock:
+            cached = _parsed.get(key)
+        if cached is not None:
+            # A copy per caller: one caller's changes never reach another's.
+            return copy.deepcopy(cached)
     if record.source_archive:
         # Members are read wholly into memory rather than extracted: an
         # export is tens of KB, and it keeps re-parsing free of temp files.
         with zipfile.ZipFile(record.source_archive) as archive:
-            return [parser.parse(io.BytesIO(archive.read(name))) for name in names]
-    return [parser.parse(Path(name)) for name in names]
+            parsed = [parser.parse(io.BytesIO(archive.read(name))) for name in names]
+    else:
+        parsed = [parser.parse(Path(name)) for name in names]
+    if key is not None:
+        with _parsed_lock:
+            if len(_parsed) >= _PARSED_LIMIT:
+                _parsed.pop(next(iter(_parsed)))  # the oldest entry
+            _parsed[key] = copy.deepcopy(parsed)
+    return parsed
+
+
+# Parsed exports by the files they came from, each with its (mtime, size):
+# review's payload, the Games & sets view, placement and the shot map all
+# re-read the same export, and opening a real one with openpyxl takes about
+# a second (measured on the 2026-08-21 export) - per request, per decision.
+# A file changed on disk has a new stamp and is parsed again.
+_PARSED_LIMIT = 8
+_parsed: dict[tuple, list[RawMatchExport]] = {}
+_parsed_lock = threading.Lock()
+
+
+def _cache_key(record: MatchRecord, names: list[str], parser: SwingVisionParser) -> tuple | None:
+    """What a parse depends on: the parser's settings and each file's stamp.
+
+    Args:
+        record: The staged record (for its archive, if any).
+        names: Its export names, in play order.
+        parser: The parser that would read them.
+
+    Returns:
+        A hashable key, or None when a file cannot be stat'ed (the parse
+        then runs, and reports the problem, as it always has).
+    """
+    files = [Path(record.source_archive)] if record.source_archive else [Path(n) for n in names]
+    try:
+        stamps = tuple(
+            (str(path.resolve()), path.stat().st_mtime_ns, path.stat().st_size) for path in files
+        )
+    except OSError:
+        return None
+    return (repr(getattr(parser, "_config", None)), type(parser).__qualname__, tuple(names), stamps)

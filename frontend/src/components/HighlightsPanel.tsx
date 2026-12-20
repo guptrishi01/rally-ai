@@ -15,14 +15,23 @@ export default function HighlightsPanel({ matchId }: { matchId: number }) {
   const [selection, setSelection] = useState<'longest' | 'break_points'>('longest')
   const [overlay, setOverlay] = useState(false)
   const [error, setError] = useState<string | null>(null)
+  // A failed status request, apart from a failed action: the next status
+  // that loads clears it, so no stale error sits beside fresh status.
+  const [loadError, setLoadError] = useState<string | null>(null)
 
-  const load = useCallback(async () => {
-    try {
-      setStatus(await api.highlights(matchId))
-    } catch (err) {
-      setError(err instanceof ApiError ? err.message : 'Could not load highlights.')
-    }
-  }, [matchId])
+  const load = useCallback(
+    () =>
+      api
+        .highlights(matchId)
+        .then((fresh) => {
+          setStatus(fresh)
+          setLoadError(null)
+        })
+        .catch((err) => {
+          setLoadError(err instanceof ApiError ? err.message : 'Could not load highlights.')
+        }),
+    [matchId],
+  )
 
   useEffect(() => {
     void load()
@@ -129,6 +138,14 @@ export default function HighlightsPanel({ matchId }: { matchId: number }) {
         <p className="mt-3 text-[13px] text-[var(--color-loss)]">{status.job.error}</p>
       )}
       {error && <p className="mt-3 text-[13px] text-[var(--color-loss)]">{error}</p>}
+      {loadError && (
+        <p className="mt-3 text-[13px] text-[var(--color-loss)]" data-testid="highlights-load-error">
+          {loadError}{' '}
+          <button type="button" className="link" onClick={() => void load()}>
+            Try again
+          </button>
+        </p>
+      )}
     </div>
   )
 }

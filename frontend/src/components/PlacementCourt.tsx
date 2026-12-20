@@ -3,27 +3,18 @@ import { api, ApiError } from '../api'
 import type { Bounce, Placement } from '../types'
 import Skeleton from './Skeleton'
 
-// Court geometry in metres (ITF). The origin is the centre of the hitter's
-// baseline: every bounce arrives already turned to face the hitter's way.
-const LENGTH = 23.77
-const NET = LENGTH / 2
-const HALF_DOUBLES = 5.485
-const HALF_SINGLES = 4.115
-const SERVICE = 6.4
-// What is drawn around the court, so long and wide balls still show.
-const MARGIN_X = 2.2
-const MARGIN_Y = 3.2
-const SCALE = 20 // viewBox units per metre
-const VIEW_W = (HALF_DOUBLES + MARGIN_X) * 2 * SCALE
-const VIEW_H = (LENGTH + MARGIN_Y * 2) * SCALE
-
-/** Court metres -> viewBox units; the hitter's baseline is at the bottom. */
-function sx(x: number) {
-  return (x + HALF_DOUBLES + MARGIN_X) * SCALE
-}
-function sy(y: number) {
-  return (LENGTH + MARGIN_Y - y) * SCALE
-}
+import {
+  HALF_DOUBLES,
+  HALF_SINGLES,
+  LENGTH,
+  NET,
+  SERVICE,
+  SCALE,
+  VIEW_H,
+  VIEW_W,
+  sx,
+  sy,
+} from './courtGeometry'
 
 type Who = 'me' | 'opponent'
 type Kind = 'all' | 'serve' | 'rally'
@@ -102,7 +93,7 @@ function areaRows(bounces: Bounce[]) {
   })
 }
 
-function Court() {
+export function Court() {
   const line = { stroke: 'var(--color-line-strong)', strokeWidth: 1.5, vectorEffect: 'non-scaling-stroke' as const }
   return (
     <g>
@@ -147,14 +138,20 @@ function Court() {
 export default function PlacementCourt({ matchId }: { matchId: number }) {
   const [placement, setPlacement] = useState<Placement | null>(null)
   const [error, setError] = useState<string | null>(null)
+  const [attempt, setAttempt] = useState(0)
   const [who, setWho] = useState<Who>('me')
   const [kind, setKind] = useState<Kind>('all')
   const [hover, setHover] = useState<Bounce | null>(null)
+  // Another match: drop the last one's placement (or error) while it loads.
+  const [shownMatch, setShownMatch] = useState(matchId)
+  if (matchId !== shownMatch) {
+    setShownMatch(matchId)
+    setPlacement(null)
+    setError(null)
+  }
 
   useEffect(() => {
     let live = true
-    setPlacement(null)
-    setError(null)
     api
       .placement(matchId)
       .then((p) => live && setPlacement(p))
@@ -162,7 +159,7 @@ export default function PlacementCourt({ matchId }: { matchId: number }) {
     return () => {
       live = false
     }
-  }, [matchId])
+  }, [matchId, attempt])
 
   const shown = useMemo(
     () =>
@@ -174,9 +171,22 @@ export default function PlacementCourt({ matchId }: { matchId: number }) {
 
   if (error) {
     return (
-      <p className="text-[14px]" style={{ color: 'var(--color-loss)' }}>
-        {error}
-      </p>
+      <div>
+        <p className="text-[14px]" style={{ color: 'var(--color-loss)' }}>
+          {error}
+        </p>
+        <button
+          type="button"
+          className="btn btn-ghost btn-sm mt-3"
+          data-testid="placement-retry"
+          onClick={() => {
+            setError(null)
+            setAttempt((n) => n + 1)
+          }}
+        >
+          Try again
+        </button>
+      </div>
     )
   }
   if (!placement) return <Skeleton className="h-96" />

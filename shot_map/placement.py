@@ -34,12 +34,12 @@ from collections import Counter
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 
-from swingvision_import import sources
+from swingvision_import import games_review, reconstruct, sources
 from swingvision_import.config import ImportConfig
 from swingvision_import.parse import SwingVisionParser
 from swingvision_import.raw import RawShotRow
 from swingvision_import.records import MatchRecord
-from swingvision_import.review import find_pending_path, load_pending
+from swingvision_import.review import load_pending, pending_path_for_match
 
 COURT_LENGTH = 23.77
 NET_Y = COURT_LENGTH / 2
@@ -187,7 +187,17 @@ def placement_from_record(
         )
     host = next((e.settings.host_name for e in exports if e.settings), "")
     traced = _tracker_bounce_provenance(record) if source == "tracker" else {}
-    shots = [shot for export in exports for shot in export.shots if _is_play(shot)]
+    # A split recording's parts each count points from 1; the staged match
+    # (and every review decision) numbers them as one sequence.
+    if len(exports) > 1:
+        every_shot = reconstruct.merge_shots([export.shots for export in exports])
+    else:
+        every_shot = list(exports[0].shots)
+    # A point the reviewer marked not played is not part of the match.
+    set_aside = games_review.not_played_points(record)
+    shots = [
+        shot for shot in every_shot if _is_play(shot) and shot.point_number not in set_aside
+    ]
     bounces: list[Bounce] = []
     for shot in shots:
         if shot.bounce_x is None or shot.bounce_y is None:
@@ -267,7 +277,7 @@ def match_placement(
         connection.close()
     if row is None:
         return None
-    path = find_pending_path(row[0], row[1], pending_dir)
+    path = pending_path_for_match(match_id, row[0], row[1], pending_dir)
     try:
         record = load_pending(path) if path is not None else None
     except (OSError, ValueError):

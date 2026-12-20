@@ -122,6 +122,12 @@ class CoachingReport:
             out. Deliberately framed as "ideas" rather than "drills" to
             stop it reading as a training prescription.
         fitness: Fitness/conditioning tips.
+        stats_fingerprint: A hash of the match stats the tips were made
+            from (`ai.pipeline.stats_fingerprint`), so a cached report is
+            reused only for that match: ids restart in a fresh database.
+            None for a report cached before it existed: still shown, as
+            made from earlier stats (`made_from_earlier_stats`), and never
+            regenerated without being asked to.
     """
 
     match_id: int
@@ -130,6 +136,17 @@ class CoachingReport:
     strategy: list[CoachingItem] = field(default_factory=list)
     practice_ideas: list[PracticeIdeaItem] = field(default_factory=list)
     fitness: list[FitnessItem] = field(default_factory=list)
+    stats_fingerprint: str | None = None
+
+    @property
+    def made_from_earlier_stats(self) -> bool:
+        """Whether this report predates recording which stats it came from.
+
+        Such a report may describe figures the match no longer has (or,
+        after a database reset, another match with the same id), so it is
+        shown marked as such rather than as the current read.
+        """
+        return self.stats_fingerprint is None
 
     @property
     def improvement_plan(self) -> list[CoachingItem]:
@@ -170,6 +187,7 @@ class CoachingReport:
             "strategy": [_item_to_dict(item) for item in self.strategy],
             "practice_ideas": [_item_to_dict(item) for item in self.practice_ideas],
             "fitness": [_item_to_dict(item) for item in self.fitness],
+            "stats_fingerprint": self.stats_fingerprint,
         }
 
     @classmethod
@@ -196,4 +214,5 @@ class CoachingReport:
                 _rebuild(PracticeIdeaItem, raw) for raw in data.get("practice_ideas", [])
             ],
             fitness=[_rebuild(FitnessItem, raw) for raw in data.get("fitness", [])],
+            stats_fingerprint=data.get("stats_fingerprint"),
         )

@@ -403,6 +403,29 @@ def _restore_opencv_threads(cv2: Any, before: int) -> None:
         logger.debug("Restored OpenCV threads to %d (the backend import set %d)", before, after)
 
 
+def limit_torch_threads(threads: int) -> None:
+    """Caps the CPU threads torch may use in this process.
+
+    The player and pose models (ultralytics, on torch) otherwise take every
+    core, and compete for them with the ball model's onnxruntime threads
+    and the video decoder. The cap is process-wide, so it is set once,
+    before any model runs. It is a speed setting only: it is not part of
+    any provenance name or checkpoint fingerprint.
+
+    Args:
+        threads: The most threads torch may use; at least 1.
+
+    Raises:
+        ValueError: If `threads` is below 1.
+        BackendMissingError: If torch is not installed.
+    """
+    if int(threads) < 1:
+        raise ValueError("torch needs at least one thread.")
+    torch = import_backend("torch")
+    torch.set_num_threads(int(threads))
+    logger.info("torch limited to %d CPU thread(s)", int(threads))
+
+
 def _load_yolo(spec: ModelSpec, config: ModelConfig) -> LoadedModel:
     """Loads one pinned Ultralytics model from the weights folder."""
     cv2, threads_before = _opencv_threads()
@@ -432,10 +455,18 @@ def _verify(path: Path, spec: ModelSpec) -> None:
     """Raises `WeightsChecksumError` unless the file is the pinned one."""
     found = weights_checksum(path)
     if found != spec.sha256:
+        # Only the Ultralytics models are fetched by their backend; every
+        # other pinned file is copied in by hand and never downloaded.
+        fix = (
+            "Delete the file to download it again"
+            if spec.backend == "ultralytics"
+            else "The file is damaged or another version: copy the pinned file there again "
+            "(it is never downloaded automatically)"
+        )
         raise WeightsChecksumError(
             f"{path.name}: checksum {found[:12]}... is not the pinned "
-            f"{str(spec.sha256)[:12]}... for {spec.name} ({spec.release}). Delete the file to "
-            "download it again, or turn off ModelConfig.verify_checksum."
+            f"{str(spec.sha256)[:12]}... for {spec.name} ({spec.release}). {fix}, or turn "
+            "off ModelConfig.verify_checksum."
         )
 
 

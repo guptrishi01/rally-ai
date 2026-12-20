@@ -1,7 +1,9 @@
-import { lazy, Suspense, useCallback, useEffect, useRef, useState } from 'react'
+import { Suspense, useCallback, useEffect, useRef, useState } from 'react'
+import { lazySection } from './lazySection'
 import { AnimatePresence, motion } from 'motion/react'
 import { api } from '../api'
 import FootagePanel from './FootagePanel'
+import FootageReadings from './FootageReadings'
 import GamesReviewStep from './GamesReview'
 import ShotCorrections from './ShotCorrections'
 import {
@@ -9,8 +11,8 @@ import {
   PointTrackingPanel,
   ShotProvenanceLine,
   StrokeCell,
-  traceFor,
 } from './TrackerProvenance'
+import { traceFor } from './traceFor'
 import {
   POINT_END_TYPES,
   WINNING_END_TYPES,
@@ -21,7 +23,7 @@ import {
 
 // three.js is loaded only when a reviewer opens a point's replay: the 3D
 // replay exists for deciding a point, nowhere else in the app.
-const PointReplay3D = lazy(() => import('./PointReplay3D'))
+const PointReplay3D = lazySection(() => import('./PointReplay3D'))
 
 interface ReviewModalProps {
   detail: PendingDetail
@@ -454,34 +456,11 @@ export default function ReviewModal({ detail, onAllConfirmed, onClose }: ReviewM
                 )}
 
                 {current.footage_check && (
-                  <div className="panel-sunk mt-5 p-4">
-                    <div className="flex flex-wrap items-baseline justify-between gap-3">
-                      <p className="eyebrow">From the footage</p>
-                      <p
-                        className="eyebrow"
-                        style={{
-                          color:
-                            current.footage_check.verdict === 'disagrees'
-                              ? 'var(--color-loss)'
-                              : 'var(--color-dim)',
-                        }}
-                      >
-                        {current.footage_check.verdict === 'disagrees'
-                          ? 'Contradicts the tracker'
-                          : current.footage_check.verdict === 'not_in_footage'
-                          ? 'Not in this footage'
-                          : `Couldn't settle it (${current.footage_check.confidence})`}
-                      </p>
-                    </div>
-                    <p className="mt-2 text-[14px] leading-relaxed">
-                      {current.footage_check.verdict === 'disagrees' && (
-                        <strong>
-                          {current.footage_check.point_end_type.replace(/_/g, ' ')} —{' '}
-                        </strong>
-                      )}
-                      {current.footage_check.reasoning}
-                    </p>
-                  </div>
+                  <FootageReadings
+                    check={current.footage_check}
+                    recordedEndType={current.point_end_type}
+                    recordedWon={current.point_won}
+                  />
                 )}
 
                 {current.tracking && <PointTrackingPanel tracking={current.tracking} />}

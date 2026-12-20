@@ -19,7 +19,6 @@ one opt-in loosening of that stance (see webapp/pairing.py).
 from __future__ import annotations
 
 import argparse
-import json
 import sys
 from pathlib import Path
 
@@ -28,9 +27,9 @@ sys.path.insert(0, str(_REPO_ROOT / "src"))
 sys.path.insert(0, str(_REPO_ROOT))
 
 from flask import Flask, jsonify, request, send_from_directory  # noqa: E402
-from werkzeug.exceptions import RequestEntityTooLarge  # noqa: E402
+from werkzeug.exceptions import ClientDisconnected, RequestEntityTooLarge  # noqa: E402
 
-from ai.config import AICoachConfig  # noqa: E402
+from ai.pipeline import cached_report  # noqa: E402
 from ai.records import CoachingReport  # noqa: E402
 from logging_config import configure_logging  # noqa: E402
 from reports.render import render_match_report  # noqa: E402
@@ -50,26 +49,22 @@ _FRONTEND_DIST = _REPO_ROOT / "frontend" / "dist"
 _LOOPBACK = frozenset({"127.0.0.1", "::1", "localhost", None})
 
 
-def _load_cached_coaching_report(match_id: int) -> CoachingReport | None:
+def _load_cached_coaching_report(stats, reports_dir: Path) -> CoachingReport | None:
     """Best-effort loads a match's AI coaching report from disk, if cached.
 
     Never constructs a client or calls the API - viewing a report must
     never spend real money. Degrades to None on a missing or unreadable
-    file, same as every other optional-enrichment lookup in this codebase.
+    file, and on one made from other figures (another match that had the
+    same id before the database was reset) - see `ai.pipeline.cached_report`.
 
     Args:
-        match_id: The match to look up a cached report for.
+        stats: The match's derived stats.
+        reports_dir: Where cached reports live (WebAppConfig.coach).
 
     Returns:
-        The cached CoachingReport, or None if there isn't one.
+        The cached CoachingReport, or None if there isn't one for it.
     """
-    report_path = AICoachConfig().reports_dir / f"{match_id}.json"
-    if not report_path.exists():
-        return None
-    try:
-        return CoachingReport.from_dict(json.loads(report_path.read_text(encoding="utf-8")))
-    except (OSError, ValueError, TypeError):
-        return None
+    return cached_report(reports_dir, stats)
 
 
 def create_app(
@@ -79,6 +74,7 @@ def create_app(
     benchmark_config=None,
     frame_reader=None,
     view_builder=None,
+    practice_launcher=None,
 ) -> Flask:
     """Builds the Flask app.
 
@@ -95,6 +91,9 @@ def create_app(
             correction UI; tests inject one so no video is read.
         view_builder: record -> `tracking.benchmark.TrackerView`; tests
             inject one so no checkpoints are read.
+        practice_launcher: Starts wall-practice tracking and rendering
+            processes; the real detached launcher when omitted. Tests
+            inject a fake.
 
     Returns:
         A configured, ready-to-run Flask app.
@@ -135,6 +134,32 @@ def create_app(
         webapp_config.pairing_path, code_ttl_seconds=webapp_config.pairing_code_ttl_seconds
     )
 
+    @app.after_request
+    def read_a_phone_chunk_before_answering(response):
+        """Reads the rest of a phone's chunk before any answer goes back.
+
+        A chunk refused before its body was read (unpaired, over the cap,
+        not enough disk, a staged submission) used to be answered with the
+        body still arriving; the server then closed the connection with it
+        unread, and over Wi-Fi the phone got "connection aborted" instead of
+        the answer (measured on a real socket with the body a second behind
+        the headers). The phone reads that as the network dropping and
+        waits for ever, so the person never saw why. Only a body within the
+        chunk cap is read; anything larger is not a phone's chunk and the
+        connection is simply closed.
+        """
+        if request.method == "PUT" and request.path.startswith("/api/submissions/"):
+            length = request.content_length or 0
+            if 0 < length <= webapp_config.max_chunk_bytes:
+                try:
+                    while request.stream.read(1024 * 1024):
+                        pass
+                except (OSError, ClientDisconnected):
+                    # The phone went away mid-body: nothing left to read, and
+                    # nobody to answer.
+                    pass
+        return response
+
     @app.before_request
     def only_the_laptop_or_a_paired_device():
         """Refuses any request from another machine without a paired token.
@@ -155,7 +180,9 @@ def create_app(
         return jsonify({"error": "This device isn't paired. Pair it with a code first."}), 401
 
     app.register_blueprint(
-        create_api_blueprint(pipeline, import_config, webapp_config, tracking_launcher),
+        create_api_blueprint(
+            pipeline, import_config, webapp_config, tracking_launcher, practice_launcher
+        ),
         url_prefix="/api",
     )
     from tracking.benchmark import BenchmarkConfig
@@ -192,7 +219,7 @@ def create_app(
                 return "Match not found.", 404
         finally:
             connection.close()
-        coaching_report = _load_cached_coaching_report(match_id)
+        coaching_report = _load_cached_coaching_report(stats, webapp_config.coach.reports_dir)
         return render_match_report(stats, coaching_report)
 
     @app.get("/")

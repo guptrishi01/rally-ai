@@ -6,6 +6,7 @@ from pathlib import Path
 import pytest
 from openpyxl import Workbook
 
+from ai.config import AICoachConfig
 from swingvision_import.config import ImportConfig
 from swingvision_import.db import get_connection
 from swingvision_import.load import finalize_and_load
@@ -60,6 +61,9 @@ def webapp_config(tmp_path: Path) -> WebAppConfig:
         uploads_dir=tmp_path / "uploads",
         media_dir=tmp_path / "media",
         submissions_dir=tmp_path / "submissions",
+        coach=AICoachConfig(
+            reports_dir=tmp_path / "ai_reports", journal_feedback_dir=tmp_path / "journal_feedback"
+        ),
     )
 
 

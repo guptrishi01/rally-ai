@@ -322,6 +322,26 @@ def test_not_measured_and_loading(tmp_path):
         ps.load_session(path)
 
 
+def test_per_frame_tracks_are_written_compactly_and_read_back_whole(tmp_path):
+    """An hour at 60 fps is tens of thousands of track values; one per line
+    (indent=2) made the file ~11 MB and slow to parse on every status poll
+    (critic T2). The readable top stays indented; the tracks go on one line."""
+    tracks = {
+        "frame_size": [1280, 720],
+        "player": {"pts": [i / 60 for i in range(3000)], "box": [[1.0, 2.0, 3.0, 4.0]] * 3000},
+        "ball": {"pts": [0.5, 0.6], "xy": [[10.5, 20.5], [11.0, 21.0]], "measured": [True, False]},
+    }
+    session = {"kind": "practice_session", "summary": {"hits": 3}, "tracks": tracks}
+    path = ps.write_session(tmp_path / "s.practice.json", session)
+    assert ps.load_session(path) == session
+    text = path.read_text("utf-8")
+    assert len(text.splitlines()) < 15
+    assert '\n  "summary": {\n    "hits": 3\n  }' in text
+    bare = ps.write_session(tmp_path / "t.practice.json", {"kind": "practice_session"})
+    assert ps.load_session(bare) == {"kind": "practice_session"}
+    assert json.loads(ps.session_text({"tracks": {"pts": [1, 2]}})) == {"tracks": {"pts": [1, 2]}}
+
+
 def test_bounce_context_states():
     scene = S.simulate("FFF", volley=True)
     ball = S.ball_track(scene)
@@ -355,3 +375,46 @@ def test_strokes_unknown_without_a_box(tmp_path, video):
     assert data["hits"] == []
     assert data["stats"]["strokes"][UNKNOWN] == 0
     assert data["unclassified"]["count"] > 0
+
+
+def test_the_session_keeps_per_frame_tracks_for_overlays(tmp_path, video):
+    session = Session("FBFB")
+    pipeline = pp.PracticePipeline(PracticeConfig(output_dir=tmp_path / "out"), _stages(session))
+    data = json.loads(pipeline.run(video).read_text())
+    tracks = data["tracks"]
+    assert tracks["frame_size"] == [WIDTH, 360]
+    player, ball = tracks["player"], tracks["ball"]
+    assert player["source"] == "fake-person" and len(player["pts"]) > 10
+    assert len(player["pts"]) == len(player["box"]) == len(player["confidence"])
+    assert len(ball["pts"]) == len(ball["xy"]) == len(ball["measured"]) > 10
+    assert any(ball["measured"])
+    assert all(isinstance(seen, bool) for seen in ball["measured"])
+    # Nothing in it is a speed or a world position.
+    assert not {"speed", "velocity", "court_xy"} & set(ball)
+    # The player's track reads back exactly, interpolating as the run did.
+    track = ps.player_from_tracks(tracks)
+    assert track.max_interpolation_seconds == player["max_interpolation_seconds"]
+    middle = (player["pts"][0] + player["pts"][1]) / 2
+    found = track.at(middle)
+    assert found is not None and found.provenance is Provenance.INTERPOLATED
+    assert track.at(player["pts"][0]).box == tuple(player["box"][0])
+
+
+def test_a_session_built_without_tracks_has_no_tracks_key():
+    events = SessionEvents(hits=(), walls=(), bounces=(), unclassified=())
+    data = ps.build_session(
+        video={},
+        events=events,
+        strokes={},
+        bounce_status={},
+        positions={},
+        ground={"plane": None},
+        ball_quality={},
+        player_quality={},
+        audio={},
+        models_used={},
+        notes=[],
+        max_hit_gap=2.0,
+        unclassified_kept=5,
+    )
+    assert "tracks" not in data

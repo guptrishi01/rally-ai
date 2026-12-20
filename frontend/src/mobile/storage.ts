@@ -71,6 +71,8 @@ export interface StagedResult {
   verified?: VerifiedFile[]
   /** Sent with no export: the laptop tracks the video, after Start is pressed there. */
   tracking?: boolean
+  /** A wall-practice session (kind "practice"): never a match. */
+  practice?: boolean
 }
 
 export interface Stored {
@@ -89,6 +91,10 @@ export interface Stored {
   draft: Record<string, string> | null
   /** "<submission id>/<slot>" -> whole-file hash progress. */
   hashes: Record<string, HashProgress>
+  /** The form's Match | Practice slider, as last set. */
+  mode?: 'match' | 'practice'
+  /** The practice form as last typed. */
+  practiceDraft: Record<string, string> | null
 }
 
 const EMPTY: Stored = {
@@ -99,6 +105,7 @@ const EMPTY: Stored = {
   lastResult: null,
   draft: null,
   hashes: {},
+  practiceDraft: null,
 }
 
 export function load(): Stored {

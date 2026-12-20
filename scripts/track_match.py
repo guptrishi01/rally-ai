@@ -61,6 +61,7 @@ from tracking import models, rules  # noqa: E402
 from tracking import timing as timing_stage  # noqa: E402
 from tracking import video as video_stage  # noqa: E402
 from tracking.assemble import MatchSetup, TrackingBlock  # noqa: E402
+from tracking.awake import awake_while  # noqa: E402
 from tracking.ball import (  # noqa: E402
     HeatmapBallDetector,
     HeatmapV2Detector,
@@ -75,6 +76,7 @@ from tracking.config import (  # noqa: E402
     TrackerConfig,
 )
 from tracking.pipeline import (  # noqa: E402
+    CalibrationFailedError,
     CheckpointMismatchError,
     ManualKeypoints,
     TrackerPipeline,
@@ -133,6 +135,27 @@ def _stride(value: str) -> int:
     if stride < 1:
         raise argparse.ArgumentTypeError("a stride must be at least 1.")
     return stride
+
+
+def _threads(value: str) -> int:
+    """argparse type for a CPU thread count: a whole number of at least 1.
+
+    Args:
+        value: The raw argument.
+
+    Returns:
+        The thread count.
+
+    Raises:
+        argparse.ArgumentTypeError: If it is not a whole number of at least 1.
+    """
+    try:
+        threads = int(value)
+    except ValueError as error:
+        raise argparse.ArgumentTypeError(f"{value!r} is not a whole number.") from error
+    if threads < 1:
+        raise argparse.ArgumentTypeError("a thread count must be at least 1.")
+    return threads
 
 
 def _rating(value: str) -> int:
@@ -400,6 +423,14 @@ def build_parser() -> argparse.ArgumentParser:
         "Default: 1.",
     )
     parser.add_argument(
+        "--cpu-threads", type=_threads, default=None,
+        help="The most CPU threads each model library may use: the learned ball model "
+        "(onnxruntime or torch) and the player and pose models (torch). Default: each "
+        "library's own choice, usually every core, which can make them compete. A speed "
+        "setting only - it is not a ball-detector option, and checkpoints tracked with "
+        "another value still resume.",
+    )
+    parser.add_argument(
         "--extend-backward", action="store_true",
         help="Offline: grow each ball path backward in time from its later motion. Off by "
         "default: on the held-out stretch it lost a far shot (docs/ball-model-training.md, 9).",
@@ -531,6 +562,11 @@ def build_pipeline(args: argparse.Namespace) -> TrackerPipeline:
     stages.stroke_classifier = stroke_classifier_from(args, config)
     if args.extend_backward:
         config = replace(config, ball=replace(config.ball, extend_backward=True))
+    threads = getattr(args, "cpu_threads", None)
+    if threads is not None:
+        config = replace(config, heatmap=replace(config.heatmap, threads=threads))
+        if not args.restage:
+            limit_torch(threads)
     detector = getattr(args, "ball_detector", None)
     defaulted = not ball_options_named(args)
     if detector == "classic" and any(
@@ -579,8 +615,25 @@ def build_pipeline(args: argparse.Namespace) -> TrackerPipeline:
                 f"Ball: the default detector ({name} with classic) could not be "
                 f"loaded, so the classic detector is used. {error}"
             )
-            config = replace(config, models=TrackerConfig().models, heatmap=HeatmapConfig())
+            config = replace(
+                config, models=TrackerConfig().models, heatmap=HeatmapConfig(threads=threads)
+            )
     return TrackerPipeline(config, imports, stages)
+
+
+def limit_torch(threads: int) -> None:
+    """Applies `--cpu-threads` to torch, saying so when torch is not installed.
+
+    Without torch the players are found by motion and no pose is read, so
+    there is nothing to limit there and the run carries on.
+
+    Args:
+        threads: The thread count asked for.
+    """
+    try:
+        models.limit_torch_threads(threads)
+    except models.BackendMissingError:
+        print("--cpu-threads: torch is not installed, so only the ball model is limited.")
 
 
 def stroke_classifier_from(args: argparse.Namespace, config: TrackerConfig):
@@ -691,6 +744,63 @@ def _match_date(args: argparse.Namespace) -> str:
     return found
 
 
+# Written before the error when running the same command again cannot change the
+# outcome. The web app's job list reads it from the job's log (restated as
+# `webapp.tracking_jobs.NO_RESUME_MARKER`; a test holds the two together) and
+# withholds Resume, which runs exactly the same command.
+NO_RESUME_MARKER = "Tracking again will not help: "
+
+
+def no_resume_advice(error: Exception) -> str | None:
+    """Why running the same command again cannot get past an error, if it cannot.
+
+    Only failures that are certain to repeat are named: the same frames give
+    the same calibration, the same folder holds the same model file and the
+    same checkpoints. A full disk, a decode that died or a checkpoint that
+    could not be read back may well go through next time, so they get None.
+
+    Args:
+        error: What stopped the run.
+
+    Returns:
+        A sentence saying why and what to do instead, or None when another
+        run may help.
+    """
+    if isinstance(error, CalibrationFailedError):
+        return (
+            "the court was not found in this video, and another run reads the same frames. "
+            "Use the camera check on the Overview to see what the camera position needs and "
+            "record again, or track from the command line with --keypoints (the court's "
+            "keypoints marked by hand)."
+        )
+    if isinstance(error, CheckpointMismatchError):
+        return (
+            "the progress saved for this video was made with other settings, and another run "
+            "finds the same checkpoints. The message below says how to track again from the "
+            "start."
+        )
+    if isinstance(error, models.ModelError):
+        return (
+            "a model this run was asked to use could not be loaded, and another run looks for "
+            "the same file. Install it as the message below says or choose another ball "
+            "detector, then start the video again (in the dashboard: dismiss this job first)."
+        )
+    if isinstance(error, video_stage.VariableFrameRateError):
+        return (
+            "this video's frame rate varies and this configuration refuses such files; "
+            "another run reads the same file. Convert it to a constant frame rate or record "
+            "again."
+        )
+    return None
+
+
+def _error_exit_text(error: Exception) -> str:
+    """The text an error exit writes: the no-resume line, when one applies, then the error."""
+    advice = no_resume_advice(error)
+    return (f"{NO_RESUME_MARKER}{advice}\n" if advice else "") + f"error: {error}\n"
+
+
+@awake_while
 def main(argv: list[str] | None = None) -> int:
     """Parses the arguments, tracks and stages the match, and reports.
 
@@ -705,7 +815,12 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
     configure_logging()
     if not args.video.is_file():
-        parser.exit(2, f"error: no such video: {args.video}\n")
+        parser.exit(
+            2,
+            f"{NO_RESUME_MARKER}the video file is not where this run was told to find it. "
+            "Send the video again.\n"
+            f"error: no such video: {args.video}\n",
+        )
     try:
         setup = MatchSetup.from_start_end(
             args.host,
@@ -782,8 +897,10 @@ def main(argv: list[str] | None = None) -> int:
         models.ModelError,
     ) as error:
         # ModelError covers missing or mismatched weights (WeightsMissingError,
-        # WeightsChecksumError): something the user fixes, not a crash.
-        parser.exit(2, f"error: {error}\n")
+        # WeightsChecksumError): something the user fixes, not a crash. Lines
+        # already printed (a fallback, say) go out first, so a log reads in order.
+        sys.stdout.flush()
+        parser.exit(2, _error_exit_text(error))
     timing = getattr(used[-1], "last_timing", None) if used else None
     if timing:
         # Per-stage totals; chunk_NNNN_timing.json and timing_summary.json in the work

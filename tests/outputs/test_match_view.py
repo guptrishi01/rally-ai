@@ -140,3 +140,24 @@ def test_names_and_blocks(record):
     assert match_view.attempt_blocks(record) == {}
     assert match_view.winner_basis(PointRecord(1, 1, True, True, "ace")) is None
     assert match_view.winner_basis(record.sets[0].points[0]) == "seen"
+
+
+def test_in_no_ad_the_deciding_point_is_a_break_point():
+    """Stats count the 3-3 point as a break point in no-ad; the export must too."""
+    no_ad = ScoreState(1, 1, 7, False, 0, 0, 0, 3, 3, 0, True, ad_scoring=False)
+    assert no_ad.break_point() is True
+    assert _score(3, 3, serving=True).break_point() is False
+
+
+def test_build_views_reads_the_match_format_for_break_points():
+    points = [
+        PointRecord(1, n, True, n % 2 == 0, "winner" if n % 2 == 0 else "unforced_error")
+        for n in range(1, 8)
+    ]
+    for point in points:
+        point.needs_review = False
+    record = MatchRecord("2026-12-01", "Opp", "W", sets=[SetRecord(1, 1, 0, False, points)])
+    record.ad_scoring = False
+    seventh = match_view.build_views(record)[6].score
+    assert (seventh.points_host, seventh.points_guest) == (3, 3)
+    assert seventh.break_point() is True

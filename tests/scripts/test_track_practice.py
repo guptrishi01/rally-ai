@@ -132,3 +132,12 @@ def test_eval_practice(tmp_path, capsys):
     with pytest.raises(SystemExit) as stop:
         eval_practice.main([str(session), str(truth)])
     assert stop.value.code == 2
+
+
+def test_the_printed_summary_says_what_positions_are_in_as_the_laptop_does():
+    from tracking.practice.positions import positions_statement
+
+    for calibration in ({"plane": None}, {"mode": "court_auto", "plane": {"mode": "court_auto"}}):
+        session = dict(SESSION, calibration=calibration)
+        lines = track_practice.summary_lines(session)
+        assert f"Positions: {positions_statement(session)}" in lines

@@ -1,19 +1,22 @@
-import { lazy, Suspense, useEffect, useState } from 'react'
+import { Suspense, useEffect, useState } from 'react'
 import { AnimatePresence, motion } from 'motion/react'
 import Skeleton from './components/Skeleton'
 import Cursor from './components/Cursor'
 import ScrollProgress from './components/ScrollProgress'
 import SplitText from './components/SplitText'
 import Magnetic from './components/Magnetic'
+import { lazySection } from './components/lazySection'
 
 // Code-split per tab: only the active tab's bundle loads, so the initial
 // page paint isn't paying for Recharts/the review flow/video gallery code
 // before the user has even picked a tab.
-const Overview = lazy(() => import('./tabs/Overview'))
-const Journal = lazy(() => import('./tabs/Journal'))
-const Statistics = lazy(() => import('./tabs/Statistics'))
-const FilmReview = lazy(() => import('./tabs/FilmReview'))
-const LabelTool = lazy(() => import('./label/LabelTool'))
+const Overview = lazySection(() => import('./tabs/Overview'))
+const Journal = lazySection(() => import('./tabs/Journal'))
+const Statistics = lazySection(() => import('./tabs/Statistics'))
+const FilmReview = lazySection(() => import('./tabs/FilmReview'))
+const LabelTool = lazySection(() => import('./label/LabelTool'))
+const PracticeReview = lazySection(() => import('./practice/PracticeReview'))
+const MatchReview = lazySection(() => import('./match/MatchReview'))
 
 /** `#/label` (match list) or `#/label/<staged file>`; undefined elsewhere. */
 function labelRoute(hash: string): string | null | undefined {
@@ -104,6 +107,22 @@ export default function App() {
   // The labelling tool is a page of its own: no masthead, and no custom
   // cursor trailing over a ball a few pixels wide.
   const labelling = labelRoute(hash)
+  const practiceReview = hash.match(/^#\/practice-review\/([^/?#]+)/)?.[1]
+  if (practiceReview) {
+    return (
+      <Suspense fallback={<Skeleton className="h-96" />}>
+        <PracticeReview key={practiceReview} sessionId={decodeURIComponent(practiceReview)} />
+      </Suspense>
+    )
+  }
+  const matchReview = hash.match(/^#\/match-review\/([^/?#]+)/)?.[1]
+  if (matchReview) {
+    return (
+      <Suspense fallback={<Skeleton className="h-96" />}>
+        <MatchReview key={matchReview} file={decodeURIComponent(matchReview)} />
+      </Suspense>
+    )
+  }
   if (labelling !== undefined) {
     return (
       <Suspense fallback={<Skeleton className="h-96" />}>

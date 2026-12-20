@@ -82,6 +82,34 @@
       }
     },
     {
+      "name": "staged-already-loaded",
+      "viewports": [
+        "desktop"
+      ],
+      "goto": "/",
+      "settle": 800,
+      "actions": [
+        {
+          "wait_for": "[data-testid='resume-2026-09-02_Sam.json']"
+        },
+        {
+          "wait": 300
+        }
+      ],
+      "assert": {
+        "selector_present": [
+          "[data-testid='loaded-2026-08-14_Alex.json']"
+        ],
+        "selector_absent": [
+          "[data-testid='resume-2026-08-14_Alex.json']"
+        ],
+        "text_present": [
+          "cannot be loaded again"
+        ],
+        "no_horizontal_scroll": true
+      }
+    },
+    {
       "name": "track-intake",
       "goto": "/",
       "settle": 1200,
@@ -162,6 +190,9 @@
       "actions": [
         {
           "click": "[data-testid='resume-2026-09-02_Sam.json']"
+        },
+        {
+          "wait_for": "[data-testid='tracker-point']"
         },
         {
           "wait": 900
@@ -274,10 +305,16 @@
       }
     },
     {
-      "name": "review-corrections",
+      "name": "review-replay-load-retry",
+      "viewports": [
+        "desktop"
+      ],
       "goto": "/",
       "settle": 1200,
       "actions": [
+        {
+          "eval": "() => { const real = window.fetch; window.__failReplay = true; window.fetch = (input, init) => { const url = String(input && input.url ? input.url : input); if (window.__failReplay && /\\/replay(\\?|$)/.test(url)) return Promise.reject(new TypeError('Failed to fetch')); return real(input, init) } }"
+        },
         {
           "click": "[data-testid='resume-2026-09-02_Sam.json']"
         },
@@ -285,28 +322,76 @@
           "wait": 900
         },
         {
+          "click": "[data-testid='toggle-point-replay']"
+        },
+        {
+          "wait_for": "[data-testid='replay-retry']"
+        },
+        {
+          "eval": "() => { window.__failReplay = false }"
+        },
+        {
+          "click": "[data-testid='replay-retry']"
+        },
+        {
+          "wait_for": "[data-testid='replay-canvas'] canvas"
+        },
+        {
+          "wait": 600
+        }
+      ],
+      "assert": {
+        "selector_absent": [
+          "[data-testid='replay-retry']"
+        ],
+        "selector_present": [
+          "[data-testid='point-replay']"
+        ],
+        "text_absent": [
+          "undefined",
+          "NaN",
+          "[object Object]"
+        ],
+        "no_horizontal_scroll": true
+      }
+    },
+    {
+      "name": "review-corrections",
+      "goto": "/",
+      "settle": 1200,
+      "actions": [
+        {
+          "wait_for": "[data-testid='resume-2026-09-02_Sam.json']"
+        },
+        {
+          "click": "[data-testid='resume-2026-09-02_Sam.json']"
+        },
+        {
+          "wait_for": "[data-testid='toggle-shot-corrections']"
+        },
+        {
           "click": "[data-testid='toggle-shot-corrections']"
         },
         {
-          "wait": 900
+          "wait_for": "[data-testid='shot-corrections']"
         },
         {
           "click": "[data-testid='shot-corrections'] button:has-text('Add a shot the tracker missed')"
         },
         {
-          "wait": 300
+          "wait_for": "[data-testid='add-shot']"
         },
         {
           "click": "[data-testid='shot-corrections'] button:has-text('correction')"
         },
         {
-          "wait": 1200
+          "wait_gone": "[data-testid='add-shot']"
         },
         {
           "click": "[data-testid='shot-corrections'] tbody button:has-text('frame')"
         },
         {
-          "wait": 1500
+          "wait_for": "[data-testid='frame-preview'] img"
         }
       ],
       "assert": {
@@ -331,12 +416,66 @@
       }
     },
     {
+      "name": "review-corrections-load-retry",
+      "viewports": [
+        "desktop"
+      ],
+      "goto": "/",
+      "settle": 1200,
+      "actions": [
+        {
+          "eval": "() => { if (window.__realFetch) return; window.__realFetch = window.fetch; window.__failShots = true; window.fetch = (input, init) => { const url = String(input && input.url ? input.url : input); if (window.__failShots && /\\/shots\\/\\d+$/.test(url) && !(init && init.method && init.method !== 'GET')) return Promise.reject(new TypeError('Failed to fetch')); return window.__realFetch(input, init) } }"
+        },
+        {
+          "click": "[data-testid='resume-2026-09-02_Sam.json']"
+        },
+        {
+          "wait": 900
+        },
+        {
+          "click": "[data-testid='toggle-shot-corrections']"
+        },
+        {
+          "wait_for": "[data-testid='shots-load-retry']"
+        },
+        {
+          "eval": "() => { window.__failShots = false }"
+        },
+        {
+          "click": "[data-testid='shots-load-retry']"
+        },
+        {
+          "wait_for": "[data-testid='shot-corrections']"
+        },
+        {
+          "wait": 600
+        }
+      ],
+      "assert": {
+        "selector_present": [
+          "[data-testid='shot-corrections']"
+        ],
+        "selector_absent": [
+          "[data-testid='shots-load-retry']"
+        ],
+        "text_absent": [
+          "undefined",
+          "NaN",
+          "[object Object]"
+        ],
+        "no_horizontal_scroll": true
+      }
+    },
+    {
       "name": "review-games",
       "goto": "/",
       "settle": 1200,
       "actions": [
         {
           "click": "[data-testid='resume-2026-09-07_Riley.json']"
+        },
+        {
+          "wait_for": "[data-testid='games-review']"
         },
         {
           "wait": 1500
@@ -359,6 +498,165 @@
           "WON BY YOU",
           "MERGE WITH THE GAME BEFORE",
           "Footage of these games can"
+        ],
+        "text_absent": [
+          "undefined",
+          "NaN",
+          "[object Object]"
+        ],
+        "no_horizontal_scroll": true
+      }
+    },
+    {
+      "name": "review-games-tally-labelled",
+      "goto": "/",
+      "settle": 1200,
+      "actions": [
+        {
+          "click": "[data-testid='resume-2026-09-07_Riley.json']"
+        },
+        {
+          "wait_for": "[data-testid='games-sets']"
+        },
+        {
+          "wait": 800
+        }
+      ],
+      "assert": {
+        "selector_present": [
+          "[data-testid='games-counted-note-1']"
+        ],
+        "text_present": [
+          "1 of 6 games have a known finish"
+        ],
+        "text_absent": [
+          "from unreviewed point winners",
+          "undefined",
+          "NaN",
+          "[object Object]"
+        ],
+        "no_horizontal_scroll": true
+      }
+    },
+    {
+      "name": "review-games-tally-unreviewed",
+      "viewports": [
+        "desktop"
+      ],
+      "goto": "/",
+      "settle": 1200,
+      "actions": [
+        {
+          "eval": "() => { const real = window.fetch; window.fetch = async (input, init) => { const url = String(input && input.url ? input.url : input); const r = await real(input, init); if (!url.endsWith('/games') || (init && init.method && init.method !== 'GET')) return r; const body = await r.json(); for (const s of body.sets) s.unreviewed_points = 5; return new Response(JSON.stringify(body), { status: r.status, headers: { 'Content-Type': 'application/json' } }) } }"
+        },
+        {
+          "click": "[data-testid='resume-2026-09-07_Riley.json']"
+        },
+        {
+          "wait_for": "[data-testid='games-counted-note-1']"
+        },
+        {
+          "wait": 500
+        }
+      ],
+      "assert": {
+        "text_present": [
+          "from unreviewed point winners - 1 of 6 games have a known finish"
+        ],
+        "text_absent": [
+          "undefined",
+          "NaN",
+          "[object Object]"
+        ],
+        "no_horizontal_scroll": true
+      }
+    },
+    {
+      "name": "review-games-load-retry",
+      "viewports": [
+        "desktop"
+      ],
+      "goto": "/",
+      "settle": 1200,
+      "actions": [
+        {
+          "eval": "() => { if (window.__realFetch) return; window.__realFetch = window.fetch; window.__failGames = true; window.fetch = (input, init) => { const url = String(input && input.url ? input.url : input); if (window.__failGames && url.endsWith('/games') && !(init && init.method && init.method !== 'GET')) return Promise.reject(new TypeError('Failed to fetch')); return window.__realFetch(input, init) } }"
+        },
+        {
+          "click": "[data-testid='resume-2026-09-07_Riley.json']"
+        },
+        {
+          "wait_for": "[data-testid='games-load-retry']"
+        },
+        {
+          "eval": "() => { window.__failGames = false }"
+        },
+        {
+          "click": "[data-testid='games-load-retry']"
+        },
+        {
+          "wait_for": "[data-testid='games-sets']"
+        },
+        {
+          "wait": 600
+        }
+      ],
+      "assert": {
+        "selector_present": [
+          "[data-testid='games-review']",
+          "[data-testid='games-sets']"
+        ],
+        "selector_absent": [
+          "[data-testid='games-load-retry']"
+        ],
+        "text_absent": [
+          "undefined",
+          "NaN",
+          "[object Object]"
+        ],
+        "no_horizontal_scroll": true
+      }
+    },
+    {
+      "name": "review-footage-readings",
+      "goto": "/",
+      "settle": 1200,
+      "actions": [
+        {
+          "click": "[data-testid='resume-2026-09-09_Morgan.json']"
+        },
+        {
+          "wait_for": "[data-testid='footage-reading']"
+        },
+        {
+          "wait_for": "[data-testid='footage-condensed']"
+        },
+        {
+          "wait": 600
+        }
+      ],
+      "assert": {
+        "selector_present": [
+          "[data-testid='footage-check']",
+          "[data-testid='footage-reading']:nth-of-type(2)",
+          "[data-testid='footage-readings-together']",
+          "[data-testid='footage-condensed']",
+          "[data-testid='footage-condensed-estimate']",
+          "[data-testid='footage-start-condensed']"
+        ],
+        "text_present": [
+          "STILLS + BALL-PATH IMAGE",
+          "STILLS ALONE",
+          "Winner unclear",
+          "medium confidence",
+          "Too unclear to compare with the record",
+          "At least one reading could not tell how the point ended",
+          "a consistency check, not two independent sources",
+          "hidden behind the net tape",
+          "CHECK THE RALLIES-ONLY VIDEO INSTEAD",
+          "stay flagged for you, marked",
+          "not in this footage",
+          "rally by rally"
         ],
         "text_absent": [
           "undefined",
@@ -533,6 +831,253 @@
       }
     },
     {
+      "name": "journal-save",
+      "viewports": [
+        "desktop"
+      ],
+      "goto": "/",
+      "settle": 800,
+      "actions": [
+        {
+          "click": "header nav button:nth-child(2)"
+        },
+        {
+          "wait_for": "[data-testid='practice-notes-section']"
+        },
+        {
+          "fill": [
+            "main textarea",
+            "Kept the return deep."
+          ]
+        },
+        {
+          "click": "[data-testid='journal-save']"
+        },
+        {
+          "wait_for": "[data-testid='journal-saved']"
+        },
+        {
+          "wait": 900
+        }
+      ],
+      "assert": {
+        "selector_present": [
+          "[data-testid='journal-saved']"
+        ],
+        "text_absent": [
+          "Failed to save",
+          "undefined",
+          "NaN"
+        ],
+        "no_horizontal_scroll": true
+      }
+    },
+    {
+      "name": "journal-older-reflection",
+      "viewports": [
+        "desktop"
+      ],
+      "goto": "/",
+      "settle": 800,
+      "actions": [
+        {
+          "click": "header nav button:nth-child(2)"
+        },
+        {
+          "wait_for": "[data-testid='journal-save']"
+        },
+        {
+          "eval": "() => { const real = window.fetch; window.fetch = (input, init) => { const url = String(input && input.url ? input.url : input); if (url.endsWith('/coach')) return Promise.resolve(new Response(JSON.stringify({ match_id: 1, generated_at: '2026-11-01T00:00:00+00:00', model: 'm', journal_text: '', feedback: 'ZZ an older reflection.', stats_fingerprint: null, made_from_earlier_stats: true }), { status: 200, headers: { 'Content-Type': 'application/json' } })); return real(input, init) } }"
+        },
+        {
+          "click": "button:has-text('Get a reflection')"
+        },
+        {
+          "expect_text": "ZZ an older reflection."
+        },
+        {
+          "wait": 600
+        }
+      ],
+      "assert": {
+        "selector_present": [
+          "[data-testid='feedback-earlier-stats']"
+        ],
+        "text_present": [
+          "made before Rally AI recorded which stats"
+        ],
+        "text_absent": [
+          "undefined",
+          "NaN",
+          "[object Object]"
+        ],
+        "no_horizontal_scroll": true
+      }
+    },
+    {
+      "name": "journal-switch-mid-save",
+      "viewports": [
+        "desktop"
+      ],
+      "goto": "/",
+      "settle": 800,
+      "actions": [
+        {
+          "click": "header nav button:nth-child(2)"
+        },
+        {
+          "wait_for": "[data-testid='journal-save']"
+        },
+        {
+          "eval": "() => { const real = window.fetch; window.fetch = (input, init) => { const url = String(input && input.url ? input.url : input); if (url.endsWith('/journal') && init && init.method === 'PUT') return new Promise((r) => setTimeout(r, 1500)).then(() => real(input, init)); if (url.endsWith('/coach')) return new Promise((r) => setTimeout(r, 1500)).then(() => new Response(JSON.stringify({ match_id: 2, generated_at: '2026-11-01T00:00:00+00:00', model: 'm', journal_text: '', feedback: 'ZZ a late reflection.', stats_fingerprint: 'x', made_from_earlier_stats: false }), { status: 200, headers: { 'Content-Type': 'application/json' } })); return real(input, init) } }"
+        },
+        {
+          "fill": [
+            "main textarea",
+            "Saved on the other match."
+          ]
+        },
+        {
+          "click": "[data-testid='journal-save']"
+        },
+        {
+          "click": "button:has-text('Get a reflection')"
+        },
+        {
+          "click": "[data-testid='journal-note-1']"
+        },
+        {
+          "wait": 2200
+        }
+      ],
+      "assert": {
+        "selector_absent": [
+          "[data-testid='journal-saved']"
+        ],
+        "text_absent": [
+          "ZZ a late reflection.",
+          "undefined",
+          "NaN",
+          "[object Object]"
+        ],
+        "no_horizontal_scroll": true
+      }
+    },
+    {
+      "name": "journal-practice-note",
+      "goto": "/",
+      "settle": 800,
+      "actions": [
+        {
+          "click": "header nav button:nth-child(2)"
+        },
+        {
+          "wait_for": "[data-testid='practice-notes-section']"
+        },
+        {
+          "fill": [
+            "[data-testid='practice-duration']",
+            "45"
+          ]
+        },
+        {
+          "fill": [
+            "[data-testid='practice-notes']",
+            "Wall session: forty crosscourt backhands, then serves."
+          ]
+        },
+        {
+          "click": "[data-testid='practice-add']"
+        },
+        {
+          "wait_for": "[data-testid='practice-note']"
+        },
+        {
+          "expect_text": "Wall session: forty crosscourt backhands, then serves."
+        },
+        {
+          "click": "[data-testid='practice-note'] button:has-text('Edit')"
+        },
+        {
+          "fill": [
+            "[data-testid='practice-edit-notes']",
+            "Wall session, edited: serves only."
+          ]
+        },
+        {
+          "click": "[data-testid='practice-save']"
+        },
+        {
+          "expect_text": "Wall session, edited: serves only."
+        }
+      ],
+      "assert": {
+        "selector_present": [
+          "[data-testid='practice-notes-section']",
+          "[data-testid='practice-note']"
+        ],
+        "selector_absent": [
+          "[data-testid='practice-error']"
+        ],
+        "text_present": [
+          "Practice notes",
+          "no match is created, and no stats, streaks or charts come from them",
+          "Wall session, edited: serves only."
+        ],
+        "text_absent": [
+          "undefined",
+          "NaN",
+          "[object Object]"
+        ],
+        "no_horizontal_scroll": true
+      }
+    },
+    {
+      "name": "practice-notes-load-retry",
+      "viewports": [
+        "desktop"
+      ],
+      "goto": "/",
+      "settle": 800,
+      "actions": [
+        {
+          "eval": "() => { const real = window.fetch; window.__failNotes = true; window.fetch = (input, init) => { const url = String(input && input.url ? input.url : input); if (window.__failNotes && url.endsWith('/api/practice-notes') && !(init && init.method && init.method !== 'GET')) return Promise.reject(new TypeError('Failed to fetch')); return real(input, init) } }"
+        },
+        {
+          "click": "header nav button:nth-child(2)"
+        },
+        {
+          "wait_for": "[data-testid='practice-notes-retry']"
+        },
+        {
+          "eval": "() => { window.__failNotes = false }"
+        },
+        {
+          "click": "[data-testid='practice-notes-retry']"
+        },
+        {
+          "wait_gone": "[data-testid='practice-notes-retry']"
+        },
+        {
+          "wait": 500
+        }
+      ],
+      "assert": {
+        "selector_present": [
+          "[data-testid='practice-notes-section']"
+        ],
+        "selector_absent": [
+          "[data-testid='practice-notes-retry']"
+        ],
+        "text_absent": [
+          "undefined",
+          "NaN",
+          "[object Object]"
+        ],
+        "no_horizontal_scroll": true
+      }
+    },
+    {
       "name": "statistics",
       "goto": "/",
       "settle": 800,
@@ -564,12 +1109,71 @@
       }
     },
     {
+      "name": "statistics-game-picker",
+      "goto": "/",
+      "settle": 800,
+      "actions": [
+        {
+          "click": "header nav button:nth-child(3)"
+        },
+        {
+          "wait_for": "[data-testid='scope-set']"
+        },
+        {
+          "expect_text": "Whole match"
+        },
+        {
+          "select": [
+            "[data-testid='scope-set']",
+            "1"
+          ]
+        },
+        {
+          "expect_text": "in games)"
+        },
+        {
+          "select": [
+            "[data-testid='scope-game']",
+            "1"
+          ]
+        },
+        {
+          "expect_text": "Set 1, game 1 ("
+        },
+        {
+          "wait": 900
+        }
+      ],
+      "assert": {
+        "selector_present": [
+          "[data-testid='stats-scope']",
+          "[data-testid='scope-statement']",
+          "[data-testid='placement-section']"
+        ],
+        "text_present": [
+          "Set 1, game 1 (",
+          "Always the whole match, whatever set or game is picked above."
+        ],
+        "text_absent": [
+          "undefined",
+          "NaN",
+          "[object Object]",
+          "not in that set",
+          "give the set"
+        ],
+        "no_horizontal_scroll": true
+      }
+    },
+    {
       "name": "placement-tracked",
       "goto": "/",
       "settle": 800,
       "actions": [
         {
           "click": "header nav button:nth-child(3)"
+        },
+        {
+          "wait_for": "[data-testid='placement-who-opponent']"
         },
         {
           "wait": 1800
@@ -614,6 +1218,9 @@
           "click": "header nav button:nth-child(3)"
         },
         {
+          "wait_for": "section select.field"
+        },
+        {
           "wait": 1800
         },
         {
@@ -645,7 +1252,7 @@
       }
     },
     {
-      "name": "landscape",
+      "name": "placement-load-retry",
       "viewports": [
         "desktop"
       ],
@@ -653,32 +1260,33 @@
       "settle": 800,
       "actions": [
         {
+          "eval": "() => { const real = window.fetch; window.__failPlacement = true; window.fetch = (input, init) => { const url = String(input && input.url ? input.url : input); if (window.__failPlacement && /\\/placement$/.test(url)) return Promise.reject(new TypeError('Failed to fetch')); return real(input, init) } }"
+        },
+        {
           "click": "header nav button:nth-child(3)"
         },
         {
-          "wait": 1800
+          "wait_for": "[data-testid='placement-retry']"
         },
         {
-          "click": "[data-testid='landscape-section'] h2"
+          "eval": "() => { window.__failPlacement = false }"
         },
         {
-          "wait": 2500
+          "click": "[data-testid='placement-retry']"
+        },
+        {
+          "wait_for": "[data-testid='placement-who-opponent']"
+        },
+        {
+          "wait": 500
         }
       ],
       "assert": {
-        "selector_present": [
-          "[data-testid='landscape-section']",
-          "[data-testid='landscape'] canvas",
-          "[data-testid='landscape-readout']",
-          "[data-testid='landscape-disclaimer']"
+        "selector_absent": [
+          "[data-testid='placement-retry']"
         ],
-        "text_present": [
-          "Point landscape",
-          "points from 4 matches are drawn",
-          "the ones whose winner you confirmed",
-          "not coaching",
-          "TENDS TO GO WITH WINNING",
-          "TENDS TO GO WITH LOSING"
+        "selector_present": [
+          "[data-testid='placement-who-opponent']"
         ],
         "text_absent": [
           "undefined",
@@ -691,7 +1299,7 @@
     {
       "name": "landscape",
       "viewports": [
-        "phone"
+        "desktop"
       ],
       "goto": "/",
       "settle": 800,
@@ -700,13 +1308,23 @@
           "click": "header nav button:nth-child(3)"
         },
         {
-          "wait": 1800
+          "wait_for": "[data-testid='landscape-section'] h2"
         },
         {
           "click": "[data-testid='landscape-section'] h2"
         },
         {
-          "wait": 2500
+          "wait_for": "[data-testid='landscape-readout']"
+        },
+        {
+          "wait_for": "[data-testid='landscape'] canvas"
+        },
+        {
+          "expect_text": "points from ",
+          "timeout": 30000
+        },
+        {
+          "wait": 800
         }
       ],
       "assert": {
@@ -733,6 +1351,60 @@
       }
     },
     {
+      "name": "landscape",
+      "viewports": [
+        "phone"
+      ],
+      "goto": "/",
+      "settle": 800,
+      "actions": [
+        {
+          "click": "header nav button:nth-child(3)"
+        },
+        {
+          "wait_for": "[data-testid='landscape-section'] h2"
+        },
+        {
+          "click": "[data-testid='landscape-section'] h2"
+        },
+        {
+          "wait_for": "[data-testid='landscape-readout']"
+        },
+        {
+          "wait_for": "[data-testid='landscape'] canvas"
+        },
+        {
+          "expect_text": "points from ",
+          "timeout": 30000
+        },
+        {
+          "wait": 800
+        }
+      ],
+      "assert": {
+        "selector_present": [
+          "[data-testid='landscape-section']",
+          "[data-testid='landscape'] canvas",
+          "[data-testid='landscape-readout']",
+          "[data-testid='landscape-disclaimer']"
+        ],
+        "text_present": [
+          "Point landscape",
+          "points from 8 matches are drawn",
+          "the ones whose winner you confirmed",
+          "not coaching",
+          "TENDS TO GO WITH WINNING",
+          "TENDS TO GO WITH LOSING"
+        ],
+        "text_absent": [
+          "undefined",
+          "NaN",
+          "[object Object]"
+        ],
+        "no_horizontal_scroll": true
+      }
+    },
+    {
       "name": "landscape-flat-provisional",
       "goto": "/",
       "settle": 800,
@@ -741,31 +1413,37 @@
           "click": "header nav button:nth-child(3)"
         },
         {
-          "wait": 1800
+          "wait_for": "[data-testid='landscape-section'] h2"
         },
         {
           "click": "[data-testid='landscape-section'] h2"
         },
         {
-          "wait": 2500
+          "wait_for": "[data-testid='landscape-basis-provisional']"
         },
         {
           "click": "[data-testid='landscape-basis-provisional']"
         },
         {
-          "wait": 2500
+          "wait_for": "[data-testid='landscape-provisional']"
+        },
+        {
+          "wait_gone": "[data-testid='landscape-updating']"
         },
         {
           "click": "[data-testid='landscape-view-flat']"
         },
         {
-          "wait": 600
+          "wait_for": "[data-testid='landscape'] svg rect"
         },
         {
           "click": "[data-testid='landscape-side-serve']"
         },
         {
-          "wait": 6000
+          "wait_gone": "[data-testid='landscape-updating']"
+        },
+        {
+          "wait": 600
         }
       ],
       "assert": {
@@ -782,6 +1460,169 @@
           "Provisional:",
           "not yet confirmed"
         ],
+        "text_absent": [
+          "undefined",
+          "NaN",
+          "[object Object]"
+        ],
+        "no_horizontal_scroll": true
+      }
+    },
+    {
+      "name": "landscape-retry",
+      "viewports": [
+        "desktop"
+      ],
+      "goto": "/",
+      "settle": 800,
+      "actions": [
+        {
+          "click": "header nav button:nth-child(3)"
+        },
+        {
+          "wait_for": "[data-testid='landscape-section'] h2"
+        },
+        {
+          "click": "[data-testid='landscape-section'] h2"
+        },
+        {
+          "wait_for": "[data-testid='landscape-readout']"
+        },
+        {
+          "offline": true
+        },
+        {
+          "click": "[data-testid='landscape-side-serve']"
+        },
+        {
+          "wait_for": "[data-testid='landscape-retry']"
+        },
+        {
+          "expect_text": "Could not load the landscape"
+        },
+        {
+          "offline": false
+        },
+        {
+          "click": "[data-testid='landscape-retry']"
+        },
+        {
+          "wait_gone": "[data-testid='landscape-retry']"
+        },
+        {
+          "wait_gone": "[data-testid='landscape-updating']"
+        },
+        {
+          "wait": 400
+        }
+      ],
+      "assert": {
+        "selector_present": [
+          "[data-testid='landscape-readout']",
+          "[data-testid='landscape-side-all']"
+        ],
+        "selector_absent": [
+          "[data-testid='landscape-retry']",
+          "[data-testid='landscape-updating']"
+        ],
+        "text_absent": [
+          "Could not load the landscape",
+          "undefined",
+          "NaN"
+        ],
+        "no_horizontal_scroll": true
+      }
+    },
+    {
+      "name": "shot-map-load-retry",
+      "viewports": [
+        "desktop"
+      ],
+      "goto": "/",
+      "settle": 800,
+      "actions": [
+        {
+          "eval": "() => { const real = window.fetch; window.__failShotMap = true; window.fetch = (input, init) => { const url = String(input && input.url ? input.url : input); if (window.__failShotMap && url.endsWith('/api/shots/embeddings') && !(init && init.method && init.method !== 'GET')) return Promise.reject(new TypeError('Failed to fetch')); return real(input, init) } }"
+        },
+        {
+          "click": "header nav button:nth-child(3)"
+        },
+        {
+          "wait_for": "[data-testid='shot-map-retry']"
+        },
+        {
+          "eval": "() => { window.__failShotMap = false }"
+        },
+        {
+          "click": "[data-testid='shot-map-retry']"
+        },
+        {
+          "wait_gone": "[data-testid='shot-map-retry']"
+        },
+        {
+          "wait": 800
+        }
+      ],
+      "assert": {
+        "selector_absent": [
+          "[data-testid='shot-map-retry']"
+        ],
+        "text_absent": [
+          "undefined",
+          "NaN",
+          "[object Object]"
+        ],
+        "no_horizontal_scroll": true
+      }
+    },
+    {
+      "name": "statistics-same-day-tooltip",
+      "viewports": [
+        "desktop"
+      ],
+      "goto": "/",
+      "settle": 800,
+      "actions": [
+        {
+          "eval": "() => { const real = window.fetch; window.fetch = async (input, init) => { const url = String(input && input.url ? input.url : input); const r = await real(input, init); if (!url.endsWith('/api/matches')) return r; const rows = await r.json(); for (const m of rows) m.date = '2026-08-21'; return new Response(JSON.stringify(rows), { status: 200, headers: { 'Content-Type': 'application/json' } }) } }"
+        },
+        {
+          "click": "header nav button:nth-child(3)"
+        },
+        {
+          "wait_for": ".recharts-wrapper"
+        },
+        {
+          "wait": 1500
+        },
+        {
+          "hover": ".recharts-wrapper",
+          "at": [
+            0.15,
+            0.5
+          ]
+        },
+        {
+          "wait": 400
+        },
+        {
+          "eval": "() => { const t = document.querySelector(\"[data-testid='trend-tooltip']\"); if (!t) throw new Error('no tooltip'); if (!/vs\\. (Alex|Jordan)/i.test(t.innerText)) throw new Error('tooltip does not name the match: ' + t.innerText) }"
+        },
+        {
+          "hover": ".recharts-wrapper",
+          "at": [
+            0.85,
+            0.5
+          ]
+        },
+        {
+          "wait": 400
+        },
+        {
+          "eval": "() => { const t = document.querySelector(\"[data-testid='trend-tooltip']\"); if (!t) throw new Error('no tooltip'); if (!/vs\\. (Alex|Jordan)/i.test(t.innerText)) throw new Error('tooltip does not name the match: ' + t.innerText) }"
+        }
+      ],
+      "assert": {
         "text_absent": [
           "undefined",
           "NaN",
@@ -819,6 +1660,337 @@
           "[data-testid='point-replay']",
           "[data-testid='toggle-point-replay']"
         ]
+      }
+    },
+    {
+      "name": "journal-load-retry",
+      "viewports": [
+        "desktop"
+      ],
+      "goto": "/",
+      "settle": 800,
+      "actions": [
+        {
+          "click": "header nav button:nth-child(2)"
+        },
+        {
+          "wait_for": "[data-testid='practice-notes-section']"
+        },
+        {
+          "click": "header nav button:nth-child(1)"
+        },
+        {
+          "wait": 1200
+        },
+        {
+          "offline": true
+        },
+        {
+          "click": "header nav button:nth-child(2)"
+        },
+        {
+          "wait_for": "[data-testid='load-retry']"
+        },
+        {
+          "expect_text": "Could not load"
+        },
+        {
+          "wait": 800
+        },
+        {
+          "offline": false
+        },
+        {
+          "click": "[data-testid='load-retry']"
+        },
+        {
+          "wait_gone": "[data-testid='load-retry']"
+        },
+        {
+          "wait_gone": "main .shimmer"
+        },
+        {
+          "expect_text": "What you felt, beside what happened.",
+          "timeout": 20000
+        },
+        {
+          "wait": 400
+        }
+      ],
+      "assert": {
+        "selector_absent": [
+          "[data-testid='load-retry']",
+          "main .shimmer"
+        ],
+        "text_present": [
+          "What you felt, beside what happened."
+        ],
+        "text_absent": [
+          "Could not load",
+          "undefined",
+          "NaN",
+          "[object Object]"
+        ],
+        "no_horizontal_scroll": true
+      }
+    },
+    {
+      "name": "statistics-load-retry",
+      "viewports": [
+        "desktop"
+      ],
+      "goto": "/",
+      "settle": 800,
+      "actions": [
+        {
+          "click": "header nav button:nth-child(3)"
+        },
+        {
+          "wait_for": "[data-testid='landscape-section']"
+        },
+        {
+          "click": "header nav button:nth-child(1)"
+        },
+        {
+          "wait": 1200
+        },
+        {
+          "offline": true
+        },
+        {
+          "click": "header nav button:nth-child(3)"
+        },
+        {
+          "wait_for": "[data-testid='load-retry']"
+        },
+        {
+          "expect_text": "Could not load"
+        },
+        {
+          "wait": 800
+        },
+        {
+          "offline": false
+        },
+        {
+          "click": "[data-testid='load-retry']"
+        },
+        {
+          "wait_gone": "[data-testid='load-retry']"
+        },
+        {
+          "wait_for": "[data-testid='landscape-section']"
+        },
+        {
+          "expect_text": "The numbers, and where they came from.",
+          "timeout": 20000
+        },
+        {
+          "wait": 400
+        }
+      ],
+      "assert": {
+        "selector_absent": [
+          "[data-testid='load-retry']"
+        ],
+        "text_present": [
+          "The numbers, and where they came from."
+        ],
+        "text_absent": [
+          "Could not load",
+          "undefined",
+          "NaN",
+          "[object Object]"
+        ],
+        "no_horizontal_scroll": true,
+        "selector_present": [
+          "[data-testid='landscape-section']"
+        ]
+      }
+    },
+    {
+      "name": "film-load-retry",
+      "viewports": [
+        "desktop"
+      ],
+      "goto": "/",
+      "settle": 800,
+      "actions": [
+        {
+          "click": "header nav button:nth-child(4)"
+        },
+        {
+          "wait": 2000
+        },
+        {
+          "click": "header nav button:nth-child(1)"
+        },
+        {
+          "wait": 1200
+        },
+        {
+          "offline": true
+        },
+        {
+          "click": "header nav button:nth-child(4)"
+        },
+        {
+          "wait_for": "[data-testid='load-retry']"
+        },
+        {
+          "expect_text": "Could not load"
+        },
+        {
+          "wait": 800
+        },
+        {
+          "offline": false
+        },
+        {
+          "click": "[data-testid='load-retry']"
+        },
+        {
+          "wait_gone": "[data-testid='load-retry']"
+        },
+        {
+          "wait_gone": "main .shimmer"
+        },
+        {
+          "expect_text": "The footage behind the flags.",
+          "timeout": 20000
+        },
+        {
+          "wait": 400
+        }
+      ],
+      "assert": {
+        "selector_absent": [
+          "[data-testid='load-retry']",
+          "main .shimmer"
+        ],
+        "text_present": [
+          "The footage behind the flags."
+        ],
+        "text_absent": [
+          "Could not load",
+          "undefined",
+          "NaN",
+          "[object Object]"
+        ],
+        "no_horizontal_scroll": true
+      }
+    },
+    {
+      "name": "overview-load-retry",
+      "viewports": [
+        "desktop"
+      ],
+      "goto": "/",
+      "settle": 800,
+      "actions": [
+        {
+          "wait_for": "header nav button:nth-child(2)"
+        },
+        {
+          "click": "header nav button:nth-child(2)"
+        },
+        {
+          "wait": 1200
+        },
+        {
+          "offline": true
+        },
+        {
+          "click": "header nav button:nth-child(1)"
+        },
+        {
+          "wait": 1200
+        },
+        {
+          "wait_for": "[data-testid='load-retry']"
+        },
+        {
+          "expect_text": "Could not load"
+        },
+        {
+          "wait": 800
+        },
+        {
+          "offline": false
+        },
+        {
+          "click": "[data-testid='load-retry']"
+        },
+        {
+          "wait_gone": "[data-testid='load-retry']"
+        },
+        {
+          "wait": 600
+        }
+      ],
+      "assert": {
+        "selector_absent": [
+          "[data-testid='load-retry']"
+        ],
+        "text_absent": [
+          "Could not load",
+          "Nothing on record yet",
+          "undefined",
+          "NaN",
+          "[object Object]"
+        ],
+        "no_horizontal_scroll": true
+      }
+    },
+    {
+      "name": "tab-code-load-failure",
+      "viewports": [
+        "desktop"
+      ],
+      "goto": "/",
+      "settle": 800,
+      "actions": [
+        {
+          "offline": true
+        },
+        {
+          "click": "header nav button:nth-child(4)"
+        },
+        {
+          "wait_for": "[data-testid='section-reload']"
+        },
+        {
+          "expect_text": "could not load"
+        },
+        {
+          "wait": 600
+        },
+        {
+          "offline": false
+        },
+        {
+          "click": "[data-testid='section-reload']"
+        },
+        {
+          "wait_for": "header nav button:nth-child(4)"
+        },
+        {
+          "wait": 1200
+        }
+      ],
+      "assert": {
+        "selector_present": [
+          "header nav"
+        ],
+        "selector_absent": [
+          "[data-testid='section-reload']"
+        ],
+        "text_absent": [
+          "undefined",
+          "NaN",
+          "[object Object]"
+        ],
+        "no_horizontal_scroll": true
       }
     },
     {
@@ -1486,6 +2658,114 @@
         "text_present": [
           "Casey",
           "need your review on the laptop"
+        ],
+        "text_absent": [
+          "Nothing was flagged",
+          "unknown - check the laptop",
+          "undefined",
+          "NaN",
+          "[object Object]",
+          "Invalid Date"
+        ],
+        "no_horizontal_scroll": true
+      }
+    },
+    {
+      "name": "phone-wait-says-how-long",
+      "viewports": [
+        "phone"
+      ],
+      "goto": "/mobile",
+      "settle": 600,
+      "expected_console": [],
+      "actions": [
+        {
+          "goto_eval": "async () => { const r = await fetch('/api/companion/pairing', { method: 'POST' }); const j = await r.json(); return '/mobile?chunk=262144#code=' + j.code }"
+        },
+        {
+          "expect_text": "from Rally AI on your laptop"
+        },
+        {
+          "click": "[data-testid='pair-button']"
+        },
+        {
+          "expect_text": "How did it go?"
+        },
+        {
+          "fill": [
+            "input[name='date']",
+            "2026-09-15"
+          ]
+        },
+        {
+          "fill": [
+            "input[name='opponent']",
+            "Casey"
+          ]
+        },
+        {
+          "fill": [
+            "[data-testid='final-score']",
+            ""
+          ]
+        },
+        {
+          "click": ".m-segmented label:has(input[name='result'][value='L'])"
+        },
+        {
+          "click": ".m-segmented label:has(input[name='energy_rating'][value='3'])"
+        },
+        {
+          "files": [
+            "[data-testid='export-input']",
+            [
+              "e2e/output/seed/phone/slow_export.xlsx"
+            ]
+          ]
+        },
+        {
+          "files": [
+            "[data-testid='video-input']",
+            [
+              "e2e/output/seed/phone/match_clip.mp4"
+            ]
+          ]
+        },
+        {
+          "click": "[data-testid='consent'] input"
+        },
+        {
+          "click": "[data-testid='upload-button']"
+        },
+        {
+          "expect_text": "Verifying and staging on the laptop",
+          "timeout": 20000
+        },
+        {
+          "expect_text": "Keep this page open",
+          "timeout": 20000
+        },
+        {
+          "eval": "() => { const real = Date.now.bind(Date); Date.now = () => real() + 3 * 60_000 }"
+        },
+        {
+          "wait_for": "[data-testid='wait-elapsed']",
+          "timeout": 15000
+        },
+        {
+          "expect_text": "3 min so far"
+        },
+        {
+          "expect_text": "Open Overview there",
+          "timeout": 60000
+        }
+      ],
+      "assert": {
+        "selector_present": [
+          "[data-testid='upload-done']"
+        ],
+        "text_present": [
+          "Casey"
         ],
         "text_absent": [
           "Nothing was flagged",
@@ -3060,7 +4340,7 @@
       "settle": 600,
       "actions": [
         {
-          "eval": "async () => { const t0 = await (await fetch('/api/tracking')).json(); for (const job of t0) { if (job.opponent === 'Rowan') await fetch('/api/tracking/' + encodeURIComponent(job.json_filename), { method: 'DELETE' }) } const code = (await (await fetch('/api/companion/pairing', { method: 'POST' })).json()).code; const token = (await (await fetch('/api/pair', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ code, device_name: 'e2e laptop-made' }) })).json()).token; const auth = { Authorization: 'Bearer ' + token }; const meta = { date: '2026-09-27', opponent: 'Rowan', result: 'W', host_name: 'Test Player', host_starts: 'near', host_hand: 'right', guest_hand: 'right' }; const s = await (await fetch('/api/submissions', { method: 'POST', headers: { ...auth, 'Content-Type': 'application/json' }, body: JSON.stringify({ idempotency_key: 'e2e-rowan-' + Date.now(), metadata: meta }) })).json(); const bytes = new TextEncoder().encode('not really a video, but bytes all the same'); const put = await fetch('/api/submissions/' + s.submission_id + '/files/rowan.mp4', { method: 'PUT', headers: { ...auth, 'Content-Range': 'bytes 0-' + (bytes.length - 1) + '/' + bytes.length }, body: bytes }); if (!put.ok) throw new Error('chunk ' + put.status); const hex = [...new Uint8Array(await crypto.subtle.digest('SHA-256', bytes))].map((b) => b.toString(16).padStart(2, '0')).join(''); await fetch('/api/submissions/' + s.submission_id + '/files/rowan.mp4/sha256', { method: 'POST', headers: { ...auth, 'Content-Type': 'application/json' }, body: JSON.stringify({ sha256: hex }) }); const done = await fetch('/api/submissions/' + s.submission_id + '/complete', { method: 'POST', headers: auth }); if (!done.ok) throw new Error('complete ' + done.status + ' ' + await done.text()); }"
+          "eval": "async () => { const t0 = await (await fetch('/api/tracking')).json(); for (const job of t0) { if (job.opponent === 'Rowan') await fetch('/api/tracking/' + encodeURIComponent(job.json_filename), { method: 'DELETE' }) } const code = (await (await fetch('/api/companion/pairing', { method: 'POST' })).json()).code; const token = (await (await fetch('/api/pair', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ code, device_name: 'e2e laptop-made' }) })).json()).token; const auth = { Authorization: 'Bearer ' + token }; const meta = { date: '2026-09-27', opponent: 'Rowan', result: 'W', host_name: 'Test Player', host_starts: 'near', host_hand: 'right', guest_hand: 'right', recording_consent: 'yes' }; const s = await (await fetch('/api/submissions', { method: 'POST', headers: { ...auth, 'Content-Type': 'application/json' }, body: JSON.stringify({ idempotency_key: 'e2e-rowan-' + Date.now(), metadata: meta }) })).json(); const bytes = new TextEncoder().encode('not really a video, but bytes all the same'); const put = await fetch('/api/submissions/' + s.submission_id + '/files/rowan.mp4', { method: 'PUT', headers: { ...auth, 'Content-Range': 'bytes 0-' + (bytes.length - 1) + '/' + bytes.length }, body: bytes }); if (!put.ok) throw new Error('chunk ' + put.status); const hex = [...new Uint8Array(await crypto.subtle.digest('SHA-256', bytes))].map((b) => b.toString(16).padStart(2, '0')).join(''); await fetch('/api/submissions/' + s.submission_id + '/files/rowan.mp4/sha256', { method: 'POST', headers: { ...auth, 'Content-Type': 'application/json' }, body: JSON.stringify({ sha256: hex }) }); const done = await fetch('/api/submissions/' + s.submission_id + '/complete', { method: 'POST', headers: auth }); if (!done.ok) throw new Error('complete ' + done.status + ' ' + await done.text()); }"
         },
         {
           "reload": true
@@ -3188,7 +4468,7 @@
       "settle": 600,
       "expected_console": [
         "the server responded with a status of 409 (CONFLICT)",
-    "the server responded with a status of 401 (UNAUTHORIZED)"
+        "the server responded with a status of 401 (UNAUTHORIZED)"
       ],
       "actions": [
         {
@@ -3283,6 +4563,967 @@
         ],
         "no_horizontal_scroll": true
       }
+    },
+    {
+      "name": "phone-mode-toggle",
+      "viewports": [
+        "phone"
+      ],
+      "goto": "/api/practice",
+      "settle": 600,
+      "expected_console": [
+        "the server responded with a status of 401 (UNAUTHORIZED)"
+      ],
+      "actions": [
+        {
+          "goto_eval": "async () => { try { localStorage.clear() } catch {} const r = await fetch('/api/companion/pairing', { method: 'POST' }); const j = await r.json(); try { localStorage.clear() } catch {} return '/mobile#code=' + j.code }"
+        },
+        {
+          "fill": [
+            "[data-testid='device-name']",
+            "e2e mode toggle"
+          ]
+        },
+        {
+          "click": "[data-testid='pair-button']"
+        },
+        {
+          "expect_text": "How did it go?"
+        },
+        {
+          "eval": "() => { const m = document.querySelector(\"[data-testid='mode-match']\"); const p = document.querySelector(\"[data-testid='mode-practice']\"); const line = document.querySelector(\"[data-testid='mode-meaning']\").textContent; if (m.getAttribute('role') !== 'radio' || m.getAttribute('aria-checked') !== 'true' || p.getAttribute('aria-checked') !== 'false') throw new Error('Match is not the one switched on'); if (document.querySelector(\"[data-testid='mode-toggle']\").getAttribute('role') !== 'radiogroup') throw new Error('no radiogroup'); if (line !== 'Counts towards your statistics and the rest of the app.') throw new Error('match line: ' + line) }"
+        },
+        {
+          "click": "[data-testid='mode-practice']"
+        },
+        {
+          "expect_text": "Send a practice session"
+        },
+        {
+          "eval": "() => { const m = document.querySelector(\"[data-testid='mode-match']\"); const p = document.querySelector(\"[data-testid='mode-practice']\"); const line = document.querySelector(\"[data-testid='mode-meaning']\").textContent; if (p.getAttribute('aria-checked') !== 'true' || m.getAttribute('aria-checked') !== 'false') throw new Error('Practice is not the one switched on'); if (document.querySelector(\"[data-testid='mode-toggle']\").dataset.mode !== 'practice') throw new Error('the indicator did not move'); const thumb = document.querySelector('.m-toggle-thumb').getBoundingClientRect(); const right = p.getBoundingClientRect(); if (Math.abs((thumb.left + thumb.width / 2) - (right.left + right.width / 2)) > 30) { window.__thumbPending = true } if (line !== 'Just for a look: its numbers are shown for this session only and never count towards your statistics.') throw new Error('practice line: ' + line); if (document.querySelector(\"[data-testid='consent']\")) throw new Error('the match consent tick is still shown') }"
+        },
+        {
+          "wait": 400
+        },
+        {
+          "eval": "() => { const thumb = document.querySelector('.m-toggle-thumb').getBoundingClientRect(); const right = document.querySelector(\"[data-testid='mode-practice']\").getBoundingClientRect(); if (Math.abs((thumb.left + thumb.width / 2) - (right.left + right.width / 2)) > 30) throw new Error('the slider indicator is not under Practice') }"
+        },
+        {
+          "press": [
+            "[data-testid='mode-practice']",
+            "ArrowLeft"
+          ]
+        },
+        {
+          "expect_text": "How did it go?"
+        },
+        {
+          "eval": "async () => { const p = await (await fetch('/api/practice')).json(); for (const s of p.sessions) { if (s.note === '__none__') await fetch('/api/practice/' + s.session_id, { method: 'DELETE' }) } const j = await (await fetch('/api/companion')).json(); for (const s of j.submissions) { if (s.metadata.kind === 'practice' && s.metadata.note === '__none__') await fetch('/api/companion/submissions/' + s.submission_id, { method: 'DELETE' }) } for (const d of j.devices) { if (d.name === 'e2e mode toggle') await fetch('/api/companion/devices/' + d.id, { method: 'DELETE' }) } }"
+        },
+        {
+          "eval": "() => { const k = 'rally-ai.phone.v1'; try { const v = JSON.parse(localStorage.getItem(k) || '{}'); v.mode = 'match'; localStorage.setItem(k, JSON.stringify(v)) } catch {} }"
+        }
+      ],
+      "assert": {
+        "selector_present": [
+          "[data-testid='mode-match'][aria-checked='true']",
+          "[data-testid='mode-practice'][aria-checked='false']"
+        ],
+        "text_present": [
+          "Counts towards your statistics and the rest of the app."
+        ],
+        "text_absent": [
+          "Just for a look: its numbers are shown for this session only and never count towards your statistics.",
+          "undefined",
+          "NaN",
+          "[object Object]"
+        ],
+        "no_horizontal_scroll": true
+      }
+    },
+    {
+      "name": "phone-practice-upload",
+      "viewports": [
+        "phone"
+      ],
+      "goto": "/api/practice",
+      "settle": 600,
+      "expected_console": [
+        "the server responded with a status of 401 (UNAUTHORIZED)"
+      ],
+      "actions": [
+        {
+          "eval": "async () => { const p = await (await fetch('/api/practice')).json(); for (const s of p.sessions) { if (s.note === 'e2e wall') await fetch('/api/practice/' + s.session_id, { method: 'DELETE' }) } const j = await (await fetch('/api/companion')).json(); for (const s of j.submissions) { if (s.metadata.kind === 'practice' && s.metadata.note === 'e2e wall') await fetch('/api/companion/submissions/' + s.submission_id, { method: 'DELETE' }) } for (const d of j.devices) { if (d.name === 'e2e practice') await fetch('/api/companion/devices/' + d.id, { method: 'DELETE' }) } }"
+        },
+        {
+          "goto_eval": "async () => { try { localStorage.clear() } catch {} sessionStorage.setItem('e2eMatches', JSON.stringify(await (await fetch('/api/matches')).json())); sessionStorage.setItem('e2eOverview', JSON.stringify(await (await fetch('/api/overview')).json())); const r = await fetch('/api/companion/pairing', { method: 'POST' }); const j = await r.json(); try { localStorage.clear() } catch {} return '/mobile?chunk=32768#code=' + j.code }"
+        },
+        {
+          "fill": [
+            "[data-testid='device-name']",
+            "e2e practice"
+          ]
+        },
+        {
+          "click": "[data-testid='pair-button']"
+        },
+        {
+          "expect_text": "How did it go?"
+        },
+        {
+          "click": "[data-testid='mode-practice']"
+        },
+        {
+          "expect_text": "Send a practice session"
+        },
+        {
+          "expect_text": "Only you should be in frame"
+        },
+        {
+          "fill": [
+            "[data-testid='practice-note']",
+            "e2e wall"
+          ]
+        },
+        {
+          "files": [
+            "[data-testid='practice-video-input']",
+            [
+              "e2e/output/seed/phone/match_clip.mp4"
+            ]
+          ]
+        },
+        {
+          "expect_text": "400 KB"
+        },
+        {
+          "click": "[data-testid='practice-consent']"
+        },
+        {
+          "click": "[data-testid='practice-upload-button']"
+        },
+        {
+          "expect_text": "Wall practice",
+          "timeout": 10000
+        },
+        {
+          "expect_text": "never counts towards your",
+          "timeout": 60000
+        },
+        {
+          "eval": "async () => { const p = await (await fetch('/api/practice')).json(); const s = p.sessions.find((x) => x.note === 'e2e wall'); if (!s) throw new Error('the practice video is not in the laptop practice inbox'); if (s.track.state !== 'ready') throw new Error('state ' + s.track.state); if (s.track.launches !== 0) throw new Error('the phone started tracking'); const matches = JSON.stringify(await (await fetch('/api/matches')).json()); const overview = JSON.stringify(await (await fetch('/api/overview')).json()); if (matches !== sessionStorage.getItem('e2eMatches')) throw new Error('a practice upload changed the match list'); if (overview !== sessionStorage.getItem('e2eOverview')) throw new Error('a practice upload changed the overview'); const pending = await (await fetch('/api/pending')).json(); if (JSON.stringify(pending).includes(s.session_id)) throw new Error('practice was staged as a match'); window.__practiceSession = s.session_id }"
+        },
+        {
+          "eval": "async () => { const p = await (await fetch('/api/practice')).json(); for (const s of p.sessions) { if (s.note === 'e2e wall') await fetch('/api/practice/' + s.session_id, { method: 'DELETE' }) } const j = await (await fetch('/api/companion')).json(); for (const s of j.submissions) { if (s.metadata.kind === 'practice' && s.metadata.note === 'e2e wall') await fetch('/api/companion/submissions/' + s.submission_id, { method: 'DELETE' }) } for (const d of j.devices) { if (d.name === 'e2e practice') await fetch('/api/companion/devices/' + d.id, { method: 'DELETE' }) } }"
+        },
+        {
+          "eval": "() => { const k = 'rally-ai.phone.v1'; try { const v = JSON.parse(localStorage.getItem(k) || '{}'); v.mode = 'match'; localStorage.setItem(k, JSON.stringify(v)) } catch {} }"
+        }
+      ],
+      "assert": {
+        "selector_present": [
+          "[data-testid='upload-done']",
+          "[data-testid='practice-on-laptop']",
+          "[data-testid='verified-files']"
+        ],
+        "eval_true": [
+          "typeof window.__practiceSession === 'string' && window.__practiceSession.includes('_wall_')"
+        ],
+        "text_present": [
+          "Wall practice",
+          "verified: "
+        ],
+        "text_absent": [
+          "Points flagged for review",
+          "Games and sets",
+          "undefined",
+          "NaN",
+          "[object Object]"
+        ],
+        "no_horizontal_scroll": true
+      }
+    },
+    {
+      "name": "phone-practice-reload-renamed",
+      "viewports": [
+        "phone"
+      ],
+      "goto": "/api/practice",
+      "settle": 600,
+      "expected_console": [
+        "the server responded with a status of 401 (UNAUTHORIZED)"
+      ],
+      "actions": [
+        {
+          "eval": "async () => { const p = await (await fetch('/api/practice')).json(); for (const s of p.sessions) { if (s.note === 'e2e renamed') await fetch('/api/practice/' + s.session_id, { method: 'DELETE' }) } const j = await (await fetch('/api/companion')).json(); for (const s of j.submissions) { if (s.metadata.kind === 'practice' && s.metadata.note === 'e2e renamed') await fetch('/api/companion/submissions/' + s.submission_id, { method: 'DELETE' }) } for (const d of j.devices) { if (d.name === 'e2e renamed') await fetch('/api/companion/devices/' + d.id, { method: 'DELETE' }) } }"
+        },
+        {
+          "goto_eval": "async () => { try { localStorage.clear() } catch {} const r = await fetch('/api/companion/pairing', { method: 'POST' }); const j = await r.json(); return '/mobile?chunk=32768&pace=250#code=' + j.code }"
+        },
+        {
+          "fill": [
+            "[data-testid='device-name']",
+            "e2e renamed"
+          ]
+        },
+        {
+          "click": "[data-testid='pair-button']"
+        },
+        {
+          "expect_text": "How did it go?"
+        },
+        {
+          "click": "[data-testid='mode-practice']"
+        },
+        {
+          "fill": [
+            "[data-testid='practice-note']",
+            "e2e renamed"
+          ]
+        },
+        {
+          "files": [
+            "[data-testid='practice-video-input']",
+            [
+              "e2e/output/seed/phone/IMG_0007.MOV"
+            ]
+          ]
+        },
+        {
+          "click": "[data-testid='practice-consent']"
+        },
+        {
+          "click": "[data-testid='practice-upload-button']"
+        },
+        {
+          "eval": "async () => { const t0 = Date.now(); for (;;) { const screen = document.querySelector(\"[data-testid='sending-screen']\"); const m = screen && screen.innerText.match(/IMG_0007\\.MOV\\s+([\\d.]+)\\s*(B|KB)\\s*\\//); if (m && Number(m[1]) >= 64 && m[2] === 'KB') return; if (Date.now() - t0 > 30000) throw new Error('no part of the video reached the laptop within 30 s'); await new Promise((r) => setTimeout(r, 100)) } }"
+        },
+        {
+          "reload": true
+        },
+        {
+          "expect_text": "pick the same ones again"
+        },
+        {
+          "files": [
+            "[data-testid='resume-input']",
+            [
+              "e2e/output/seed/phone/trim.4F2A9C1E-77B0-4D1A-9E2B-0C5D7A13F6E2.MOV"
+            ]
+          ]
+        },
+        {
+          "expect_text": "never counts towards your",
+          "timeout": 60000
+        },
+        {
+          "eval": "async () => { const p = await (await fetch('/api/practice')).json(); const s = p.sessions.find((x) => x.note === 'e2e renamed'); if (!s) throw new Error('the practice video is not on the laptop'); if (s.bytes !== 360000) throw new Error('bytes ' + s.bytes); if (s.video !== 'IMG_0007.MOV') throw new Error('kept as ' + s.video); window.__renamedSession = s.session_id }"
+        },
+        {
+          "eval": "async () => { const p = await (await fetch('/api/practice')).json(); for (const s of p.sessions) { if (s.note === 'e2e renamed') await fetch('/api/practice/' + s.session_id, { method: 'DELETE' }) } const j = await (await fetch('/api/companion')).json(); for (const s of j.submissions) { if (s.metadata.kind === 'practice' && s.metadata.note === 'e2e renamed') await fetch('/api/companion/submissions/' + s.submission_id, { method: 'DELETE' }) } for (const d of j.devices) { if (d.name === 'e2e renamed') await fetch('/api/companion/devices/' + d.id, { method: 'DELETE' }) } }"
+        }
+      ],
+      "assert": {
+        "selector_present": [
+          "[data-testid='upload-done']",
+          "[data-testid='practice-on-laptop']"
+        ],
+        "selector_absent": [
+          "[data-testid='send-error']"
+        ],
+        "eval_true": [
+          "typeof window.__renamedSession === 'string'"
+        ],
+        "text_present": [
+          "was already on the laptop",
+          "verified: "
+        ],
+        "text_absent": [
+          "undefined",
+          "NaN",
+          "[object Object]",
+          "Still need the same"
+        ],
+        "no_horizontal_scroll": true
+      }
+    },
+    {
+      "name": "phone-practice-reload-impostor",
+      "viewports": [
+        "phone"
+      ],
+      "goto": "/api/practice",
+      "settle": 600,
+      "expected_console": [
+        "the server responded with a status of 401 (UNAUTHORIZED)",
+        "the server responded with a status of 409 (CONFLICT)",
+        "the server responded with a status of 422 (UNPROCESSABLE ENTITY)"
+      ],
+      "actions": [
+        {
+          "eval": "async () => { const p = await (await fetch('/api/practice')).json(); for (const s of p.sessions) { if (s.note === 'e2e impostor') await fetch('/api/practice/' + s.session_id, { method: 'DELETE' }) } const j = await (await fetch('/api/companion')).json(); for (const s of j.submissions) { if (s.metadata.kind === 'practice' && s.metadata.note === 'e2e impostor') await fetch('/api/companion/submissions/' + s.submission_id, { method: 'DELETE' }) } for (const d of j.devices) { if (d.name === 'e2e impostor') await fetch('/api/companion/devices/' + d.id, { method: 'DELETE' }) } }"
+        },
+        {
+          "goto_eval": "async () => { try { localStorage.clear() } catch {} const r = await fetch('/api/companion/pairing', { method: 'POST' }); const j = await r.json(); return '/mobile?chunk=32768&pace=250#code=' + j.code }"
+        },
+        {
+          "fill": [
+            "[data-testid='device-name']",
+            "e2e impostor"
+          ]
+        },
+        {
+          "click": "[data-testid='pair-button']"
+        },
+        {
+          "expect_text": "How did it go?"
+        },
+        {
+          "click": "[data-testid='mode-practice']"
+        },
+        {
+          "fill": [
+            "[data-testid='practice-note']",
+            "e2e impostor"
+          ]
+        },
+        {
+          "files": [
+            "[data-testid='practice-video-input']",
+            [
+              "e2e/output/seed/phone/IMG_0007.MOV"
+            ]
+          ]
+        },
+        {
+          "click": "[data-testid='practice-consent']"
+        },
+        {
+          "click": "[data-testid='practice-upload-button']"
+        },
+        {
+          "eval": "async () => { const t0 = Date.now(); for (;;) { const screen = document.querySelector(\"[data-testid='sending-screen']\"); const m = screen && screen.innerText.match(/IMG_0007\\.MOV\\s+([\\d.]+)\\s*(B|KB)\\s*\\//); if (m && Number(m[1]) >= 64 && m[2] === 'KB') return; if (Date.now() - t0 > 30000) throw new Error('no part of the video reached the laptop within 30 s'); await new Promise((r) => setTimeout(r, 100)) } }"
+        },
+        {
+          "reload": true
+        },
+        {
+          "expect_text": "pick the same ones again"
+        },
+        {
+          "files": [
+            "[data-testid='resume-input']",
+            [
+              "e2e/output/seed/phone/IMG_0099.MOV"
+            ]
+          ]
+        },
+        {
+          "expect_text": "did not verify",
+          "timeout": 60000
+        },
+        {
+          "eval": "async () => { if (!document.querySelector(\"[data-testid='resend-file']\")) throw new Error('no way to send the file again'); if (document.querySelector(\"[data-testid='upload-done']\")) throw new Error('a different video passed as the one started'); const p = await (await fetch('/api/practice')).json(); if (p.sessions.some((x) => x.note === 'e2e impostor')) throw new Error('a different video was kept as the session'); window.__impostorRefused = true }"
+        },
+        {
+          "eval": "async () => { const p = await (await fetch('/api/practice')).json(); for (const s of p.sessions) { if (s.note === 'e2e impostor') await fetch('/api/practice/' + s.session_id, { method: 'DELETE' }) } const j = await (await fetch('/api/companion')).json(); for (const s of j.submissions) { if (s.metadata.kind === 'practice' && s.metadata.note === 'e2e impostor') await fetch('/api/companion/submissions/' + s.submission_id, { method: 'DELETE' }) } for (const d of j.devices) { if (d.name === 'e2e impostor') await fetch('/api/companion/devices/' + d.id, { method: 'DELETE' }) } }"
+        }
+      ],
+      "assert": {
+        "eval_true": [
+          "window.__impostorRefused === true"
+        ],
+        "text_absent": [
+          "undefined",
+          "NaN",
+          "[object Object]"
+        ],
+        "no_horizontal_scroll": true
+      }
+    },
+    {
+      "name": "phone-practice-unicode-name",
+      "viewports": [
+        "phone"
+      ],
+      "goto": "/api/practice",
+      "settle": 600,
+      "expected_console": [
+        "the server responded with a status of 401 (UNAUTHORIZED)"
+      ],
+      "actions": [
+        {
+          "eval": "async () => { const p = await (await fetch('/api/practice')).json(); for (const s of p.sessions) { if (s.note === 'e2e unicode') await fetch('/api/practice/' + s.session_id, { method: 'DELETE' }) } const j = await (await fetch('/api/companion')).json(); for (const s of j.submissions) { if (s.metadata.kind === 'practice' && s.metadata.note === 'e2e unicode') await fetch('/api/companion/submissions/' + s.submission_id, { method: 'DELETE' }) } for (const d of j.devices) { if (d.name === 'e2e unicode') await fetch('/api/companion/devices/' + d.id, { method: 'DELETE' }) } }"
+        },
+        {
+          "goto_eval": "async () => { try { localStorage.clear() } catch {} const r = await fetch('/api/companion/pairing', { method: 'POST' }); const j = await r.json(); return '/mobile?chunk=65536#code=' + j.code }"
+        },
+        {
+          "fill": [
+            "[data-testid='device-name']",
+            "e2e unicode"
+          ]
+        },
+        {
+          "click": "[data-testid='pair-button']"
+        },
+        {
+          "expect_text": "How did it go?"
+        },
+        {
+          "click": "[data-testid='mode-practice']"
+        },
+        {
+          "fill": [
+            "[data-testid='practice-note']",
+            "e2e unicode"
+          ]
+        },
+        {
+          "files": [
+            "[data-testid='practice-video-input']",
+            [
+              "e2e/output/seed/phone/壁打ち練習.MOV"
+            ]
+          ]
+        },
+        {
+          "click": "[data-testid='practice-consent']"
+        },
+        {
+          "click": "[data-testid='practice-upload-button']"
+        },
+        {
+          "expect_text": "never counts towards your",
+          "timeout": 60000
+        },
+        {
+          "eval": "async () => { const p = await (await fetch('/api/practice')).json(); const s = p.sessions.find((x) => x.note === 'e2e unicode'); if (!s) throw new Error('the practice video is not on the laptop'); if (!/\\.mov$/i.test(s.video)) throw new Error('kept without its extension, as ' + s.video); if (s.bytes !== 200000) throw new Error('bytes ' + s.bytes); window.__unicodeVideo = s.video }"
+        },
+        {
+          "eval": "async () => { const p = await (await fetch('/api/practice')).json(); for (const s of p.sessions) { if (s.note === 'e2e unicode') await fetch('/api/practice/' + s.session_id, { method: 'DELETE' }) } const j = await (await fetch('/api/companion')).json(); for (const s of j.submissions) { if (s.metadata.kind === 'practice' && s.metadata.note === 'e2e unicode') await fetch('/api/companion/submissions/' + s.submission_id, { method: 'DELETE' }) } for (const d of j.devices) { if (d.name === 'e2e unicode') await fetch('/api/companion/devices/' + d.id, { method: 'DELETE' }) } }"
+        }
+      ],
+      "assert": {
+        "selector_present": [
+          "[data-testid='upload-done']",
+          "[data-testid='practice-on-laptop']"
+        ],
+        "selector_absent": [
+          "[data-testid='send-error']"
+        ],
+        "eval_true": [
+          "typeof window.__unicodeVideo === 'string'"
+        ],
+        "text_absent": [
+          "undefined",
+          "NaN",
+          "[object Object]"
+        ],
+        "no_horizontal_scroll": true
+      }
+    },
+    {
+      "name": "phone-consent-confirm-old-upload",
+      "viewports": [
+        "phone"
+      ],
+      "goto": "/api/practice",
+      "settle": 600,
+      "expected_console": [
+        "the server responded with a status of 401 (UNAUTHORIZED)",
+        "the server responded with a status of 409 (CONFLICT)"
+      ],
+      "actions": [
+        {
+          "eval": "async () => { const p = await (await fetch('/api/practice')).json(); for (const s of p.sessions) { if (s.note === 'e2e old consent') await fetch('/api/practice/' + s.session_id, { method: 'DELETE' }) } const j = await (await fetch('/api/companion')).json(); for (const s of j.submissions) { if (s.metadata.kind === 'practice' && s.metadata.note === 'e2e old consent') await fetch('/api/companion/submissions/' + s.submission_id, { method: 'DELETE' }) } for (const d of j.devices) { if (d.name === 'e2e old consent') await fetch('/api/companion/devices/' + d.id, { method: 'DELETE' }) } }"
+        },
+        {
+          "goto_eval": "async () => { try { localStorage.clear() } catch {} const r = await fetch('/api/companion/pairing', { method: 'POST' }); const j = await r.json(); return '/mobile?chunk=65536#code=' + j.code }"
+        },
+        {
+          "fill": [
+            "[data-testid='device-name']",
+            "e2e old consent"
+          ]
+        },
+        {
+          "click": "[data-testid='pair-button']"
+        },
+        {
+          "expect_text": "How did it go?"
+        },
+        {
+          "click": "[data-testid='mode-practice']"
+        },
+        {
+          "fill": [
+            "[data-testid='practice-note']",
+            "e2e old consent"
+          ]
+        },
+        {
+          "files": [
+            "[data-testid='practice-video-input']",
+            [
+              "e2e/output/seed/phone/IMG_0007.MOV"
+            ]
+          ]
+        },
+        {
+          "click": "[data-testid='practice-consent']"
+        },
+        {
+          "eval": "() => { const real = window.fetch.bind(window); window.fetch = (url, init) => { if (String(url).endsWith('/api/submissions') && init && init.method === 'POST' && typeof init.body === 'string') { const body = JSON.parse(init.body); if (body.metadata) delete body.metadata.recording_consent; init = { ...init, body: JSON.stringify(body) } } return real(url, init) } }"
+        },
+        {
+          "click": "[data-testid='practice-upload-button']"
+        },
+        {
+          "wait_for": "[data-testid='consent-late']"
+        },
+        {
+          "expect_text": "nothing has to be sent again"
+        },
+        {
+          "eval": "async () => { const p = await (await fetch('/api/practice')).json(); if (p.sessions.some((s) => s.note === 'e2e old consent')) throw new Error('kept before the tick') }"
+        },
+        {
+          "click": "[data-testid='consent-late'] input"
+        },
+        {
+          "click": "[data-testid='consent-confirm']"
+        },
+        {
+          "expect_text": "never counts towards your",
+          "timeout": 60000
+        },
+        {
+          "eval": "async () => { const p = await (await fetch('/api/practice')).json(); const s = p.sessions.find((x) => x.note === 'e2e old consent'); if (!s) throw new Error('not kept after the tick'); window.__oldConsent = s.video }"
+        },
+        {
+          "eval": "async () => { const p = await (await fetch('/api/practice')).json(); for (const s of p.sessions) { if (s.note === 'e2e old consent') await fetch('/api/practice/' + s.session_id, { method: 'DELETE' }) } const j = await (await fetch('/api/companion')).json(); for (const s of j.submissions) { if (s.metadata.kind === 'practice' && s.metadata.note === 'e2e old consent') await fetch('/api/companion/submissions/' + s.submission_id, { method: 'DELETE' }) } for (const d of j.devices) { if (d.name === 'e2e old consent') await fetch('/api/companion/devices/' + d.id, { method: 'DELETE' }) } }"
+        }
+      ],
+      "assert": {
+        "eval_true": [
+          "typeof window.__oldConsent === 'string'"
+        ],
+        "text_absent": [
+          "undefined",
+          "NaN",
+          "[object Object]"
+        ],
+        "no_horizontal_scroll": true
+      }
+    },
+    {
+      "name": "phone-screen-lock-note",
+      "viewports": [
+        "phone"
+      ],
+      "goto": "/api/practice",
+      "settle": 600,
+      "expected_console": [
+        "the server responded with a status of 401 (UNAUTHORIZED)"
+      ],
+      "actions": [
+        {
+          "eval": "async () => { const p = await (await fetch('/api/practice')).json(); for (const s of p.sessions) { if (s.note === 'e2e autolock') await fetch('/api/practice/' + s.session_id, { method: 'DELETE' }) } const j = await (await fetch('/api/companion')).json(); for (const s of j.submissions) { if (s.metadata.kind === 'practice' && s.metadata.note === 'e2e autolock') await fetch('/api/companion/submissions/' + s.submission_id, { method: 'DELETE' }) } for (const d of j.devices) { if (d.name === 'e2e autolock') await fetch('/api/companion/devices/' + d.id, { method: 'DELETE' }) } }"
+        },
+        {
+          "goto_eval": "async () => { try { localStorage.clear() } catch {} const r = await fetch('/api/companion/pairing', { method: 'POST' }); const j = await r.json(); return '/mobile?chunk=32768&pace=250#code=' + j.code }"
+        },
+        {
+          "fill": [
+            "[data-testid='device-name']",
+            "e2e autolock"
+          ]
+        },
+        {
+          "click": "[data-testid='pair-button']"
+        },
+        {
+          "expect_text": "How did it go?"
+        },
+        {
+          "click": "[data-testid='mode-practice']"
+        },
+        {
+          "fill": [
+            "[data-testid='practice-note']",
+            "e2e autolock"
+          ]
+        },
+        {
+          "files": [
+            "[data-testid='practice-video-input']",
+            [
+              "e2e/output/seed/phone/IMG_0007.MOV"
+            ]
+          ]
+        },
+        {
+          "eval": "() => { Object.defineProperty(window, 'isSecureContext', { value: false, configurable: true }) }"
+        },
+        {
+          "click": "[data-testid='practice-consent']"
+        },
+        {
+          "click": "[data-testid='practice-upload-button']"
+        },
+        {
+          "wait_for": "[data-testid='screen-lock-note']"
+        },
+        {
+          "eval": "() => { const t = document.querySelector(\"[data-testid='screen-lock-note']\").innerText; if (!/Auto-Lock/.test(t)) throw new Error('the note does not say what to change: ' + t); window.__lockNote = t }"
+        },
+        {
+          "expect_text": "never counts towards your",
+          "timeout": 60000
+        },
+        {
+          "eval": "async () => { const p = await (await fetch('/api/practice')).json(); for (const s of p.sessions) { if (s.note === 'e2e autolock') await fetch('/api/practice/' + s.session_id, { method: 'DELETE' }) } const j = await (await fetch('/api/companion')).json(); for (const s of j.submissions) { if (s.metadata.kind === 'practice' && s.metadata.note === 'e2e autolock') await fetch('/api/companion/submissions/' + s.submission_id, { method: 'DELETE' }) } for (const d of j.devices) { if (d.name === 'e2e autolock') await fetch('/api/companion/devices/' + d.id, { method: 'DELETE' }) } }"
+        }
+      ],
+      "assert": {
+        "eval_true": [
+          "typeof window.__lockNote === 'string'"
+        ],
+        "text_absent": [
+          "undefined",
+          "NaN",
+          "[object Object]"
+        ],
+        "no_horizontal_scroll": true
+      }
+    },
+    {
+      "name": "dashboard-practice-inbox",
+      "engines": [
+        "chromium"
+      ],
+      "viewports": [
+        "desktop"
+      ],
+      "goto": "/",
+      "settle": 600,
+      "actions": [
+        {
+          "eval": "async () => { const p = await (await fetch('/api/practice')).json(); for (const s of p.sessions) { if (s.note === 'e2e wall desk') await fetch('/api/practice/' + s.session_id, { method: 'DELETE' }) } const j = await (await fetch('/api/companion')).json(); for (const s of j.submissions) { if (s.metadata.kind === 'practice' && s.metadata.note === 'e2e wall desk') await fetch('/api/companion/submissions/' + s.submission_id, { method: 'DELETE' }) } for (const d of j.devices) { if (d.name === 'e2e practice desk') await fetch('/api/companion/devices/' + d.id, { method: 'DELETE' }) } }"
+        },
+        {
+          "eval": "async () => { const code = (await (await fetch('/api/companion/pairing', { method: 'POST' })).json()).code; const token = (await (await fetch('/api/pair', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ code, device_name: 'e2e practice desk' }) })).json()).token; const auth = { Authorization: 'Bearer ' + token }; const s = await (await fetch('/api/submissions', { method: 'POST', headers: { ...auth, 'Content-Type': 'application/json' }, body: JSON.stringify({ idempotency_key: 'e2e-wall-' + Date.now(), metadata: { kind: 'practice', date: '2026-12-18', note: 'e2e wall desk', recording_consent: 'yes' } }) })).json(); const bytes = new TextEncoder().encode('not really a practice video, but bytes all the same'); const put = await fetch('/api/submissions/' + s.submission_id + '/files/wall.mp4', { method: 'PUT', headers: { ...auth, 'Content-Range': 'bytes 0-' + (bytes.length - 1) + '/' + bytes.length }, body: bytes }); if (!put.ok) throw new Error('chunk ' + put.status); const hex = [...new Uint8Array(await crypto.subtle.digest('SHA-256', bytes))].map((b) => b.toString(16).padStart(2, '0')).join(''); await fetch('/api/submissions/' + s.submission_id + '/files/wall.mp4/sha256', { method: 'POST', headers: { ...auth, 'Content-Type': 'application/json' }, body: JSON.stringify({ sha256: hex }) }); const done = await fetch('/api/submissions/' + s.submission_id + '/complete', { method: 'POST', headers: auth }); if (!done.ok) throw new Error('complete ' + done.status + ' ' + await done.text()) }"
+        },
+        {
+          "reload": true
+        },
+        {
+          "wait_for": "[data-testid='practice-session']"
+        },
+        {
+          "expect_text": "e2e wall desk"
+        },
+        {
+          "eval": "async () => { const j = await (await fetch('/api/companion')).json(); const s = j.submissions.find((x) => x.metadata.kind === 'practice' && x.metadata.note === 'e2e wall desk'); if (!s) throw new Error('not in the inbox'); const li = document.querySelector(\"[data-testid='inbox-\" + s.submission_id + \"']\"); if (!li) throw new Error('no inbox row'); const t = li.innerText.toLowerCase(); if (t.includes('sent to tracking')) throw new Error('a kept practice video reads Sent to tracking: ' + li.innerText); if (!t.includes('kept as practice')) throw new Error('no Kept as practice label: ' + li.innerText) }"
+        },
+        {
+          "expect_text": "READY TO TRACK"
+        },
+        {
+          "fill": [
+            "[data-testid='practice-minutes']",
+            "3"
+          ]
+        },
+        {
+          "click": "[data-testid='practice-start']"
+        },
+        {
+          "wait": 800
+        },
+        {
+          "eval": "async () => { const p = await (await fetch('/api/practice')).json(); const s = p.sessions.find((x) => x.note === 'e2e wall desk'); if (!s) throw new Error('session gone'); if (s.track.launches !== 1) throw new Error('launches ' + s.track.launches); if (s.track.options.minutes !== 3) throw new Error('minutes ' + JSON.stringify(s.track.options)); window.__practiceDesk = s.track.state }"
+        },
+        {
+          "eval": "async () => { const p = await (await fetch('/api/practice')).json(); for (const s of p.sessions) { if (s.note === 'e2e wall desk') await fetch('/api/practice/' + s.session_id, { method: 'DELETE' }) } const j = await (await fetch('/api/companion')).json(); for (const s of j.submissions) { if (s.metadata.kind === 'practice' && s.metadata.note === 'e2e wall desk') await fetch('/api/companion/submissions/' + s.submission_id, { method: 'DELETE' }) } for (const d of j.devices) { if (d.name === 'e2e practice desk') await fetch('/api/companion/devices/' + d.id, { method: 'DELETE' }) } }"
+        }
+      ],
+      "assert": {
+        "eval_true": [
+          "typeof window.__practiceDesk === 'string'"
+        ],
+        "text_absent": [
+          "km/h",
+          "mph",
+          "undefined",
+          "NaN",
+          "[object Object]"
+        ],
+        "no_horizontal_scroll": true
+      }
+    },
+    {
+      "name": "webkit-practice-review",
+      "goto": "/#/practice-review/2026-12-18_wall_5eed0a01",
+      "settle": 800,
+      "actions": [
+        {
+          "wait_for": "[data-testid='review-video']"
+        },
+        {
+          "eval": "async () => { const sleep = (ms) => new Promise((r) => setTimeout(r, ms)); const v = document.querySelector(\"[data-testid='review-video']\"); for (let i = 0; i < 300 && (v.readyState < 2 || !v.videoWidth); i++) { if (i % 20 === 19 && v.readyState === 0) v.load(); await sleep(100); } if (!v.videoWidth) throw new Error('the seeded video did not decode (readyState ' + v.readyState + ')'); for (let k = 0; k < 10 && Math.abs(v.currentTime - 2.5) > 0.05; k++) { await new Promise((resolve) => { v.addEventListener('seeked', resolve, { once: true }); v.currentTime = 2.5; setTimeout(resolve, 3000); }); await sleep(150); } const page = document.querySelector(\"[data-testid='practice-review']\"); for (let i = 0; i < 50 && Math.abs(Number(page.dataset.t) - 2.5) > 0.01; i++) await sleep(100); const c = document.querySelector(\"[data-testid='review-canvas']\"); for (let i = 0; i < 80 && c.dataset.skeleton !== 'drawn'; i++) await sleep(100); }"
+        }
+      ],
+      "assert": {
+        "selector_present": [
+          "[data-testid='practice-review']",
+          "[data-testid='impact-map']",
+          "[data-testid='skeleton-panel']"
+        ],
+        "text_present": [
+          "Footage review"
+        ],
+        "eval_true": [
+          "document.querySelector(\"[data-testid='practice-review']\").textContent.includes('Experimental')",
+          "document.querySelector(\"[data-testid='impact-map']\").textContent.includes('image pixels')",
+          "document.querySelector(\"[data-testid='stat-hits']\").textContent.trim() === \"2\"",
+          "document.querySelector(\"[data-testid='stat-rally']\").textContent.trim() === \"2 hits\"",
+          "document.querySelector(\"[data-testid='stat-rallies']\").textContent.trim() === \"1\"",
+          "document.querySelector(\"[data-testid='stat-longest']\").textContent.trim() === \"2 hits\"",
+          "document.querySelector(\"[data-testid='stat-tempo']\").textContent.trim() === \"1.00 s median (IQR 0.00 s, n 1)\"",
+          "document.querySelector(\"[data-testid='stat-active']\").textContent.trim() === \"0:01\"",
+          "document.querySelector(\"[data-testid='stat-impacts']\").textContent.trim() === \"2 impacts drawn · 2 rebounds staged\"",
+          "document.querySelector(\"[data-testid='stat-strokes']\").textContent.trim() === \"forehand 1 · backhand 1 · volley 0 · overhead 0 · unknown 0\"",
+          "document.querySelector(\"[data-testid='stat-sides']\").textContent.trim() === \"forehand 1 · backhand 1 · not told 0\"",
+          "document.querySelector(\"[data-testid='review-canvas']\").dataset.skeleton === 'drawn'",
+          "(() => { const c = document.querySelector(\"[data-testid='review-canvas']\"); const d = c.getContext('2d').getImageData(0, 0, c.width, c.height).data; let n = 0; for (let i = 3; i < d.length; i += 4) if (d[i] > 0) n++; return n > 200 })()",
+          "document.querySelector(\"[data-testid='impact-canvas']\").dataset.impacts === '2'",
+          "document.querySelector(\"[data-testid='impact-count']\").textContent.includes('2 impacts drawn so far, of 3 with a position')"
+        ],
+        "text_absent": [
+          "km/h",
+          "mph",
+          "undefined",
+          "NaN",
+          "[object Object]"
+        ],
+        "no_horizontal_scroll": true
+      }
+    },
+    {
+      "name": "webkit-match-review",
+      "goto": "/#/match-review/2026-12-18_Footage-Review.json",
+      "settle": 800,
+      "actions": [
+        {
+          "wait_for": "[data-testid='match-review-video']"
+        },
+        {
+          "eval": "async () => { const sleep = (ms) => new Promise((r) => setTimeout(r, ms)); const v = document.querySelector(\"[data-testid='match-review-video']\"); for (let i = 0; i < 300 && (v.readyState < 2 || !v.videoWidth); i++) { if (i % 20 === 19 && v.readyState === 0) v.load(); await sleep(100); } if (!v.videoWidth) throw new Error('the seeded video did not decode (readyState ' + v.readyState + ')'); for (let i = 0; i < 100 && !(v.buffered.length && v.buffered.end(v.buffered.length - 1) >= v.duration - 0.5); i++) await sleep(100); for (let k = 0; k < 10 && Math.abs(v.currentTime - 25.5) > 0.05; k++) { await new Promise((resolve) => { v.addEventListener('seeked', resolve, { once: true }); v.currentTime = 25.5; setTimeout(resolve, 3000); }); await sleep(150); } const page = document.querySelector(\"[data-testid='match-review']\"); for (let i = 0; i < 50 && Math.abs(Number(page.dataset.t) - 25.5) > 0.06; i++) await sleep(100); const c = document.querySelector(\"[data-testid='match-review-canvas']\"); for (let i = 0; i < 80 && c.dataset.landings !== '1'; i++) await sleep(100); }"
+        }
+      ],
+      "assert": {
+        "selector_present": [
+          "[data-testid='match-review']",
+          "[data-testid='court-map']",
+          "[data-testid='match-review-experimental']",
+          "[data-testid='match-review-points']"
+        ],
+        "text_present": [
+          "Match footage review"
+        ],
+        "eval_true": [
+          "document.querySelector(\"[data-testid='match-review']\").textContent.includes('Experimental')",
+          "document.querySelector(\"[data-stat='points'] dd\").textContent.trim() === \"2 of 5\"",
+          "document.querySelector(\"[data-stat='rally'] dd\").textContent.trim() === \"between points\"",
+          "document.querySelector(\"[data-stat='shots'] dd\").textContent.trim() === \"6 of 11\"",
+          "document.querySelector(\"[data-stat='serve'] dd\").textContent.trim() === \"1 in of 2 seen (50%)\"",
+          "document.querySelector(\"[data-stat='won'] dd\").textContent.trim() === \"none confirmed yet; 2 awaiting review\"",
+          "document.querySelector(\"[data-stroke='serve']\").textContent.trim().startsWith('serve 3')",
+          "document.querySelector(\"[data-stroke='forehand']\").textContent.trim().startsWith('forehand 1')",
+          "document.querySelector(\"[data-stroke='backhand']\").textContent.trim().startsWith('backhand 0')",
+          "document.querySelector(\"[data-testid='court-svg']\").dataset.seen === '3'",
+          "document.querySelector(\"[data-testid='court-svg']\").dataset.estimated === '1'",
+          "document.querySelectorAll(\"[data-testid='court-svg'] g[data-mark='estimated']\").length === 1",
+          "[...document.querySelectorAll(\"[data-testid='court-svg'] g[data-mark='estimated'] circle\")].every((c) => c.getAttribute('fill') === 'none' && c.getAttribute('stroke-dasharray'))",
+          "document.querySelectorAll(\"[data-testid='court-svg'] g[data-mark='measured']\").length + document.querySelectorAll(\"[data-testid='court-svg'] g[data-mark='interpolated']\").length === 3",
+          "document.querySelector(\"[data-testid='match-review-canvas']\").dataset.landings === '1'",
+          "(() => { const c = document.querySelector(\"[data-testid='match-review-canvas']\"); const d = c.getContext('2d').getImageData(0, 0, c.width, c.height).data; let n = 0; for (let i = 3; i < d.length; i += 4) if (d[i] > 0) n++; return n > 100 })()",
+          "document.querySelector(\"tr[data-point='s1g1p1'] [data-winner]\").dataset.winner === 'none' && document.querySelector(\"tr[data-point='s1g1p1'] [data-winner]\").textContent.includes('awaiting review')",
+          "document.querySelector(\"tr[data-point='s1g1p2'] [data-winner]\").dataset.winner === 'none'",
+          "document.querySelector(\"tr[data-point='s1g1p3'] [data-winner]\").dataset.winner === 'none' && document.querySelector(\"tr[data-point='s1g1p3'] [data-winner]\").textContent.includes('no confident winner')",
+          "document.querySelector(\"tr[data-point='s1g1p4'] [data-winner]\").dataset.winner === 'true' && document.querySelector(\"tr[data-point='s1g1p4'] [data-winner]\").textContent.includes('confirmed by you')",
+          "document.querySelector(\"tr[data-point='s1g2p1'] [data-winner]\").dataset.winner === 'false' && document.querySelector(\"tr[data-point='s1g2p1'] [data-winner]\").textContent.includes('confirmed by the footage check')"
+        ],
+        "text_absent": [
+          "km/h",
+          "mph",
+          "undefined",
+          "NaN",
+          "[object Object]"
+        ],
+        "no_horizontal_scroll": true
+      }
+    },
+    {
+      "name": "match-review-no-video",
+      "goto": "/#/match-review/2026-09-02_Sam.json",
+      "settle": 600,
+      "actions": [
+        {
+          "wait_for": "[data-testid='match-review-novideo']"
+        },
+        {
+          "eval": "async () => { const s = document.querySelector(\"[data-testid='match-review-slider']\"); const set = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set; set.call(s, s.max); s.dispatchEvent(new Event('input', { bubbles: true })); await new Promise((r) => setTimeout(r, 300)); }"
+        }
+      ],
+      "assert": {
+        "selector_present": [
+          "[data-testid='match-review-slider']",
+          "[data-testid='court-map']",
+          "[data-testid='match-review-experimental']"
+        ],
+        "selector_absent": [
+          "[data-testid='match-review-video']"
+        ],
+        "eval_true": [
+          "document.querySelector(\"[data-testid='match-review-novideo']\").textContent.includes('match.mp4')",
+          "(async () => { const d = await (await fetch('/api/pending/2026-09-02_Sam.json/footage-review')).json(); const txt = (k) => document.querySelector(`[data-stat='${k}'] dd`).textContent.trim(); const svg = document.querySelector(\"[data-testid='court-svg']\"); const s = d.summary; const served = s.serve.first_in + s.serve.first_out; const serve = served ? `${s.serve.first_in} in of ${served} seen (${Math.round((100 * s.serve.first_in) / served)}%)${s.serve.first_unknown ? `, ${s.serve.first_unknown} unknown` : ''}` : s.serve.first_unknown ? `${s.serve.first_unknown} unknown` : '—'; const c = s.confirmed; const won = c.won + c.lost ? `${c.won} won, ${c.lost} lost; ${c.awaiting} awaiting review` : `none confirmed yet; ${c.awaiting} awaiting review`; return d.counts.points === 24 && txt('points') === `${d.counts.points} of ${d.counts.points}` && txt('shots') === `${d.counts.shots} of ${d.counts.shots}` && s.shots === d.counts.shots && txt('serve') === serve && txt('won') === won && svg.dataset.seen === String(d.counts.seen_bounces) && svg.dataset.estimated === String(d.counts.estimated_landings) && document.querySelectorAll(\"[data-testid='court-svg'] g[data-mark='estimated']\").length === d.counts.estimated_landings && d.counts.estimated_landings > 0 })()",
+          "(async () => { const d = await (await fetch('/api/pending/2026-09-02_Sam.json/footage-review')).json(); const confirmed = ['confirmed_human', 'confirmed_footage']; return d.points.id.every((id, i) => { const cell = document.querySelector(`tr[data-point='${id}'] [data-winner]`); const shown = confirmed.includes(d.points.status[i]) && d.points.winner[i] !== null ? String(d.points.winner[i]) : 'none'; return cell && cell.dataset.winner === shown }) })()"
+        ],
+        "text_absent": [
+          "km/h",
+          "mph",
+          "undefined",
+          "NaN",
+          "[object Object]"
+        ],
+        "no_horizontal_scroll": true
+      }
+    },
+    {
+      "name": "match-review-refused",
+      "goto": "/#/match-review/2026-09-07_Riley.json",
+      "expected_console": [
+        "status of 409"
+      ],
+      "settle": 600,
+      "actions": [
+        {
+          "wait_for": "[data-testid='match-review-error']"
+        }
+      ],
+      "assert": {
+        "selector_absent": [
+          "[data-testid='match-review-video']",
+          "[data-testid='court-map']"
+        ],
+        "eval_true": [
+          "document.querySelector(\"[data-testid='match-review-error']\").textContent.includes('own tracking')"
+        ],
+        "no_horizontal_scroll": true
+      }
+    },
+    {
+      "name": "dashboard-inbox-quiet-upload",
+      "viewports": [
+        "desktop",
+        "phone"
+      ],
+      "goto": "/",
+      "settle": 600,
+      "actions": [
+        {
+          "eval": "async () => { const j = await (await fetch('/api/companion')).json(); for (const s of j.submissions) { if (s.metadata.note === 'e2e quiet') await fetch('/api/companion/submissions/' + s.submission_id, { method: 'DELETE' }) } for (const d of j.devices) { if (d.name === 'e2e quiet') await fetch('/api/companion/devices/' + d.id, { method: 'DELETE' }) } }"
+        },
+        {
+          "eval": "async () => { const code = (await (await fetch('/api/companion/pairing', { method: 'POST' })).json()).code; const token = (await (await fetch('/api/pair', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ code, device_name: 'e2e quiet' }) })).json()).token; const auth = { Authorization: 'Bearer ' + token }; const s = await (await fetch('/api/submissions', { method: 'POST', headers: { ...auth, 'Content-Type': 'application/json' }, body: JSON.stringify({ idempotency_key: 'e2e-quiet-' + Date.now(), metadata: { kind: 'practice', date: '2026-12-18', note: 'e2e quiet', recording_consent: 'yes' } }) })).json(); const bytes = new Uint8Array(1000).fill(7); const put = await fetch('/api/submissions/' + s.submission_id + '/files/quiet.mov', { method: 'PUT', headers: { ...auth, 'Content-Range': 'bytes 0-999/4000' }, body: bytes }); if (!put.ok) throw new Error('chunk ' + put.status); window.__quietId = s.submission_id }"
+        },
+        {
+          "eval": "async () => { const t0 = Date.now(); for (;;) { if (document.querySelector(\"[data-testid='inbox-\" + window.__quietId + \"']\")) break; if (Date.now() - t0 > 20000) throw new Error('the upload is not in the inbox'); await new Promise((r) => setTimeout(r, 200)) } if (document.querySelector(\"[data-testid='inbox-quiet-\" + window.__quietId + \"']\")) throw new Error('a fresh upload is called quiet') }"
+        },
+        {
+          "eval": "() => { const real = Date.now.bind(Date); Date.now = () => real() + 5 * 60 * 1000 }"
+        },
+        {
+          "wait_for": "[data-testid^='inbox-quiet-']"
+        },
+        {
+          "expect_text": "it may be locked"
+        },
+        {
+          "eval": "() => { window.__quietText = document.querySelector(\"[data-testid='inbox-quiet-\" + window.__quietId + \"']\").innerText }"
+        },
+        {
+          "eval": "async () => { const j = await (await fetch('/api/companion')).json(); for (const s of j.submissions) { if (s.metadata.note === 'e2e quiet') await fetch('/api/companion/submissions/' + s.submission_id, { method: 'DELETE' }) } for (const d of j.devices) { if (d.name === 'e2e quiet') await fetch('/api/companion/devices/' + d.id, { method: 'DELETE' }) } }"
+        }
+      ],
+      "assert": {
+        "eval_true": [
+          "/Nothing new from the phone for [5-6] min/.test(window.__quietText || '')"
+        ],
+        "text_absent": [
+          "undefined",
+          "NaN",
+          "[object Object]"
+        ],
+        "no_horizontal_scroll": true
+      }
+    },
+    {
+      "name": "finalize-in-browser",
+      "viewports": [
+        "phone"
+      ],
+      "goto": "/",
+      "settle": 800,
+      "actions": [
+        {
+          "eval": "async () => { const url = '/api/pending/2026-09-07_Riley.json/games'; const send = (action) => fetch(url, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(action) }); for (let i = 0; i < 200; i++) { const view = await (await fetch(url)).json(); const item = view.discrepancies[0]; if (!item) return; if (item.kind === 'set_score' || item.kind === 'extra_games') { const r = await send({ action: 'accept_set', set_number: item.set_number, use: 'counted' }); if (!r.ok) throw new Error(await r.text()); continue } const g = item.details[0]; const lastWon = g.points[g.points.length - 1].point_won; const winner = g.last && item.kind === 'unfinished_game' ? 'none' : lastWon ? 'host' : 'guest'; const r = await send({ action: 'game_won', point: g.first, winner }); if (!r.ok) throw new Error(await r.text()) } throw new Error('games never settled') }"
+        },
+        {
+          "reload": true
+        },
+        {
+          "wait_for": "[data-testid='resume-2026-09-07_Riley.json']"
+        },
+        {
+          "click": "[data-testid='resume-2026-09-07_Riley.json']"
+        },
+        {
+          "wait_for": "button:has-text('Finalize')"
+        },
+        {
+          "click": "button:has-text('Finalize')"
+        },
+        {
+          "expect_text": "is in your career stats."
+        },
+        {
+          "click": "button:has-text('Write the entry')"
+        },
+        {
+          "wait_for": "[data-testid='journal-save']"
+        },
+        {
+          "wait": 800
+        }
+      ],
+      "assert": {
+        "selector_present": [
+          "[data-testid='journal-save']"
+        ],
+        "text_absent": [
+          "Failed to finalize",
+          "already loaded",
+          "undefined",
+          "NaN",
+          "[object Object]"
+        ],
+        "no_horizontal_scroll": true
+      },
+      "note": "Phone only and last: viewports run one after another, so this finalizes Riley after every step that reviews it has run at both widths."
     }
   ]
 }

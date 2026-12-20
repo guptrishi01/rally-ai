@@ -66,6 +66,43 @@ def check_score_against_sets_sheet(
     return notes
 
 
+def _sheet_set_winner(raw: RawSetRow) -> bool | None:
+    """Who won a Sets-sheet row, when its games finish a set (True: host)."""
+    high, low = max(raw.games_won, raw.games_lost), min(raw.games_won, raw.games_lost)
+    finished = high >= 6 and (high - low >= 2 or (high, low) == (7, 6))
+    if not finished:
+        return None
+    return raw.games_won > raw.games_lost
+
+
+def check_result_against_sets_sheet(result: str, raw_sets: list[RawSetRow]) -> list[str]:
+    """Notes a result (W/L) that the Sets sheet's finished sets contradict.
+
+    The result typed at intake is what career wins and losses count, and
+    nothing else checks it when no final score was entered. Only finished
+    sets count, so a match stopped early (or a retirement) is never
+    flagged; equal set counts say nothing either way.
+
+    Args:
+        result: "W" or "L" as entered.
+        raw_sets: The Sets sheet's rows (host = tracked player).
+
+    Returns:
+        One note when the other side won more finished sets than the side
+        the result names; else empty.
+    """
+    winners = [_sheet_set_winner(raw) for raw in raw_sets]
+    mine, theirs = winners.count(True), winners.count(False)
+    if (result == "W" and theirs > mine) or (result == "L" and mine > theirs):
+        score = ", ".join(f"{raw.games_won}-{raw.games_lost}" for raw in raw_sets)
+        return [
+            f"The result was entered as {result}, but SwingVision's Sets sheet reads "
+            f"{score} (your games first). Career wins and losses count the result as "
+            "entered - check it before finalizing; re-stage the match if it is wrong."
+        ]
+    return []
+
+
 def check_serve_order(
     sets: list[SetRecord], first_server_by_set: dict[int, str] | None
 ) -> list[str]:
@@ -143,10 +180,10 @@ def check_footage_rally_count(
     first-serve fault is counted as a point of its own, and no single
     definition of "rally" tested against the sheet reproduces the count.
     So a count *below* the number of points is reported as the footage's
-    coverage ceiling without naming a cause, while a count *above* it
-    cannot be explained by the export format at all - the import is
-    missing points (recording gaps), or the count includes non-match
-    rallies such as a warm-up.
+    coverage ceiling without naming a cause. A count *above* it is
+    reported the same way - the two counts and the difference, no cause:
+    recording gaps and a warm-up were both named here once, and neither
+    had been established for any match.
 
     Args:
         sets: The match's sets, reconstructed or direct-parsed.
@@ -164,11 +201,10 @@ def check_footage_rally_count(
         return []
     if footage_rally_count > points:
         return [
-            f"You counted {footage_rally_count} rallies in the footage, but this import "
-            f"has only {points} points. Every rally is a point, so at least "
-            f"{footage_rally_count - points} point(s) are missing from the import "
-            "(most likely recording gaps) - or the count includes rallies that were "
-            "not part of the match, such as a warm-up."
+            f"You counted {footage_rally_count} rallies in the footage and this import "
+            f"has {points} points: {footage_rally_count - points} more rallies than points. "
+            "Why has not been established - compare your count with the points listed in "
+            "review before relying on either number."
         ]
     absent = points - footage_rally_count
     if absent == 0:

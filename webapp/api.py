@@ -13,6 +13,7 @@ any needs_review=True point, exactly as before.
 
 from __future__ import annotations
 
+import copy
 import hashlib
 import json
 import logging
@@ -26,8 +27,7 @@ from urllib.parse import quote
 from flask import Blueprint, Flask, jsonify, request, send_file, send_from_directory
 from werkzeug.utils import secure_filename
 
-from ai.config import AICoachConfig
-from ai.journal import generate_journal_feedback
+from ai.journal import JournalFeedbackError, generate_journal_feedback
 from scripts.client import footage_backend, get_anthropic_client, get_footage_client
 from shot_map.embeddings import build_shot_embeddings
 from shot_map.landscape import (
@@ -39,21 +39,26 @@ from shot_map.landscape import (
 )
 from shot_map.placement import match_placement
 from stats.queries import (
+    ScopeError,
     all_match_ids,
     all_match_stats,
     career_stats_from_matches,
+    match_scopes,
     match_stats,
+    resolve_scope,
     update_journal_fields,
 )
 from swingvision_import import corrections, footage, games_review
 from swingvision_import.config import ImportConfig
 from swingvision_import.db import get_connection
-from swingvision_import.load import EmptyReconstructionError
+from swingvision_import.load import EmptyReconstructionError, is_loaded
 from swingvision_import.parse import SwingVisionParser, UnreadableExportError
 from swingvision_import.pipeline import SwingVisionImportPipeline
 from swingvision_import.records import MatchRecord, parse_footage_rally_count
 from swingvision_import.review import (
+    ReviewClosedError,
     ReviewInProgressError,
+    ensure_open,
     find_loaded_pending,
     load_pending,
     pending_lock,
@@ -63,6 +68,7 @@ from swingvision_import.review import (
 )
 from swingvision_import.sources import source_names
 
+from . import awake
 from .companion import is_loopback, laptop_only, register_companion_routes
 from .config import WebAppConfig
 from .integrity import (
@@ -72,14 +78,25 @@ from .integrity import (
     UploadIntegrityError,
     VerifiedUpload,
     now,
+    sha256_file,
     verify_zip_member,
     write_manifest,
 )
 from .jobs import JobRegistry
+from .match_review import register_match_review_routes
 from .match_video import NO_VIDEO_UPLOADED, VIDEO_TYPES, tracked_video
 from .match_video import media_folder as _media_folder
 from .output_routes import register_output_routes
 from .pairing import PairingLocked, PairingStore
+from .practice import (
+    PracticeJobs,
+    ScriptLauncher,
+    is_practice_metadata,
+    validate_practice_metadata,
+)
+from .practice_api import PracticeRoutes, media_root
+from .practice_notes import register_practice_note_routes
+from .practice_review import register_practice_review_routes
 from .submissions import (
     InsufficientSpace,
     IntegrityMismatch,
@@ -89,16 +106,20 @@ from .submissions import (
     SubmissionStore,
     assembled_uploads,
     check_final_score,
+    consent_given,
+    consent_refusal,
     parse_content_range,
     validate_metadata,
 )
 from .tracking_jobs import (
     JOURNAL_FIELDS,
+    BodyError,
     Launcher,
     TrackingJobConflict,
     TrackingJobError,
     TrackingJobs,
     clean_journal,
+    json_object_body,
 )
 from .uploads import (
     match_slug,
@@ -106,6 +127,7 @@ from .uploads import (
     save_paired_videos,
     save_uploaded_videos,
     save_uploaded_xlsx,
+    upload_filename,
 )
 
 logger = logging.getLogger(__name__)
@@ -227,6 +249,28 @@ STAGING_OS_ERROR = (
     "The laptop could not read or write one of this match's files - another upload of "
     "the same match may have been using them. Nothing was staged; try again in a minute."
 )
+
+
+def _json_object() -> dict | None:
+    """The request's JSON body when it is an object, else None.
+
+    `request.get_json(...) or {}` lets a list, string, number or true
+    through (each is truthy), and the route's `.get` then raised - a 500
+    with no words. A route calls this and answers `_not_a_json_object()`.
+
+    Returns:
+        The body as a dict ({} when there is no body at all, as before),
+        or None when it is unreadable or any other JSON value.
+    """
+    if not request.get_data(cache=True):
+        return {}
+    body = request.get_json(force=True, silent=True)
+    return body if isinstance(body, dict) else None
+
+
+def _not_a_json_object():
+    """The 400 for a body that is not a JSON object."""
+    return jsonify({"error": "The request body must be a JSON object."}), 400
 
 
 def _staging_failure_reason(exc: BaseException) -> str:
@@ -545,11 +589,19 @@ def _track_argv(video: Path, fields: dict, pending_dir: Path) -> list[str]:
     return argv
 
 
+class _LazyClient:
+    """An Anthropic client built on first use, so a cached answer needs none."""
+
+    def __getattr__(self, name: str):
+        return getattr(get_anthropic_client(), name)
+
+
 def create_api_blueprint(
     pipeline: SwingVisionImportPipeline,
     import_config: ImportConfig,
     webapp_config: WebAppConfig,
     tracking_launcher: Launcher | None = None,
+    practice_launcher=None,
 ) -> Blueprint:
     """Builds the /api Blueprint.
 
@@ -561,6 +613,9 @@ def create_api_blueprint(
         tracking_launcher: Starts tracking processes; the real subprocess
             launcher when omitted. Tests inject a fake, so no test ever
             starts a real tracking run.
+        practice_launcher: Starts wall-practice tracking and rendering
+            processes (webapp/practice.py); the real detached launcher when
+            omitted. Tests inject a fake.
 
     Returns:
         The configured Blueprint, ready for app.register_blueprint.
@@ -568,7 +623,7 @@ def create_api_blueprint(
     api = Blueprint("api", __name__)
     submissions = SubmissionStore(
         webapp_config.submissions_dir,
-        max_submission_bytes=webapp_config.max_content_length,
+        max_submission_bytes=webapp_config.max_submission_bytes,
         max_chunk_bytes=webapp_config.max_chunk_bytes,
     )
     pairings = PairingStore(
@@ -582,6 +637,26 @@ def create_api_blueprint(
         if tracking_launcher is not None
         else TrackingJobs(import_config.pending_dir)
     )
+    # Wall practice: its own sessions and processes, never a match. One heavy
+    # job at a time across both kinds of work (webapp/practice.py).
+    practice_jobs = PracticeJobs(
+        media_root(webapp_config.media_dir),
+        practice_launcher if practice_launcher is not None else ScriptLauncher(),
+        other_work=lambda: (
+            "A match is being tracked right now. One heavy job runs on the laptop at a "
+            "time - start this one when that finishes."
+            if tracking_jobs.running()
+            else None
+        ),
+    )
+    tracking_jobs.other_work = practice_jobs.busy
+    # One lock for both stores: each asks the other whether it is busy, and a
+    # launch is only recorded once its process has started, so two stores
+    # with locks of their own could each see the other idle and both start.
+    practice_jobs._changing = tracking_jobs._changing
+    practice_routes = PracticeRoutes(practice_jobs, submissions)
+    practice_routes.register(api)
+    register_practice_review_routes(api, practice_jobs, tracking_jobs)
 
     def _connection():
         return get_connection(import_config.db_path, import_config.schema_path)
@@ -646,28 +721,71 @@ def create_api_blueprint(
 
     @api.get("/matches/<int:match_id>")
     def match_detail(match_id: int):
+        """One match's stats: the whole match, one set (`?set=N`) or one game
+        of a set (`?set=N&game=M`). A scope the match does not have is 400."""
+        scope_args = {}
+        for name in ("set", "game"):
+            raw = request.args.get(name)
+            if raw is None or raw == "":
+                scope_args[name] = None
+                continue
+            if not (raw.isascii() and raw.isdigit()) or int(raw) < 1:
+                return jsonify({"error": f"{name} must be a positive whole number."}), 400
+            scope_args[name] = int(raw)
         connection = _connection()
         try:
             try:
-                stats = match_stats(connection, match_id)
+                set_id = resolve_scope(
+                    connection, match_id, scope_args["set"], scope_args["game"]
+                )
+                stats = match_stats(connection, match_id, set_id, scope_args["game"])
+            except ScopeError as exc:
+                if connection.execute(
+                    "SELECT 1 FROM match WHERE match_id = ?", (match_id,)
+                ).fetchone() is None:
+                    return jsonify({"error": "Match not found."}), 404
+                return jsonify({"error": str(exc)}), 400
             except ValueError:
                 return jsonify({"error": "Match not found."}), 404
         finally:
             connection.close()
-        return jsonify(asdict(stats))
+        body = asdict(stats)
+        body["scope"] = {"set_number": scope_args["set"], "game_number": scope_args["game"]}
+        return jsonify(body)
+
+    @api.get("/matches/<int:match_id>/scopes")
+    def match_detail_scopes(match_id: int):
+        """The sets and games a match's stats can be narrowed to."""
+        connection = _connection()
+        try:
+            if connection.execute(
+                "SELECT 1 FROM match WHERE match_id = ?", (match_id,)
+            ).fetchone() is None:
+                return jsonify({"error": "Match not found."}), 404
+            scopes = match_scopes(connection, match_id)
+        finally:
+            connection.close()
+        return jsonify([asdict(scope) for scope in scopes])
 
     @api.put("/matches/<int:match_id>/journal")
     def update_journal(match_id: int):
-        body = request.get_json(force=True, silent=True) or {}
+        """Replaces the journal fields it is sent (text or null); others are kept."""
+        body = request.get_json(force=True, silent=True)
+        if not isinstance(body, dict):
+            return jsonify({"error": "Send the journal as a JSON object."}), 400
+        for name in ("pros", "cons", "notes"):
+            if name in body and body[name] is not None and not isinstance(body[name], str):
+                return jsonify({"error": f"{name} must be text."}), 400
         connection = _connection()
         try:
             try:
+                current = match_stats(connection, match_id).self_assessment
                 update_journal_fields(
                     connection,
                     match_id,
-                    pros=body.get("pros"),
-                    cons=body.get("cons"),
-                    notes=body.get("notes"),
+                    pros=body["pros"] if "pros" in body else current.pros,
+                    cons=body["cons"] if "cons" in body else current.cons,
+                    notes=body["notes"] if "notes" in body else current.notes,
                 )
             except ValueError:
                 return jsonify({"error": "Match not found."}), 404
@@ -678,9 +796,17 @@ def create_api_blueprint(
 
     @api.post("/matches/<int:match_id>/coach")
     def coach(match_id: int):
-        body = request.get_json(force=True, silent=True) or {}
+        body = request.get_json(force=True, silent=True)
+        if body is None:
+            body = {}
+        if not isinstance(body, dict):
+            return jsonify({"error": "The request body must be a JSON object."}), 400
         journal_text = body.get("journal_text", "")
-        force = bool(body.get("force", False))
+        if journal_text is None:
+            journal_text = ""
+        if not isinstance(journal_text, str):
+            return jsonify({"error": "journal_text must be text."}), 400
+        force = body.get("force", False) is True
 
         connection = _connection()
         try:
@@ -691,11 +817,23 @@ def create_api_blueprint(
         finally:
             connection.close()
 
-        client = get_anthropic_client()
-        feedback = generate_journal_feedback(
-            stats, client, journal_text, config=AICoachConfig(), force=force
-        )
-        return jsonify(asdict(feedback))
+        try:
+            # The client is built only if the reflection is not cached: a
+            # cached reply is shown without a key and without spending.
+            feedback = generate_journal_feedback(
+                stats,
+                _LazyClient(),
+                journal_text,
+                config=webapp_config.coach,
+                force=force,
+            )
+        except JournalFeedbackError as exc:
+            logger.warning("Journal reflection for match %d failed: %s", match_id, exc)
+            return jsonify({"error": "The reflection could not be made; try again."}), 502
+        except RuntimeError as exc:
+            # scripts.client: no ANTHROPIC_API_KEY. Said, not a 500.
+            return jsonify({"error": str(exc)}), 503
+        return jsonify(feedback.to_dict())
 
     def _match_footage(match_id: int):
         """Film Review's footage for one finalized match, or why there is none.
@@ -826,7 +964,10 @@ def create_api_blueprint(
             match,
             provisional,
         )
-        if key not in landscape_cache:
+        # Read once into a local: another request may clear the cache
+        # between a membership check and a second lookup (a KeyError, a 500).
+        cached = landscape_cache.get(key)
+        if cached is None:
             config = LandscapeConfig()
             found = collect(
                 import_config.pending_dir,
@@ -836,12 +977,13 @@ def create_api_blueprint(
             )
             if match is not None and match not in {m.key for m in found.matches}:
                 return jsonify({"error": "No staged match with that key."}), 404
-            if len(landscape_cache) >= 16:
-                landscape_cache.clear()
-            landscape_cache[key] = build_landscape(
+            cached = build_landscape(
                 found, config, side=side, match=match, include_unconfirmed=provisional
             ).to_dict()
-        return jsonify(landscape_cache[key])
+            if len(landscape_cache) >= 16:
+                landscape_cache.clear()
+            landscape_cache[key] = cached
+        return jsonify(cached)
 
     @api.get("/matches/<int:match_id>/placement")
     def placement(match_id: int):
@@ -894,9 +1036,18 @@ def create_api_blueprint(
         Returns:
             The staged JSON's path.
         """
+        # Exports named only in another script ("セット一.xlsx") all sanitize
+        # to "export.xlsx": numbered by part then, or each would overwrite
+        # the one before it.
+        names = [upload_filename(part.xlsx.filename, fallback="export") for part in pairing.parts]
+        numbered = len(set(names)) < len(names)
         xlsx_paths = [
             save_uploaded_xlsx(
-                part.xlsx, date=date, opponent=opponent, uploads_dir=webapp_config.uploads_dir
+                part.xlsx,
+                date=date,
+                opponent=opponent,
+                uploads_dir=webapp_config.uploads_dir,
+                prefix=f"part{part.index:02d}__" if numbered else "",
             )
             for part in pairing.parts
         ]
@@ -973,7 +1124,7 @@ def create_api_blueprint(
         # and that must be refused rather than reset every confirmation.
         slug = match_slug(date, opponent)
         upload_names = [
-            f"{slug}_{secure_filename(part.xlsx.filename or '') or 'match.xlsx'}"
+            f"{slug}_{upload_filename(part.xlsx.filename, fallback='export') or 'match.xlsx'}"
             for part in pairing.parts
         ]
         probe = MatchRecord(
@@ -1137,7 +1288,7 @@ def create_api_blueprint(
                 refused: it is a distinct match under the next suffixed
                 staged name.
         """
-        filename = secure_filename(videos[0].filename)
+        filename = upload_filename(videos[0].filename, fallback="video")
         if not filename:
             raise _TrackRefused(400, "That video's filename has nothing usable in it.")
 
@@ -1183,6 +1334,8 @@ def create_api_blueprint(
                 "on its card under Tracking on the Overview.",
                 json_filename=staged.name,
             )
+        if start_now and practice_jobs.busy():
+            raise _TrackRefused(409, str(practice_jobs.busy()))
         if start_now and tracking_jobs.running():
             message = (
                 "This match is already being tracked."
@@ -1233,7 +1386,7 @@ def create_api_blueprint(
             raise _TrackRefused(409, str(exc)) from exc
         return status, saved
 
-    def _carry_journal(json_filename: str) -> None:
+    def _carry_journal(json_filename: str, staged_as: str | None = None) -> None:
         """Writes a tracking job's pros, cons and notes onto its staged match.
 
         Typed with the video (on the phone or the dashboard's track form),
@@ -1250,12 +1403,20 @@ def create_api_blueprint(
 
         Args:
             json_filename: The job's staged JSON filename.
+            staged_as: The file the tracker actually staged the match as,
+                when that is not the job's own name.
         """
         journal = tracking_jobs.journal(json_filename)
         if not journal:
             return
-        json_path = _resolve_pending_path(json_filename)
+        target = staged_as or json_filename
+        json_path = _resolve_pending_path(target)
         if json_path is None:
+            return
+        # Checked once per version of the staged file: it is megabytes for a
+        # whole match, and this runs on every poll of the job list.
+        checked = _journal_checked.get(target)
+        if checked is not None and checked == _carry_key(json_path, journal):
             return
         with pending_lock(json_path):
             try:
@@ -1266,20 +1427,33 @@ def create_api_blueprint(
                 # Not the tracker's staging: another match against that
                 # opponent that day, imported from an export before the
                 # tracker finished, took the name the job was keyed on.
+                _journal_checked[target] = _carry_key(json_path, journal)
                 return
             missing = {key: text for key, text in journal.items() if not getattr(record, key)}
             if not missing:
+                _journal_checked[target] = _carry_key(json_path, journal)
                 return
             for key, text in missing.items():
                 setattr(record, key, text)
             record.pending_name = json_path.name
             save_pending(record, json_path.parent)
+            _journal_checked[target] = _carry_key(json_path, journal)
         logger.info("Carried %s into %s", ", ".join(missing), json_path.name)
+
+    _journal_checked: dict[str, tuple] = {}
+
+    def _carry_key(json_path: Path, journal: dict) -> tuple | None:
+        """The staged file's version and the journal a carry was checked against."""
+        try:
+            stat = json_path.stat()
+        except OSError:
+            return None
+        return (stat.st_mtime_ns, stat.st_size, tuple(sorted(journal.items())))
 
     def _job_status(status: dict | None) -> dict | None:
         """A job's status, its journal carried first when it is staged."""
-        if status is not None and status["state"] == "staged":
-            _carry_journal(status["json_filename"])
+        if status is not None and status["state"] in ("staged", "staged_elsewhere"):
+            _carry_journal(status["json_filename"], status.get("staged_as"))
         return status
 
     @api.post("/track")
@@ -1324,7 +1498,10 @@ def create_api_blueprint(
         never from a phone. Body: {"ball_detector": one of TRACK_DETECTORS}
         (optional; the default otherwise).
         """
-        body = request.get_json(force=True, silent=True) or {}
+        try:
+            body = json_object_body(request)
+        except BodyError as exc:
+            return jsonify({"error": str(exc)}), 400
         try:
             extra = _detector_args(body.get("ball_detector"))
         except ValueError as exc:
@@ -1401,6 +1578,33 @@ def create_api_blueprint(
         owner = pairings.submission_owner(submission_id)
         return owner is not None and owner == pairings.owner_of(_bearer_token())
 
+    def _phone_sending() -> bool:
+        """A paired phone sending something (never a refused stranger)."""
+        return (
+            request.path.startswith("/api/submissions")
+            and request.method != "GET"
+            and pairings.is_paired(_bearer_token())
+        )
+
+    @api.before_request
+    def keep_awake_while_a_phone_sends():
+        """Resets the laptop's idle-sleep timer as each phone request arrives.
+
+        Network traffic does not count as use, so a laptop left alone
+        while a phone sends an hour-long video would sleep part-way
+        through (webapp/awake.py). Reset again when the request ends, so a
+        long whole-file check or staging is covered at both ends.
+        """
+        if _phone_sending():
+            awake.stay_awake()
+
+    @api.after_request
+    def keep_awake_after_a_phone_request(response):
+        """The second half of keep_awake_while_a_phone_sends."""
+        if _phone_sending():
+            awake.stay_awake()
+        return response
+
     @api.before_request
     def require_paired_device():
         """Rejects any /submissions call that isn't from a paired device.
@@ -1455,8 +1659,10 @@ def create_api_blueprint(
         when the code is valid, so this route cannot be used to revoke
         anything without both.
         """
-        body = request.get_json(force=True, silent=True)
-        body = body if isinstance(body, dict) else {}
+        body = _json_object()
+        if body is None:
+            # Not a guess at a code: refused before the guess limits count it.
+            return _not_a_json_object()
         replaces = body.get("replaces")
         replaced = (_bearer_token(), replaces.strip() if isinstance(replaces, str) else "")
         # Wrong guesses are limited per address and in total
@@ -1630,10 +1836,16 @@ def create_api_blueprint(
         ownership was kept) is claimed by the first device to send its key;
         another device sending a key already owned gets 409 and nothing.
         """
-        body = request.get_json(force=True, silent=True) or {}
+        body = _json_object()
+        if body is None:
+            return _not_a_json_object()
         try:
-            metadata = validate_metadata(body.get("metadata", {}))
-            if _wants_tracking(metadata):
+            if is_practice_metadata(body.get("metadata")):
+                # A wall-practice video: a date and a note, never a match.
+                metadata = validate_practice_metadata(body.get("metadata"))
+            else:
+                metadata = validate_metadata(body.get("metadata", {}))
+            if not is_practice_metadata(metadata) and _wants_tracking(metadata):
                 # A video with no export: the tracker's answers are checked
                 # now, while the phone still holds the form, by the same
                 # validator as the dashboard's tracking form.
@@ -1938,6 +2150,31 @@ def create_api_blueprint(
         """
         return f"{', '.join(names[:-1])} and {names[-1]}"
 
+    @api.post("/submissions/<submission_id>/consent")
+    def confirm_consent(submission_id: str):
+        """Records the uploader's recording-consent tick on their upload.
+
+        For an upload already on the laptop that was sent without it (an
+        older phone page): /complete refuses it with ``consent: "missing"``
+        and the phone confirms here, then completes - nothing is sent
+        again. Ownership and the staging lock are enforced by
+        require_paired_device, as for every route under a submission.
+        """
+        body = _json_object()
+        if body is None:
+            return _not_a_json_object()
+        if not consent_given(body.get("recording_consent")):
+            return jsonify(
+                {"error": "Tick the box to confirm everyone filmed agreed to being recorded."}
+            ), 400
+        try:
+            confirmed = submissions.record_consent(submission_id)
+        except SubmissionConflict as exc:
+            return jsonify({"error": str(exc)}), 409
+        if confirmed is None:
+            return _unknown_submission()
+        return jsonify(confirmed.phone_view())
+
     @api.post("/submissions/<submission_id>/complete")
     def complete_submission(submission_id: str):
         submission = submissions.get(submission_id)
@@ -1950,6 +2187,11 @@ def create_api_blueprint(
             # when iOS suspended the page mid-staging, and would otherwise
             # report no flags).
             return jsonify(_already_staged(submission))
+        refusal = consent_refusal(submission.metadata)
+        if refusal is not None:
+            # Checked by the laptop, not only by the phone's form. Nothing is
+            # changed: the phone confirms (POST .../consent) and asks again.
+            return jsonify({"error": refusal, "consent": "missing"}), 409
         # Staging a 10 GB recording takes minutes (hash, copy, re-read). A
         # phone that timed out and retried, or the laptop's "Stage now"
         # pressed meanwhile, must not start a second copy over the first.
@@ -1995,6 +2237,10 @@ def create_api_blueprint(
             if live is not None:
                 payload["tracking"] = _tracking_summary(live)
         json_path = _resolve_pending_path(str(submission.json_filename))
+        if json_path is None and "tracking" in payload:
+            # Waiting for (or in) tracking: the tracker writes the staged
+            # file, so there is none yet - nothing is missing.
+            return payload
         if json_path is None:
             logger.warning(
                 "Submission %s: staged file %s is gone", submission.submission_id,
@@ -2010,9 +2256,19 @@ def create_api_blueprint(
 
     def _complete_submission(submission_id: str, submission: Submission):
         """complete_submission's body, run with that submission marked as staging."""
+        if is_practice_metadata(submission.metadata):
+            # Kept as a practice session for the laptop; no match is staged.
+            return practice_routes.complete(submission_id, submission)
         if submission.incomplete_slots:
             waiting = ", ".join(submission.incomplete_slots)
-            return jsonify({"error": f"Still waiting on bytes for: {waiting}"}), 409
+            return jsonify(
+                {
+                    "error": (
+                        f"The laptop is still missing part of {waiting}. Press Try again on "
+                        "the phone: only the missing part is sent."
+                    )
+                }
+            ), 409
         track_fields = None
         if not submission.export_slots:
             # No export: a single video is tracked on the laptop instead.
@@ -2060,7 +2316,14 @@ def create_api_blueprint(
             return jsonify({"error": "Unknown submission."}), 404
         if submission.unverified_slots:
             waiting = ", ".join(submission.unverified_slots)
-            return jsonify({"error": f"Not verified yet: {waiting}. Send again."}), 409
+            return jsonify(
+                {
+                    "error": (
+                        f"{waiting} not checked yet. Press Try again on the phone: only what "
+                        "is missing is sent."
+                    )
+                }
+            ), 409
         # Staging copies every file while the submission's copy still
         # exists. Refused here, the submission stays as it is (not failed):
         # once space is freed, /complete is simply sent again.
@@ -2099,9 +2362,6 @@ def create_api_blueprint(
                 body["export"] = "unreadable"
             return jsonify(body), 400
 
-        # The files now live in data/uploads/ (archived) and data/media/,
-        # where the existing rules own them, so the staging copies go.
-        submissions.clear_files(submission_id)
         payload["upload_notes"] = [
             *payload["upload_notes"],
             *_same_export_notes(manifest, json_path),
@@ -2113,6 +2373,12 @@ def create_api_blueprint(
         staged = submissions.mark_staged(
             submission_id, payload["json_filename"], manifest, staged_summary
         )
+        # The files now live in data/uploads/ (archived) and data/media/,
+        # where the existing rules own them, so the staging copies go - only
+        # once the submission says staged: if the laptop stops before that,
+        # a repeat /complete needs them to stage it again (the phone skips
+        # files the laptop has verified, so it would never resend them).
+        submissions.clear_files(submission_id)
         return jsonify(staged.phone_view() | payload)
 
     def _tracking_summary(status: dict) -> dict[str, object]:
@@ -2150,6 +2416,60 @@ def create_api_blueprint(
         for path in saved:
             path.unlink(missing_ok=True)
 
+    def _interrupted_registration(
+        submission: Submission, upload: VerifiedUpload, refused: "_TrackRefused"
+    ) -> tuple[dict, list[Path]] | None:
+        """A tracking registration this submission made before the laptop stopped.
+
+        /complete prepares the job and saves the video, then marks the
+        submission staged. If the web app died in between (Ctrl+C, a crash,
+        the laptop shut down), the job waits as "ready" while the
+        submission still says uploading, and every repeat /complete was
+        refused as "already waiting" - the phone could never finish. It is
+        taken as this submission's own only when the job has never been
+        started, names this video, no other submission is staged as it, and
+        the saved copy hashes to this submission's SHA-256 (re-read from
+        disk now).
+
+        Args:
+            submission: The submission being completed.
+            upload: Its video, as assembled_uploads opened it.
+            refused: The refusal _register_tracking gave.
+
+        Returns:
+            (the job's status, [the saved video]) - with ``upload`` marked
+            as saved there, verified - or None when it is not this
+            submission's (the refusal then stands).
+        """
+        json_filename = refused.body.get("json_filename")
+        if refused.status != 409 or not json_filename:
+            return None
+        status = tracking_jobs.status(str(json_filename))
+        if status is None or status.get("state") != "ready":
+            return None
+        name = secure_filename(str(upload.filename))
+        video = webapp_config.media_dir / Path(str(json_filename)).stem / name
+        if status.get("video") != name or not video.is_file():
+            return None
+        if any(
+            other.json_filename == json_filename
+            and other.submission_id != submission.submission_id
+            for other in submissions.list()
+        ):
+            return None
+        digest, size = sha256_file(video)
+        if digest != upload.expected_sha256 or size != upload.expected_bytes:
+            return None
+        upload.saved_to = video
+        upload.staged_sha256 = digest
+        upload.staged_verified_at = now()
+        logger.info(
+            "Submission %s: finishing a tracking registration cut off before it was staged (%s)",
+            submission.submission_id,
+            json_filename,
+        )
+        return status, [video]
+
     def _register_submission_for_tracking(
         submission_id: str, submission: Submission, fields: dict
     ):
@@ -2171,10 +2491,19 @@ def create_api_blueprint(
         registered: tuple[str, list[Path]] | None = None
         try:
             with assembled_uploads(submissions, submission) as (_, video_files):
-                status, saved = _register_tracking(
-                    video_files, fields, start_now=False, prepared_by="phone"
-                )
-                registered = (status["json_filename"], saved)
+                try:
+                    status, saved = _register_tracking(
+                        video_files, fields, start_now=False, prepared_by="phone"
+                    )
+                    registered = (status["json_filename"], saved)
+                except _TrackRefused as refused:
+                    resumed = _interrupted_registration(submission, video_files[0], refused)
+                    if resumed is None:
+                        raise
+                    # This very submission's registration, cut off before it
+                    # was marked staged (the laptop stopped): finish it. Not
+                    # undone on a later failure - it was not made by this call.
+                    status, saved = resumed
                 uploads = list(video_files)
             manifest_path, manifest = _write_upload_manifest(
                 submission,
@@ -2262,34 +2591,56 @@ def create_api_blueprint(
         pending_dir = import_config.pending_dir
         if not pending_dir.is_dir():
             return jsonify([])
-        staged = []
+        records = []
         for json_path in sorted(pending_dir.glob("*.json")):
             try:
-                record = load_pending(json_path)
+                records.append((json_path, load_pending(json_path)))
             except (OSError, ValueError):
                 continue  # a half-written or hand-edited file isn't fatal here
-            if record.loaded_match_id is not None:
-                continue  # finalized: it is in the stats now, not waiting on review
-            points = [p for set_record in record.sets for p in set_record.points]
-            staged.append(
-                {
-                    "json_filename": json_path.name,
-                    "date": record.date,
-                    "opponent": record.opponent,
-                    "total_points": len(points),
-                    # The same count finalize() gates on, so "0 left" really
-                    # means it can be finalized.
-                    "flags_remaining": len(unresolved_flags(record)),
-                    # Open "Games & sets" discrepancies: finalize gates on
-                    # these too.
-                    "games_remaining": len(games_review.unresolved(record)),
-                    "loaded": False,
-                    "confirmed_by_footage": sum(1 for p in points if p.confirmed_by == "footage"),
-                    # Tracked from video rather than imported from an export.
-                    "source": "tracker" if record.tracking else "export",
-                }
-            )
+        claimed = frozenset(
+            r.loaded_match_id for _, r in records if r.loaded_match_id is not None
+        )
+        connection = _connection() if import_config.db_path.exists() else None
+        staged = []
+        try:
+            for json_path, record in records:
+                if record.loaded_match_id is not None:
+                    continue  # finalized: it is in the stats now, not waiting on review
+                # Finalized before loaded_match_id was recorded: finalize would
+                # refuse it, so it is listed as loaded, with why, not as waiting.
+                legacy = connection is not None and is_loaded(connection, record, claimed)
+                staged.append(_pending_entry(json_path, record, legacy))
+        finally:
+            if connection is not None:
+                connection.close()
         return jsonify(staged)
+
+    def _pending_entry(json_path: Path, record, legacy: bool) -> dict:
+        """One staged match as GET /api/pending lists it."""
+        points = [p for set_record in record.sets for p in set_record.points]
+        entry = {
+            "json_filename": json_path.name,
+            "date": record.date,
+            "opponent": record.opponent,
+            "total_points": len(points),
+            # The same count finalize() gates on, so "0 left" really
+            # means it can be finalized.
+            "flags_remaining": len(unresolved_flags(record)),
+            # Open "Games & sets" discrepancies: finalize gates on these too.
+            "games_remaining": len(games_review.unresolved(record)),
+            "loaded": legacy,
+            "confirmed_by_footage": sum(1 for p in points if p.confirmed_by == "footage"),
+            # Tracked from video rather than imported from an export.
+            "source": "tracker" if record.tracking else "export",
+        }
+        if legacy:
+            entry["note"] = (
+                f"A match on {record.date} against {record.opponent} is already in your "
+                "stats, and this file was staged before Rally AI recorded which match it "
+                "became - so it cannot be loaded again. If it is a different match, stage "
+                "it again with its own date or opponent."
+            )
+        return entry
 
     @api.get("/pending/<path:json_filename>")
     def pending_detail(json_filename: str):
@@ -2463,17 +2814,22 @@ def create_api_blueprint(
     # export and probe every video. Process-local on purpose: a lost cache
     # costs one re-parse, never a wrong answer, because the key holds
     # everything the answer is computed from.
-    alignment_cache: dict[tuple, str | None] = {}
+    alignment_cache: dict[tuple, object] = {}
     alignment_guard = threading.Lock()
     alignment_cache_limit = 64
 
     def _file_stamp(path) -> tuple:
-        """(path, mtime in ns, size) - or (path, None, None) when unreadable."""
+        """(path, mtime in ns, size, file id) - or (path, None, None, None).
+
+        The file id changes when a file is replaced (an atomic save writes
+        a new file and renames it over the old), so a replacement is seen
+        even within one mtime tick.
+        """
         try:
             info = Path(path).stat()
         except OSError:
-            return (str(path), None, None)
-        return (str(path), info.st_mtime_ns, info.st_size)
+            return (str(path), None, None, None)
+        return (str(path), info.st_mtime_ns, info.st_size, info.st_ino)
 
     def _alignment_key(purpose: str, record, videos: list[Path], exe: str) -> tuple:
         """Everything an alignment answer depends on, as a hashable key.
@@ -2504,17 +2860,19 @@ def create_api_blueprint(
             shots = ("files", tuple(_file_stamp(name) for name in source_names(record)))
         return (purpose, exe, shots, tuple(_file_stamp(video) for video in videos))
 
-    def _cached_alignment(purpose: str, record, videos: list[Path], compute) -> str | None:
+    def _cached_alignment(purpose: str, record, videos: list[Path], compute):
         """An alignment answer, computed once per unchanged inputs.
 
         Args:
             purpose: See `_alignment_key`.
             record: The staged match record.
             videos: Its videos, in part order.
-            compute: `compute(exe) -> reason or None`, run on a miss.
+            compute: `compute(exe) -> answer`, run on a miss. The games step
+                answers with a reason or None; the points check with
+                `(reason, rallies_only)`.
 
         Returns:
-            Why the footage cannot be used, or None when it lines up.
+            Whatever `compute` answered for these inputs.
 
         Raises:
             footage.FootageError: When no ffmpeg is found (not cached: one
@@ -2532,47 +2890,84 @@ def create_api_blueprint(
             alignment_cache[key] = reason
         return reason
 
-    def _footage_status(record, json_path: Path) -> dict:
+    def _estimate(status: dict, remaining: int, config) -> dict:
+        """The cost and time of checking `remaining` points under `config`.
+
+        Args:
+            status: The status so far (for its backend).
+            remaining: Points the run would check.
+            config: The run's footage settings.
+
+        Returns:
+            `{"estimate_usd", "list_price_usd", "estimate_minutes"}`.
+        """
+        list_price = footage.estimate_cost(remaining, config).usd
+        # A rallies-only check makes two calls a point (find, then judge).
+        calls = 2 if config.source == "condensed_rallies" else 1
+        if status["backend"] == "claude-code":
+            # Drawn from the signed-in subscription: no per-token bill, and
+            # measured at about two minutes a reading.
+            return {
+                "estimate_usd": 0.0,
+                "list_price_usd": list_price,
+                "estimate_minutes": round(remaining * calls * _CLI_MINUTES_PER_POINT),
+            }
+        return {
+            "estimate_usd": list_price,
+            "list_price_usd": list_price,
+            "estimate_minutes": round(remaining * calls * _API_MINUTES_PER_POINT, 1),
+        }
+
+    def _footage_readiness(record, json_path: Path) -> tuple[dict, list[tuple] | None]:
         """Describes whether this match can be checked against footage.
 
         Everything here is read-only and cheap (a duration probe per file),
         so the review UI can show the true state - including *why* it can't
         run - before anyone spends anything.
 
+        When the video is too short to hold the export's shot times - the
+        rallies-only (condensed) export - the full-length check is refused
+        as before, and `condensed` offers the other path: finding each
+        rally by its shots first, never seeking by the sheet's times. That
+        is offered, never chosen: the reviewer starts it by name.
+
         Args:
             record: The staged match record.
             json_path: Its pending JSON path.
 
         Returns:
-            A dict for the review UI.
+            (the status for the review UI, the stamps of every file besides
+            the staged JSON that it was worked out from - or None when it
+            must not be cached: no video yet, or no ffmpeg).
         """
-        eligible = sum(
-            1
-            for set_record in record.sets
-            for point in set_record.points
+        set_aside = games_review.not_played_points(record)
+        points = [point for set_record in record.sets for point in set_record.points]
+        flagged = [
+            point
+            for point in points
             if point.needs_review
             and point.source_point_number is not None
-            and point.source_point_number not in games_review.not_played_points(record)
-        )
+            and point.source_point_number not in set_aside
+        ]
+        eligible = len(flagged)
+        # Of the flagged points, those a full-length check would not read
+        # again (a point footage cleared is not flagged, so in neither
+        # count); a rallies-only search also skips one it could not find.
         already = sum(
+            1 for point in flagged if not footage.awaits_check(point.footage_check, "full")
+        )
+        already_condensed = sum(
             1
-            for set_record in record.sets
-            for point in set_record.points
-            if point.footage_check is not None
+            for point in flagged
+            if not footage.awaits_check(point.footage_check, "condensed_rallies")
         )
         # The denominator the review UI banner shows alongside every other
         # number. Counted off the record so the caller never has to re-derive
         # it and risk disagreeing with what the pipeline reports.
-        points_played = sum(
-            1
-            for set_record in record.sets
-            for point in set_record.points
-            if point.source_point_number is not None
-        )
+        points_played = sum(1 for point in points if point.source_point_number is not None)
         not_in_footage = sum(
             1
-            for set_record in record.sets
-            for point in set_record.points
+            for point in points
             if point.footage_check is not None
             and point.footage_check.get("verdict") == "not_in_footage"
         )
@@ -2593,13 +2988,25 @@ def create_api_blueprint(
             "estimate_minutes": None,
             "backend": _backend_or_none(),
             "model": footage.FootageConfig().model,
+            # Set only when the video is a rallies-only one: the other path,
+            # offered for the reviewer to start by name.
+            "condensed": None,
         }
         videos, reason = _match_videos(record)
         if reason:
             status["reason"] = reason
-            return status
+            return status, None
+        # Stamped before anything is read, so a change made while this runs
+        # is seen by the next poll rather than hidden under this answer.
+        stamps = [_file_stamp(video) for video in videos]
+        stamps.append(_file_stamp(webapp_config.media_dir / _media_folder(record)))
+        if not (record.tracking and record.tracking.get("shots") is not None):
+            if record.source_archive:
+                stamps.append(_file_stamp(record.source_archive))
+            else:
+                stamps.extend(_file_stamp(name) for name in source_names(record))
 
-        def points_alignment(exe: str) -> str | None:
+        def points_alignment(exe: str) -> tuple[str | None, bool]:
             try:
                 durations = [footage.probe_duration(video, exe) for video in videos]
                 shots_by_point = pipeline.shots_by_point(record) or {}
@@ -2615,45 +3022,120 @@ def create_api_blueprint(
                     return (
                         "This export has no per-shot video timestamps, so points can't be "
                         "located in the footage."
-                    )
+                    ), False
                 footage.check_alignment(latest, durations)
-            except footage.FootageError as exc:  # FootageAlignmentError included
-                return str(exc)
-            return None
+            except footage.FootageAlignmentError as exc:
+                # Every part has its video, which is only too short for the
+                # sheet's times: a rallies-only video, which can still be
+                # searched rally by rally.
+                return str(exc), all(part < len(durations) for part in latest)
+            except footage.FootageError as exc:
+                return str(exc), False
+            return None, False
 
         try:
-            reason = _cached_alignment("points", record, videos, points_alignment)
+            reason, rallies_only = _cached_alignment("points", record, videos, points_alignment)
         except footage.FootageError as exc:
-            reason = str(exc)
+            status["reason"] = str(exc)
+            return status, None  # no ffmpeg: may be installed meanwhile
+        remaining = max(0, eligible - already)
         if reason is not None:
             status["reason"] = reason
-            return status
+            # A tracked match's times are the video's own: a refusal there
+            # is never a rallies-only cut, so nothing else is offered.
+            if rallies_only and not record.tracking:
+                # The full-length path is refused, so the counts shown are
+                # the rallies-only search's.
+                status["already_checked"] = already_condensed
+                left = max(0, eligible - already_condensed)
+                status["condensed"] = {
+                    "available": left > 0,
+                    **_estimate(
+                        status, left, footage.FootageConfig(source="condensed_rallies")
+                    ),
+                }
+            return status, stamps
 
-        remaining = max(0, eligible - already)
         status["available"] = remaining > 0
-        list_price = footage.estimate_cost(remaining, footage.FootageConfig()).usd
-        status["list_price_usd"] = list_price
-        if status["backend"] == "claude-code":
-            # Drawn from the signed-in subscription: no per-token bill, and
-            # measured at about two minutes a reading.
-            status["estimate_usd"] = 0.0
-            status["estimate_minutes"] = round(remaining * _CLI_MINUTES_PER_POINT)
-        else:
-            status["estimate_usd"] = list_price
-            status["estimate_minutes"] = round(remaining * _API_MINUTES_PER_POINT, 1)
+        status.update(_estimate(status, remaining, footage.FootageConfig()))
         if remaining == 0:
             status["reason"] = "Every eligible point has already been checked against footage."
-        return status
+        return status, stamps
+
+    def _footage_status(record, json_path: Path) -> dict:
+        """The footage status for a staged match, uncached.
+
+        Args:
+            record: The staged match record.
+            json_path: Its pending JSON path.
+
+        Returns:
+            A dict for the review UI (see `_footage_readiness`).
+        """
+        return _footage_readiness(record, json_path)[0]
+
+    # The footage status per staged file. The review modal polls it every
+    # 2 s while a check runs; a poll whose staged JSON, videos, media folder
+    # and exports are all unchanged reads none of them - not even the JSON -
+    # and only the job's progress is fresh. Any review write rewrites the
+    # JSON (an atomic replace: new mtime and file id), so it is never
+    # served stale. Process-local and small, like the alignment cache.
+    status_cache: dict[str, tuple] = {}
+    status_guard = threading.Lock()
+    status_cache_limit = 32
+
+    def _cached_footage_status(json_path: Path, backend: str | None) -> dict | None:
+        """The cached status for a staged file, if nothing it rests on changed.
+
+        Args:
+            json_path: The staged JSON.
+            backend: The footage backend now in force (its estimates differ).
+
+        Returns:
+            A copy of the cached status, or None on a miss.
+        """
+        with status_guard:
+            entry = status_cache.get(str(json_path))
+        if entry is None:
+            return None
+        cached_backend, stamps, status = entry
+        if cached_backend != backend:
+            return None
+        if any(_file_stamp(stamp[0]) != stamp for stamp in stamps):
+            return None
+        return copy.deepcopy(status)
+
+    def _remember_footage_status(
+        json_path: Path, backend: str | None, stamps: list[tuple], status: dict
+    ) -> None:
+        """Caches a computed status under the stamps it was worked out from.
+
+        Args:
+            json_path: The staged JSON.
+            backend: The footage backend it was estimated for.
+            stamps: `_file_stamp`s of the JSON and every other input.
+            status: The status, without its job.
+        """
+        with status_guard:
+            if len(status_cache) >= status_cache_limit:
+                status_cache.clear()
+            status_cache[str(json_path)] = (backend, stamps, copy.deepcopy(status))
 
     @api.get("/pending/<path:json_filename>/footage")
     def footage_status(json_filename: str):
         json_path = _resolve_pending_path(json_filename)
         if json_path is None:
             return jsonify({"error": "Pending match not found."}), 404
-        record, failure = _load(json_path)
-        if failure:
-            return failure
-        status = _footage_status(record, json_path)
+        backend = _backend_or_none()
+        status = _cached_footage_status(json_path, backend)
+        if status is None:
+            json_stamp = _file_stamp(json_path)
+            record, failure = _load(json_path)
+            if failure:
+                return failure
+            status, stamps = _footage_readiness(record, json_path)
+            if stamps is not None:
+                _remember_footage_status(json_path, backend, [json_stamp, *stamps], status)
         status["job"] = _footage_jobs.snapshot(json_path.name)
         return jsonify(status)
 
@@ -2665,6 +3147,10 @@ def create_api_blueprint(
         record, failure = _load(json_path)
         if failure:
             return failure
+        try:
+            ensure_open(record)
+        except ReviewClosedError as exc:
+            return jsonify({"error": str(exc)}), 409
         videos, reason = _match_videos(record)
         if reason:
             return jsonify({"error": reason}), 400
@@ -2678,6 +3164,20 @@ def create_api_blueprint(
             config = footage.FootageConfig(**_footage_overrides(body))
         except ValueError as exc:
             return jsonify({"error": str(exc)}), 400
+        if config.source == "condensed_rallies" and _footage_status(record, json_path)[
+            "condensed"
+        ] is None:
+            # Searching rally by rally only makes sense in a rallies-only
+            # video. A full recording is checked by its times; anything
+            # else (no ffmpeg, no timestamps, a tracked match) says why
+            # through the status, not by running the wrong check.
+            return jsonify(
+                {
+                    "error": "This video is not a rallies-only cut of the recording, so it "
+                    "is not searched rally by rally. Start the check without choosing "
+                    "the rallies-only path."
+                }
+            ), 400
         # The signed-in Claude Code subscription by default, so no API
         # credit is spent; RALLY_AI_FOOTAGE_BACKEND=api opts back into the
         # per-token API path.
@@ -2712,8 +3212,18 @@ def create_api_blueprint(
         if json_path is None:
             return jsonify({"error": "Pending match not found."}), 404
 
-        client = get_anthropic_client()
-        pipeline.suggest(client, json_path)
+        record, failure = _load(json_path)
+        if failure:
+            return failure
+        try:
+            # Refused before a client is built: a closed review spends nothing.
+            ensure_open(record)
+            pipeline.suggest(get_anthropic_client(), json_path)
+        except ReviewClosedError as exc:
+            return jsonify({"error": str(exc)}), 409
+        except RuntimeError as exc:
+            # scripts.client: no ANTHROPIC_API_KEY. Said, not a 500.
+            return jsonify({"error": str(exc)}), 503
         return pending_detail(json_filename)
 
     @api.post("/pending/<path:json_filename>/confirm-point")
@@ -2725,6 +3235,10 @@ def create_api_blueprint(
         body = request.get_json(force=True, silent=True)
         if not isinstance(body, dict):
             return jsonify({"error": "The request body must be a JSON object."}), 400
+        # An unreadable file is the file's fault, not the request's.
+        _, failure = _load(json_path)
+        if failure:
+            return failure
         try:
             point_end_type = body.get("point_end_type")
             if not isinstance(point_end_type, str):
@@ -2738,8 +3252,10 @@ def create_api_blueprint(
                 point_won=_strict_bool(body, "point_won"),
                 net_approach=_strict_bool(body, "net_approach"),
             )
+        except ReviewClosedError as exc:
+            return jsonify({"error": str(exc)}), 409
         except ValueError as exc:
-            # ConfirmationError, a bad field, or an unreadable staged file.
+            # ConfirmationError or a bad field (the file was readable above).
             return jsonify({"error": str(exc)}), 400
 
         return jsonify(
@@ -2830,10 +3346,15 @@ def create_api_blueprint(
         body = request.get_json(force=True, silent=True)
         if not isinstance(body, dict):
             return jsonify({"error": "The request body must be a JSON object."}), 400
+        _, failure = _load(json_path)
+        if failure:
+            return failure
         try:
             record = pipeline.decide_games(json_path, body)
+        except ReviewClosedError as exc:
+            return jsonify({"error": str(exc)}), 409
         except ValueError as exc:
-            # GamesReviewError, or an unreadable staged file.
+            # GamesReviewError (the file was readable above).
             return jsonify({"error": str(exc)}), 400
         return jsonify(_games_response(record))
 
@@ -2928,6 +3449,8 @@ def create_api_blueprint(
 
     # Raw data export and highlight reels (webapp/output_routes.py).
     register_output_routes(api, pipeline, import_config, webapp_config, _resolve_pending_path)
+    register_match_review_routes(api, webapp_config, _resolve_pending_path)
+    register_practice_note_routes(api, _connection)
     return api
 
 

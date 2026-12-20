@@ -157,8 +157,3 @@ export function PointTrackingPanel({ tracking }: { tracking: PointTracking }) {
     </div>
   )
 }
-
-/** The trace for one of the point's own shots, by shot number. */
-export function traceFor(tracking: PointTracking | null, shotNumber: number) {
-  return tracking?.shots.find((s) => s.part === 'point' && s.shot_number === shotNumber)
-}

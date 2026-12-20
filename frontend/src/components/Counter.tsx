@@ -29,18 +29,16 @@ export default function Counter({
   const ref = useRef<HTMLSpanElement>(null)
   const inView = useInView(ref, { once: true })
   const reduced = useReducedMotion()
-  const [shown, setShown] = useState(reduced ? value : 0)
+  const [counted, setCounted] = useState(reduced ? value : 0)
+  // Under reduced motion the figure is simply the value, never counted.
+  const shown = reduced ? value : counted
 
   useEffect(() => {
-    if (reduced) {
-      setShown(value)
-      return
-    }
-    if (!inView) return
+    if (reduced || !inView) return
     const controls = animate(0, value, {
       duration,
       ease: [0.16, 1, 0.3, 1],
-      onUpdate: (v) => setShown(v),
+      onUpdate: (v) => setCounted(v),
     })
     return () => controls.stop()
   }, [inView, value, duration, reduced])

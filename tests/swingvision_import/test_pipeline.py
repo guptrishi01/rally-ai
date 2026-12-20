@@ -162,7 +162,11 @@ def test_ingest_populates_import_notes_with_quality_check_and_gap_findings(
     record = load_pending(json_path)
 
     notes = " | ".join(record.import_notes)
-    assert "had no shot data" in notes  # point 2 is a gap
+    gap_note = next(n for n in record.import_notes if "no shots" in n)  # point 2 is empty
+    # States what the sheet shows and that the cause is not recorded -
+    # never a guessed cause.
+    assert "cause is not recorded" in gap_note
+    assert "likely" not in gap_note and "recording gap" not in gap_note
     assert "reversed" in notes  # serve-order mismatch
     assert "Someone Else" in notes  # identity mismatch
     # Reconstructed games vs the Sets-sheet summary (the Games & sets step).
@@ -1832,6 +1836,44 @@ def test_two_medium_readings_that_match_the_sheet_clear_the_flag(
             assert point.footage_check["second_reading"]["reasoning"] == "stills only"
 
 
+def test_both_readings_are_stored_with_their_winner_and_evidence(
+    timed_xlsx, import_config, tmp_path, monkeypatch
+):
+    """The review modal shows each reading side by side: what it said about
+    the winner in its own words ("unclear" is not a loss) and which images
+    it was given."""
+    pipeline = SwingVisionImportPipeline(import_config)
+    json_path = _stage_timed(pipeline, timed_xlsx)
+    script = [{"confidence": "medium"}, {"confidence": "medium", "winner": "unclear"}]
+
+    _two_readings(pipeline, json_path, tmp_path, monkeypatch, script)
+
+    for set_record in load_pending(json_path).sets:
+        for point in set_record.points:
+            check = point.footage_check
+            assert check["evidence"] == "stills_and_ball_path"
+            assert check["winner"] in ("tracked", "opponent")
+            assert check["second_reading"]["evidence"] == "stills"
+            assert check["second_reading"]["winner"] == "unclear"
+            # Unclear is not a loss: no winner is stored for it.
+            assert check["second_reading"]["point_won"] is None
+
+
+def test_a_single_reading_records_no_evidence_label(
+    timed_xlsx, import_config, tmp_path, monkeypatch
+):
+    pipeline = SwingVisionImportPipeline(import_config)
+    json_path = _stage_timed(pipeline, timed_xlsx)
+
+    _two_readings(pipeline, json_path, tmp_path, monkeypatch, [{"confidence": "high"}])
+
+    for set_record in load_pending(json_path).sets:
+        for point in set_record.points:
+            assert "second_reading" not in point.footage_check
+            assert "evidence" not in point.footage_check
+            assert point.footage_check["winner"] in ("tracked", "opponent")
+
+
 def test_the_second_reading_is_judged_without_the_ball_path(
     timed_xlsx, import_config, tmp_path, monkeypatch
 ):
@@ -2161,3 +2203,155 @@ def test_suggest_skips_a_point_marked_as_not_played(synthetic_non_pro_xlsx, impo
     pipeline.suggest(client, json_path)
 
     assert len(client.messages.calls) == len(flagged) - 1
+
+
+def _mark_not_in_footage(json_path):
+    record = load_pending(json_path)
+    for set_record in record.sets:
+        for point in set_record.points:
+            SwingVisionImportPipeline._apply_not_in_footage(point, "not in the rallies-only cut")
+    save_pending(record, json_path.parent)
+
+
+def test_a_point_not_in_the_rallies_only_video_is_checked_against_the_full_recording(
+    timed_xlsx, import_config, tmp_path, monkeypatch
+):
+    """not_in_footage is a fact about that video, not about the point (critic S1)."""
+    pipeline = SwingVisionImportPipeline(import_config)
+    json_path = _stage_timed(pipeline, timed_xlsx)
+    _mark_not_in_footage(json_path)
+    monkeypatch.setattr(footage, "ffmpeg_exe", lambda: "ffmpeg")
+    monkeypatch.setattr(footage, "probe_duration", lambda *a, **k: 10_000.0)
+    client = _StubFootageClient([{"confidence": "low"}] * 5)
+
+    summary = pipeline.verify_footage(
+        client, json_path, [tmp_path / "video.mp4"], frame_source=_no_frames
+    )
+
+    assert summary.checked == 2 and client.calls >= 2
+    verdicts = {
+        p.footage_check["verdict"] for s in load_pending(json_path).sets for p in s.points
+    }
+    assert "not_in_footage" not in verdicts
+
+
+def test_a_rallies_only_run_does_not_search_again_for_a_point_it_could_not_find(
+    timed_xlsx, import_config, tmp_path, monkeypatch
+):
+    pipeline = SwingVisionImportPipeline(import_config)
+    json_path = _stage_timed(pipeline, timed_xlsx)
+    _mark_not_in_footage(json_path)
+    monkeypatch.setattr(footage, "ffmpeg_exe", lambda: "ffmpeg")
+    monkeypatch.setattr(footage, "probe_duration", lambda *a, **k: 5.0)
+    client = _StubFootageClient([])
+
+    summary = pipeline.verify_footage(
+        client,
+        json_path,
+        [tmp_path / "video.mp4"],
+        footage_config=footage.FootageConfig(source="condensed_rallies"),
+        frame_source=_no_frames,
+    )
+
+    assert summary.checked == 0 and client.calls == 0
+
+
+def test_an_unclear_reading_stores_no_winner_not_a_loss(
+    timed_xlsx, import_config, tmp_path, monkeypatch
+):
+    pipeline = SwingVisionImportPipeline(import_config)
+    json_path = _stage_timed(pipeline, timed_xlsx)
+    monkeypatch.setattr(footage, "ffmpeg_exe", lambda: "ffmpeg")
+    monkeypatch.setattr(footage, "probe_duration", lambda *a, **k: 10_000.0)
+
+    pipeline.verify_footage(
+        _StubFootageClient([{"winner": "unclear", "point_end_type": "unclear"}] * 5),
+        json_path,
+        [tmp_path / "video.mp4"],
+        frame_source=_no_frames,
+    )
+
+    for set_record in load_pending(json_path).sets:
+        for point in set_record.points:
+            assert point.footage_check["winner"] == "unclear"
+            assert point.footage_check["point_won"] is None
+
+
+def test_not_in_footage_stores_no_winner_from_the_sheet():
+    from swingvision_import.records import PointRecord
+
+    point = PointRecord(1, 1, True, True, "winner")
+    SwingVisionImportPipeline._apply_not_in_footage(point, "absent")
+
+    assert point.footage_check["point_won"] is None
+
+
+def test_ingest_notes_a_result_the_sets_sheet_contradicts(synthetic_non_pro_xlsx, import_config):
+    pipeline = SwingVisionImportPipeline(import_config)
+    json_path = pipeline.ingest(
+        synthetic_non_pro_xlsx, date="2026-08-06", opponent="Alex", result="L"
+    )
+    notes = load_pending(json_path).import_notes
+    assert any("entered as L" in note and "6-4" in note for note in notes)
+
+
+def _loaded_copy(pipeline, json_path):
+    record = load_pending(json_path)
+    record.loaded_match_id = 7
+    save_pending(record, json_path.parent)
+    return json_path.read_bytes()
+
+
+def test_every_review_write_is_refused_once_the_match_is_loaded(synthetic_xlsx, import_config):
+    """SQL holds a loaded match; the staged file must not drift from it."""
+    from swingvision_import.review import ReviewClosedError
+
+    pipeline = SwingVisionImportPipeline(import_config)
+    json_path = pipeline.ingest(synthetic_xlsx, date="2026-08-06", opponent="Alex", result="W")
+    before = _loaded_copy(pipeline, json_path)
+    point = load_pending(json_path).sets[0].points[0]
+
+    with pytest.raises(ReviewClosedError, match="already loaded"):
+        pipeline.confirm_point(
+            json_path,
+            set_number=1,
+            game_number=point.game_number,
+            point_number=point.point_number,
+            point_end_type="unforced_error",
+            point_won=False,
+            net_approach=False,
+        )
+    with pytest.raises(ReviewClosedError):
+        pipeline.decide_games(json_path, {"action": "undo", "decision": 1})
+    with pytest.raises(ReviewClosedError):
+        pipeline.apply_resolutions(json_path)
+    with pytest.raises(ReviewClosedError):
+        pipeline.correct_shots(json_path, 1, [], by="human")
+    with pytest.raises(ReviewClosedError):
+        pipeline._merge_points(json_path, {(1, 1, 1): lambda p: None})
+    assert json_path.read_bytes() == before
+
+
+def test_no_paid_run_starts_on_a_loaded_match(synthetic_non_pro_xlsx, import_config):
+    """suggest, resolve and the footage check refuse before any call is made."""
+    from swingvision_import.review import ReviewClosedError
+
+    class Untouchable:
+        def __getattr__(self, name):
+            raise AssertionError(f"the client was used ({name})")
+
+    pipeline = SwingVisionImportPipeline(import_config)
+    json_path = pipeline.ingest(
+        synthetic_non_pro_xlsx, date="2026-08-06", opponent="Alex", result="W"
+    )
+    record = load_pending(json_path)
+    record.loaded_match_id = 4
+    record.sets[0].points[0].review_answer = "a clean winner"
+    save_pending(record, json_path.parent)
+
+    with pytest.raises(ReviewClosedError):
+        pipeline.suggest(Untouchable(), json_path)
+    with pytest.raises(ReviewClosedError):
+        pipeline.resolve(Untouchable(), json_path)
+    with pytest.raises(ReviewClosedError):
+        pipeline.verify_footage(Untouchable(), json_path, [])

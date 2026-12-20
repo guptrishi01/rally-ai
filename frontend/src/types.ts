@@ -136,6 +136,10 @@ export interface StagedMatch {
   confirmed_by_footage: number
   /** "tracker" when staged from video by the independent tracker. */
   source: 'export' | 'tracker'
+  /** Already in the database (staged before loaded_match_id existed). */
+  loaded?: boolean
+  /** Why a loaded file cannot be reviewed or loaded again. */
+  note?: string
 }
 
 export interface FlaggedPointShot {
@@ -326,10 +330,29 @@ export interface FootageCheck {
   verdict: 'agrees' | 'disagrees' | 'inconclusive' | 'not_in_footage'
   point_end_type: string
   point_won: boolean | null
+  /** The reading's own word for the winner; absent on older records. */
+  winner?: 'tracked' | 'opponent' | 'unclear'
   confidence: string
   reasoning: string
   at_net: string
   server_seen: string
+  /** What the first reading saw; set only when a second reading exists. */
+  evidence?: FootageEvidence
+  /** A second reading of the same point from the stills alone, taken when
+   *  the first was medium confidence. Absent on older records. */
+  second_reading?: FootageReading
+}
+
+export type FootageEvidence = 'stills_and_ball_path' | 'stills'
+
+/** One more reading of a point, from different images of the same video. */
+export interface FootageReading {
+  point_end_type: string
+  point_won: boolean | null
+  winner?: 'tracked' | 'opponent' | 'unclear'
+  confidence: string
+  reasoning: string
+  evidence?: FootageEvidence
 }
 
 /** What a footage run did. Every coverage figure here must be shown with
@@ -383,6 +406,15 @@ export interface FootageStatus {
   backend: 'api' | 'claude-code' | null
   model: string
   job: FootageJob | null
+  /** Offered only when the video is a rallies-only cut (too short for the
+   *  sheet's times): rallies are found by their shots first, never by
+   *  seeking the sheet's times. Null otherwise; absent from older servers. */
+  condensed?: {
+    available: boolean
+    estimate_usd: number | null
+    list_price_usd: number | null
+    estimate_minutes: number | null
+  } | null
 }
 
 export interface FlaggedPoint {
@@ -494,6 +526,10 @@ export interface GamesSet {
   set_number: number
   target: [number, number] | null
   counted: [number, number]
+  /** Games with a known winner; `counted` adds up only these. */
+  known_games: number
+  /** Points whose winner is still a guess (flagged or none). */
+  unreviewed_points: number
   tally: [number, number]
   accepted: 'score' | 'counted' | null
   games: {
@@ -638,9 +674,18 @@ export interface TrackingJob {
   /** 0 for a job prepared from the phone and not yet started. */
   launches: number
   /** 'ready': sent from the phone, waiting for Start on the laptop. */
-  state: 'ready' | 'running' | 'staged' | 'failed' | 'interrupted'
+  /** 'staged_elsewhere': finished, but staged under the name in `staged_as`. */
+  state: 'ready' | 'running' | 'staged' | 'staged_elsewhere' | 'failed' | 'interrupted'
+  /** The file the tracker actually staged the match as, when not `json_filename`. */
+  staged_as?: string | null
   alive: boolean
   error: string | null
+  /** Whether Resume would take this job: stopped, and the tracker's log does
+   *  not say another run cannot help. */
+  resumable: boolean
+  /** The tracker's own line saying why another run cannot help and what to
+   *  do instead (no court found, a model file missing), else null. */
+  resume_advice: string | null
   progress: TrackingProgress | null
   /** The database id once the staged match has been finalized, else null. */
   loaded_match_id: number | null
@@ -680,6 +725,8 @@ export interface JournalFeedback {
   model: string
   journal_text: string
   feedback: string
+  /** Saved before Rally AI recorded which stats a reflection read. */
+  made_from_earlier_stats?: boolean
 }
 
 export const POINT_END_TYPES = [
@@ -1056,4 +1103,36 @@ export interface PointReplay {
     landings_unknown: number
     statement: string
   }
+}
+
+/** One game a match's stats can be narrowed to (`GET /api/matches/<id>/scopes`). */
+export interface GameScope {
+  game_number: number
+  is_tiebreak: boolean
+  is_serving: boolean
+  points: number
+}
+
+/** One set of a match, with its games. */
+export interface SetScope {
+  set_id: number
+  set_number: number
+  games_won: number
+  games_lost: number
+  games: GameScope[]
+}
+
+/** A match's stats at match, set or game scope (`GET /api/matches/<id>?set=&game=`). */
+export interface ScopedMatchStats extends MatchStats {
+  scope: { set_number: number | null; game_number: number | null }
+}
+
+/** A note on a hitting session that was not recorded: no match, no stats. */
+export interface PracticeNote {
+  practice_note_id: number
+  date: string
+  notes: string
+  duration_minutes: number | null
+  created_at: string | null
+  updated_at: string | null
 }

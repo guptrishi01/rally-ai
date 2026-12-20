@@ -302,6 +302,39 @@ def test_a_finished_run_is_staged_and_listed_for_review(client, launcher, import
     assert status["loaded_match_id"] is None
 
 
+def test_polling_the_job_list_does_not_re_read_an_unchanged_staged_match(
+    client, launcher, import_config, webapp_config, monkeypatch
+):
+    """A staged whole match is ~10-15 MB of JSON and Overview polls the job list
+    every 5-15 s, for every staged job kept; each poll parsed it twice (the
+    loaded id and the journal carry). Unchanged, it is read once."""
+    assert _start(client, pros="Served well").status_code == 202
+    launcher.processes[0].returncode = 0
+    video = webapp_config.media_dir / "2026-08-21_Alex" / "Match_Day.MP4"
+    save_pending(_tracked_record(str(video)), import_config.pending_dir)
+    first = client.get("/api/tracking").get_json()
+    assert first[0]["state"] == "staged"
+    # The first look carries the journal into the staged file (a write); the
+    # next one reads the file as it now is. From then on nothing changes.
+    assert client.get("/api/tracking").get_json() == first
+    assert json.loads((import_config.pending_dir / STAGED).read_text("utf-8"))["pros"]
+    reads = []
+    real = Path.read_text
+
+    def counting(self, *args, **kwargs):
+        if self.name == STAGED:
+            reads.append(self.name)
+        return real(self, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "read_text", counting)
+    assert client.get("/api/tracking").get_json() == first
+    assert reads == []
+    record = json.loads(real(import_config.pending_dir / STAGED, encoding="utf-8"))
+    record["loaded_match_id"] = 3
+    (import_config.pending_dir / STAGED).write_text(json.dumps(record), encoding="utf-8")
+    assert client.get("/api/tracking").get_json()[0]["loaded_match_id"] == 3
+
+
 def test_a_staged_job_says_when_its_match_is_already_loaded(client, launcher, import_config,
                                                             webapp_config):
     _start(client)
@@ -323,12 +356,13 @@ def test_a_failed_run_reports_its_error_and_resumes_with_the_same_arguments(
     _start(client)
     log = import_config.pending_dir / "tracking_work" / "2026-08-21_Alex.log"
     with open(log, "a", encoding="utf-8") as handle:
-        handle.write("[calibrating] Calibrating the court.\n")
-        handle.write("error: Court calibration abstained at 1.0s: no lines.\n")
+        handle.write("[tracking] chunk 3 of 9\n")
+        handle.write("error: [Errno 28] No space left on device\n")
     launcher.processes[0].returncode = 2
     status = client.get(f"/api/tracking/{STAGED}").get_json()
     assert status["state"] == "failed"
-    assert status["error"].startswith("error: Court calibration abstained")
+    assert status["error"].startswith("error: [Errno 28] No space left")
+    assert status["resumable"] is True
 
     resumed = client.post(f"/api/tracking/{STAGED}/resume")
     assert resumed.status_code == 202
@@ -355,6 +389,50 @@ def test_a_traceback_names_the_exception(client, launcher, import_config):
         handle.write("Traceback (most recent call last):\n  File x\nMemoryError: out\n")
     launcher.processes[0].returncode = 1
     assert client.get(f"/api/tracking/{STAGED}").get_json()["error"] == "MemoryError: out"
+
+
+@pytest.mark.parametrize("restarted", [False, True])
+def test_a_run_that_staged_under_another_name_is_finished_and_points_there(
+    client, launcher, import_config, webapp_config, restarted
+):
+    """The tracker allocates its staged name when it stages. A finished run that
+    staged under another name is finished: its own state names the file, it is
+    not 'failed' (which offers Resume - a re-stage of hours of checkpoints into
+    yet another copy), resume refuses it, and the journal typed with the video
+    reaches the file it actually staged as. (Critic T20.)"""
+    assert _start(client, pros="Served well").status_code == 202
+    log = import_config.pending_dir / "tracking_work" / "2026-08-21_Alex.log"
+    elsewhere = import_config.pending_dir / "2026-08-21_Alex_2.json"
+    video = webapp_config.media_dir / "2026-08-21_Alex" / "Match_Day.MP4"
+    record = _tracked_record(str(video))
+    record.pending_name = elsewhere.name
+    save_pending(record, import_config.pending_dir)
+    with open(log, "a", encoding="utf-8") as handle:
+        handle.write(f"[staged] Staged {elsewhere}.\nStaged: {elsewhere}\n")
+    launcher.processes[0].returncode = 0
+    reader = client
+    if restarted:
+        reader = create_app(import_config, webapp_config, tracking_launcher=launcher).test_client()
+    status = reader.get(f"/api/tracking/{STAGED}").get_json()
+    assert status["state"] == "staged_elsewhere"
+    assert status["staged_as"] == elsewhere.name
+    assert status["error"] is None
+    assert reader.post(f"/api/tracking/{STAGED}/resume").status_code == 409
+    assert len(launcher.launches) == 1
+    assert json.loads(elsewhere.read_text("utf-8"))["pros"] == "Served well"
+    assert not (import_config.pending_dir / STAGED).exists()
+
+
+def test_a_staged_as_line_for_a_file_that_is_gone_is_not_trusted(
+    client, launcher, import_config
+):
+    _start(client)
+    log = import_config.pending_dir / "tracking_work" / "2026-08-21_Alex.log"
+    with open(log, "a", encoding="utf-8") as handle:
+        handle.write(f"Staged: {import_config.pending_dir / '2026-08-21_Alex_2.json'}\n")
+    launcher.processes[0].returncode = 0
+    status = client.get(f"/api/tracking/{STAGED}").get_json()
+    assert status["state"] == "interrupted" and status["staged_as"] is None
 
 
 def test_after_a_server_restart_a_dead_run_waits_for_resume(
@@ -442,6 +520,33 @@ def test_the_subprocess_launcher_runs_the_cli_detached(tmp_path, monkeypatch):
     assert seen["options"]["stdin"] is subprocess.DEVNULL
     assert "creationflags" in seen["options"] or seen["options"].get("start_new_session")
     assert SubprocessLauncher().is_alive(os.getpid())
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows console flags")
+@pytest.mark.parametrize("which", ["match", "practice"])
+def test_a_launched_job_and_its_ffmpeg_children_open_no_console_window(
+    tmp_path, monkeypatch, which
+):
+    """Measured on a real web-launched run: a DETACHED_PROCESS tracker has no
+    console, so every ffmpeg it starts got a new, visible terminal window
+    (closing one kills the decode). CREATE_NO_WINDOW gives the job a hidden
+    console its children share; a new process group keeps the server's Ctrl+C
+    away from it, so it still outlives the server."""
+    from webapp.practice import ScriptLauncher
+
+    seen = {}
+
+    def fake_popen(command, **options):
+        seen["options"] = options
+        return FakeProcess(1)
+
+    monkeypatch.setattr(subprocess, "Popen", fake_popen)
+    launcher = SubprocessLauncher() if which == "match" else ScriptLauncher()
+    launcher.launch(["v.mp4"], tmp_path / "x.log")
+    flags = seen["options"]["creationflags"]
+    assert flags & subprocess.CREATE_NO_WINDOW
+    assert flags & subprocess.CREATE_NEW_PROCESS_GROUP
+    assert not flags & subprocess.DETACHED_PROCESS
 
 
 def test_the_tracker_runs_with_quiet_threads_unless_told_otherwise(tmp_path, monkeypatch):
@@ -864,3 +969,100 @@ def test_resume_and_dismiss_answer_only_the_laptop(client, launcher, phone_token
     assert client.get(f"/api/tracking/{STAGED}").status_code == 200
     # The laptop itself still can.
     assert client.post(f"/api/tracking/{STAGED}/resume").status_code == 202
+
+
+def test_finalizing_a_tracked_match_with_no_points_is_refused_plainly(client, import_config):
+    record = _tracked_record("Match_Day.MP4")
+    record.sets = []
+    save_pending(record, import_config.pending_dir)
+    response = client.post(f"/api/pending/{STAGED}/finalize")
+    assert response.status_code == 409
+    assert "tracker read no points" in response.get_json()["error"]
+    assert not import_config.db_path.exists() or "loaded_match_id\": 1" not in (
+        import_config.pending_dir / STAGED
+    ).read_text("utf-8")
+
+
+# --- a failure Resume cannot fix ---------------------------------------------
+
+_NO_RESUME = (
+    "Tracking again will not help: the court was not found in this video, and another run "
+    "reads the same frames."
+)
+
+
+def _fail_without_resume(import_config, launcher):
+    log = import_config.pending_dir / "tracking_work" / "2026-08-21_Alex.log"
+    with open(log, "a", encoding="utf-8") as handle:
+        handle.write("[calibrating] Calibrating the court.\n")
+        handle.write(_NO_RESUME + "\n")
+        handle.write("error: Court calibration abstained at 1.0s: no lines.\n")
+    launcher.processes[0].returncode = 2
+
+
+@pytest.mark.parametrize("restarted", [False, True])
+def test_a_failure_resume_cannot_fix_says_so_and_is_not_resumed(
+    client, launcher, import_config, webapp_config, restarted
+):
+    """The tracker's own log says when running again changes nothing (no court
+    found, a model file missing). The job then carries that - it is read from
+    the log, so it holds after a server restart, when the exit code is gone -
+    and Resume is refused with what to do instead, starting nothing."""
+    _start(client)
+    _fail_without_resume(import_config, launcher)
+    reader = client
+    if restarted:
+        reader = create_app(import_config, webapp_config, tracking_launcher=launcher).test_client()
+    status = reader.get(f"/api/tracking/{STAGED}").get_json()
+    assert status["state"] == "failed"
+    assert status["error"].startswith("error: Court calibration abstained")
+    assert status["resumable"] is False
+    assert status["resume_advice"] == _NO_RESUME
+    refused = reader.post(f"/api/tracking/{STAGED}/resume")
+    assert refused.status_code == 409
+    assert _NO_RESUME in refused.get_json()["error"]
+    assert len(launcher.launches) == 1
+    # It can still be dismissed.
+    assert reader.delete(f"/api/tracking/{STAGED}").status_code == 200
+
+
+def test_only_a_stopped_job_the_log_does_not_rule_out_is_resumable(
+    client, launcher, import_config
+):
+    _start(client)
+    running = client.get(f"/api/tracking/{STAGED}").get_json()
+    assert running["state"] == "running"
+    assert running["resumable"] is False and running["resume_advice"] is None
+    launcher.processes[0].returncode = 1
+    failed = client.get(f"/api/tracking/{STAGED}").get_json()
+    assert failed["state"] == "failed"
+    assert failed["resumable"] is True and failed["resume_advice"] is None
+    launcher.processes[0].returncode = 0
+    interrupted = client.get(f"/api/tracking/{STAGED}").get_json()
+    assert interrupted["state"] == "interrupted"
+    assert interrupted["resumable"] is True and interrupted["resume_advice"] is None
+
+
+def test_an_earlier_launchs_verdict_is_not_held_against_the_current_one(
+    client, launcher, import_config
+):
+    """A job that failed that way under an older server (which still resumed
+    it) and then died with no message is interrupted, and resumable."""
+    _start(client)
+    _fail_without_resume(import_config, launcher)
+    log = import_config.pending_dir / "tracking_work" / "2026-08-21_Alex.log"
+    with open(log, "a", encoding="utf-8") as handle:
+        handle.write("=== rally-ai: tracking launch 2 ===\n[tracking] chunk 1 of 9\n")
+    launcher.processes[0].returncode = 0
+    status = client.get(f"/api/tracking/{STAGED}").get_json()
+    assert status["state"] == "interrupted"
+    assert status["resumable"] is True and status["resume_advice"] is None
+
+
+def test_the_job_store_and_the_tracker_agree_on_the_no_resume_line():
+    """Restated in webapp/tracking_jobs.py so reading a status never imports
+    the tracker; this holds the two together."""
+    from scripts import track_match
+
+    assert tracking_jobs.NO_RESUME_MARKER == track_match.NO_RESUME_MARKER
+    assert _NO_RESUME.startswith(tracking_jobs.NO_RESUME_MARKER)

@@ -7,7 +7,9 @@ force=True, the same pattern swingvision_import uses for its pending JSON.
 
 from __future__ import annotations
 
+import dataclasses
 import datetime as dt
+import hashlib
 import json
 import logging
 import sqlite3
@@ -15,7 +17,8 @@ from pathlib import Path
 
 from stats.models import MatchStats
 from stats.queries import match_stats
-from swingvision_import.review import find_pending_path, load_pending
+from swingvision_import.games_review import not_played_points
+from swingvision_import.review import load_pending, pending_path_for_match
 
 from .client import AnthropicClientLike
 from .config import AICoachConfig
@@ -44,14 +47,72 @@ def _lookup_shot_pattern_summary(
     Returns:
         The summary dict, or None if unavailable for any reason.
     """
-    path = find_pending_path(stats.date, stats.opponent, pending_dir)
+    path = pending_path_for_match(stats.match_id, stats.date, stats.opponent, pending_dir)
     if path is None:
         return None
     try:
-        return load_pending(path).shot_pattern_summary
+        record = load_pending(path)
     except (OSError, ValueError, TypeError) as exc:
         logger.info("Couldn't load shot_pattern_summary from %s: %s", path, exc)
         return None
+    if not_played_points(record):
+        # Computed at staging over every point; the review has since marked
+        # some as not played, so the figure no longer describes the match.
+        logger.info("shot_pattern_summary for %s left out: points were set aside", path)
+        return None
+    return record.shot_pattern_summary
+
+
+def stats_fingerprint(stats: MatchStats) -> str:
+    """A hash of the figures a coaching report is made from.
+
+    The journal (self-assessment) is left out, so editing it keeps the
+    cached report as before; the match's date, opponent, result and every
+    derived figure are in, so another match that later gets the same id
+    (a fresh database restarts them) never matches.
+
+    Args:
+        stats: The match's derived-stats bundle.
+
+    Returns:
+        A hex SHA-256 digest.
+    """
+    figures = dataclasses.asdict(stats)
+    figures.pop("self_assessment", None)
+    figures.pop("match_id", None)
+    text = json.dumps(figures, sort_keys=True, default=str)
+    return hashlib.sha256(text.encode("utf-8")).hexdigest()
+
+
+def cached_report(reports_dir: Path, stats: MatchStats) -> CoachingReport | None:
+    """The cached coaching report for a match, only if it was made from these stats.
+
+    Never calls the API. A missing or unreadable file, or one made from
+    other stats (another match that had the same id, or figures changed by
+    review since), is None. A report cached before fingerprints existed is
+    returned as it is; its `made_from_earlier_stats` says so, and callers
+    show it marked rather than regenerate it unasked.
+
+    Args:
+        reports_dir: Where reports are cached (`AICoachConfig.reports_dir`).
+        stats: The match's current derived stats.
+
+    Returns:
+        The report, or None.
+    """
+    path = reports_dir / f"{stats.match_id}.json"
+    if not path.exists():
+        return None
+    try:
+        report = CoachingReport.from_dict(json.loads(path.read_text(encoding="utf-8")))
+    except (OSError, ValueError, TypeError, KeyError):
+        return None
+    if report.stats_fingerprint is not None and report.stats_fingerprint != stats_fingerprint(
+        stats
+    ):
+        logger.info("Cached coaching report %s is not for this match's stats; ignored", path)
+        return None
+    return report
 
 
 class AICoachPipeline:
@@ -96,11 +157,12 @@ class AICoachPipeline:
             The match's CoachingReport, newly generated or loaded from disk.
         """
         report_path = self._report_path(match_id)
-        if report_path.exists() and not force:
-            logger.info("Coaching report for match_id=%d already exists; skipping", match_id)
-            return CoachingReport.from_dict(json.loads(report_path.read_text(encoding="utf-8")))
-
         stats = match_stats(connection, match_id)
+        if not force:
+            cached = cached_report(self.config.reports_dir, stats)
+            if cached is not None:
+                logger.info("Coaching report for match_id=%d already exists; skipping", match_id)
+                return cached
         shot_pattern_summary = _lookup_shot_pattern_summary(stats, self.config.pending_dir)
         context = build_context(stats, shot_pattern_summary)
         strategy, practice_ideas, fitness = generate_all(client, self.config, context)
@@ -112,6 +174,7 @@ class AICoachPipeline:
             strategy=strategy,
             practice_ideas=practice_ideas,
             fitness=fitness,
+            stats_fingerprint=stats_fingerprint(stats),
         )
 
         self.config.reports_dir.mkdir(parents=True, exist_ok=True)

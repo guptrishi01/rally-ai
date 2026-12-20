@@ -30,6 +30,7 @@ form hands it, and the pairing rule stays in one place.
 
 from __future__ import annotations
 
+import errno
 import hashlib
 import json
 import logging
@@ -75,6 +76,10 @@ _BLOCK = 1024 * 1024
 # staging never fills the disk to the last byte (the pending JSON, the
 # export archive and the operating system all need room too).
 DISK_MARGIN_BYTES = 1_000_000_000
+
+# An unstaged upload with no bytes for this long no longer has room kept
+# for it when another upload is admitted (check_free_space).
+RESERVE_QUIET_HOURS = 24
 _GB = 1_000_000_000
 
 
@@ -201,6 +206,37 @@ _CHOICE_FIELDS = {
     "guest_hand": (("right", "left"), "guest hand must be right or left."),
 }
 _RATING_FIELDS = ("energy_rating", "mental_rating")
+# The uploader's word that everyone filmed agreed to being recorded
+# (CLAUDE.md, Consent): the phone's tick, kept on the submission only.
+CONSENT_FIELD = "recording_consent"
+_CONSENT_YES = (True, "true", "yes", "on", "1")
+
+
+def consent_given(value: object) -> bool:
+    """Whether a submitted consent answer is a yes (the box was ticked)."""
+    return value in _CONSENT_YES
+
+
+def consent_refusal(metadata: dict) -> str | None:
+    """Why /complete must not keep this upload yet, or None when it may.
+
+    Args:
+        metadata: The submission's stored metadata.
+
+    Returns:
+        The sentence the phone shows (it says what to do next), or None.
+    """
+    if metadata.get(CONSENT_FIELD) is True:
+        return None
+    who = (
+        "that only you are in the video, or that anyone else filmed agreed to it"
+        if metadata.get("kind") == "practice"
+        else "that the other player agreed to being recorded"
+    )
+    return (
+        f"The laptop keeps a recording only with your word {who}. Tick the box "
+        "on the phone and press Confirm - nothing has to be sent again."
+    )
 _SET_NUMBERS = (1, 2, 3)
 _SERVERS = ("me", "opponent")
 _RESULTS = ("W", "L")
@@ -220,6 +256,32 @@ class SubmissionConflict(SubmissionError):
     Separate from SubmissionError so the API can answer 409 (the client's
     own state is out of step) rather than 400 (the request is nonsense).
     """
+
+
+def _still_coming(submission: Submission) -> bool:
+    """Whether another upload's outstanding bytes should be kept free for it.
+
+    Not when it is staged, failed (it needs someone to act, not room), or
+    has had no bytes for RESERVE_QUIET_HOURS: an abandoned upload must not
+    hold its reservation for ever. If such a phone comes back and the disk
+    is full by then, that chunk is refused in words (write_chunk).
+    """
+    if submission.state in (STATE_STAGED, STATE_FAILED):
+        return False
+    try:
+        changed = datetime.fromisoformat(submission.updated_at)
+    except (TypeError, ValueError):
+        return True
+    if changed.tzinfo is None:
+        changed = changed.replace(tzinfo=timezone.utc)
+    quiet = datetime.now(timezone.utc) - changed
+    return quiet.total_seconds() < RESERVE_QUIET_HOURS * 3600
+
+
+def _disk_full(error: OSError) -> bool:
+    """Whether an OSError means the disk is full (POSIX ENOSPC, or Windows'
+    ERROR_DISK_FULL / ERROR_HANDLE_DISK_FULL)."""
+    return error.errno == errno.ENOSPC or getattr(error, "winerror", None) in (39, 112)
 
 
 class InsufficientSpace(SubmissionError):
@@ -425,6 +487,9 @@ def validate_metadata(raw: object) -> dict[str, object]:
         if not 1 <= rating <= 5:
             raise SubmissionError(f"{name} must be a whole number from 1 to 5.")
         cleaned[name] = rating
+
+    if consent_given(raw.get(CONSENT_FIELD)):
+        cleaned[CONSENT_FIELD] = True
 
     try:
         rally_count = parse_footage_rally_count(raw.get("footage_rally_count"))
@@ -916,17 +981,44 @@ class SubmissionStore:
 
     # --- disk space ----------------------------------------------------
 
+    @staticmethod
+    def _still_needed(submission: Submission, new_slot_bytes: int = 0) -> int:
+        """The disk space a submission will still take before it is staged.
+
+        Twice its declared files (staging copies them while the submission's
+        own copy still exists) - once for a wall-practice video, which is
+        moved into its session (webapp/practice.py adopt) - less the bytes
+        already received, which are already on disk.
+
+        Args:
+            submission: The submission.
+            new_slot_bytes: The declared size of a slot not yet on the record.
+
+        Returns:
+            Bytes, never below zero.
+        """
+        slots = submission.slots.values()
+        declared = new_slot_bytes + sum(state.total_bytes for state in slots)
+        already_here = sum(state.received_bytes for state in slots)
+        copies = 1 if submission.metadata.get("kind") == "practice" else 2
+        return max(0, copies * declared - already_here)
+
     def check_free_space(self, submission: Submission, new_slot_bytes: int = 0) -> None:
         """Refuses a submission the laptop's disk cannot stage.
 
         Staging copies every file out of the submission's directory while
         the submission's own copy still exists, so at the peak each file is
         on disk twice: the space needed is twice the declared total plus
-        DISK_MARGIN_BYTES. Bytes already received are already on disk (no
-        longer free), so they are taken off what is still needed - which is
-        why the same rule gives "the files once more, plus the margin" at
-        /complete. The disk measured is the one holding the submissions
-        directory; the staging folders are assumed to share it.
+        DISK_MARGIN_BYTES - except a wall-practice video, which is moved into
+        its session rather than copied and so needs its size once. Bytes
+        already received are already on disk (no longer free), so they are
+        taken off what is still needed - which is why the same rule gives
+        "the files once more, plus the margin" at /complete. When a new
+        file is admitted, what every other upload still coming needs is
+        reserved on top - not one staged, failed or quiet for
+        RESERVE_QUIET_HOURS, and not at /complete. The disk
+        measured is the one holding the submissions directory; the staging
+        folders are assumed to share it.
 
         Args:
             submission: The submission as it stands.
@@ -937,10 +1029,24 @@ class SubmissionStore:
             InsufficientSpace: If free space is below what is still needed,
                 with the two figures in gigabytes.
         """
-        slots = submission.slots.values()
-        declared = new_slot_bytes + sum(state.total_bytes for state in slots)
-        already_here = sum(state.received_bytes for state in slots)
-        needed = 2 * declared + self.disk_margin_bytes - already_here
+        # Every other upload not yet staged has its outstanding bytes
+        # reserved too: two phones sending at once must not both count on
+        # the same free space and fill the disk half-way through.
+        reserved = (
+            sum(
+                self._still_needed(other)
+                for other in self.list()
+                if other.submission_id != submission.submission_id
+                and _still_coming(other)
+            )
+            # Only when admitting a new file. At /complete (no new file) the
+            # files are all here, and an upload that may never finish must
+            # not block one that has; if that one later runs out of room,
+            # it is told then.
+            if new_slot_bytes
+            else 0
+        )
+        needed = self._still_needed(submission, new_slot_bytes) + self.disk_margin_bytes + reserved
         where = self.root
         while not where.exists() and where.parent != where:
             where = where.parent
@@ -952,9 +1058,15 @@ class SubmissionStore:
                 free,
                 needed,
             )
+            others = (
+                f" (of which {_gigabytes(reserved, up=True)} GB is kept for other uploads "
+                "not yet finished - drop any that is not coming under 'From your phone')"
+                if reserved
+                else ""
+            )
             raise InsufficientSpace(
-                f"The laptop needs about {_gigabytes(needed, up=True)} GB free; it has "
-                f"{_gigabytes(free, up=False)} GB. Free some space on the laptop and send "
+                f"The laptop needs about {_gigabytes(needed, up=True)} GB free{others}; it "
+                f"has {_gigabytes(free, up=False)} GB. Free some space on the laptop and send "
                 "again - nothing was written."
             )
 
@@ -975,8 +1087,10 @@ class SubmissionStore:
         declared = new_slot_bytes + sum(s.total_bytes for s in submission.slots.values())
         if self.max_submission_bytes is not None and declared > self.max_submission_bytes:
             raise SubmissionError(
-                f"This submission's files would total {declared} bytes; the limit "
-                f"is {self.max_submission_bytes}."
+                f"This upload's files add up to {_gigabytes(declared, up=True)} GB; a phone "
+                f"upload may be at most {_gigabytes(self.max_submission_bytes, up=False)} GB "
+                f"(the limit is {self.max_submission_bytes} bytes). Send a shorter recording, "
+                "or raise WebAppConfig.max_submission_bytes."
             )
 
     # --- chunks --------------------------------------------------------
@@ -1114,9 +1228,31 @@ class SubmissionStore:
                     path = self.slot_path(submission_id, name)
                     path.parent.mkdir(parents=True, exist_ok=True)
                     spool.seek(0)
-                    with open(path, "r+b" if path.exists() else "wb") as handle:
-                        handle.seek(start)
-                        shutil.copyfileobj(spool, handle, _BLOCK)
+                    try:
+                        with open(path, "r+b" if path.exists() else "wb") as handle:
+                            handle.seek(start)
+                            shutil.copyfileobj(spool, handle, _BLOCK)
+                    except OSError as exc:
+                        if not _disk_full(exc):
+                            raise
+                        # Free space is checked at a file's first chunk;
+                        # something else can fill the disk later. Said like
+                        # that check (409, in words), not a 500 the phone
+                        # would retry silently for ever. The range is not
+                        # recorded, so it is asked for again.
+                        free = shutil.disk_usage(self.root).free
+                        logger.warning(
+                            "Submission %s: disk full writing %s at %d (%d bytes free)",
+                            submission_id,
+                            name,
+                            start,
+                            free,
+                        )
+                        raise InsufficientSpace(
+                            f"The laptop's disk filled up during the upload ("
+                            f"{_gigabytes(free, up=False)} GB free). Free some space on "
+                            "the laptop and send again - it carries on from here."
+                        ) from exc
                     state.received = merge_range(state.received, (start, end))
                     # The file changed: any earlier whole-file verdict is void.
                     state.revision += 1
@@ -1270,6 +1406,32 @@ class SubmissionStore:
         return True
 
     # --- completion ----------------------------------------------------
+
+    def record_consent(self, submission_id: str) -> Submission | None:
+        """Records the uploader's recording-consent tick on a submission.
+
+        For an upload sent before the phone carried the tick: it is already
+        on the laptop, and must be confirmable rather than stranded. Only
+        this one field changes; the rest of the metadata stays as created.
+
+        Args:
+            submission_id: The submission.
+
+        Returns:
+            The updated submission, or None if the id is unknown.
+
+        Raises:
+            SubmissionConflict: If it is already staged.
+        """
+        with self._lock:
+            submission = self.get(submission_id)
+            if submission is None:
+                return None
+            if submission.state == STATE_STAGED:
+                raise SubmissionConflict("This upload is already on the laptop.")
+            submission.metadata[CONSENT_FIELD] = True
+            self._save(submission)
+            return submission
 
     def mark_staged(
         self,

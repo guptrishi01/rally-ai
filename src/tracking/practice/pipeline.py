@@ -65,7 +65,7 @@ from . import strokes as practice_strokes
 from .config import PracticeConfig
 from .events import SessionEvents, detect_practice_events
 from .player import PlayerFollower, PlayerTrack
-from .session import build_session, default_output_dir, write_session
+from .session import build_session, default_output_dir, tracks_dict, write_session
 
 logger = logging.getLogger(__name__)
 
@@ -535,6 +535,7 @@ class PracticePipeline:
             max_hit_gap=config.max_hit_gap,
             unclassified_kept=config.unclassified_kept,
             bounce_positions=bounce_positions,
+            tracks=tracks_dict(player, ball, size),
         )
         write_session(staged, session)
         tell(PracticeProgress("staged", 1.0, f"Staged {staged}."))

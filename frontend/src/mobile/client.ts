@@ -154,6 +154,16 @@ export const phoneApi = {
       token,
     }),
 
+  /**
+   * Records the recording-consent tick on an upload already on the laptop
+   * (one sent before the phone carried it); /complete refuses without it.
+   */
+  consent: (token: string, id: string) =>
+    call<unknown>(`/api/submissions/${id}/consent`, {
+      ...json('POST', { recording_consent: true }),
+      token,
+    }),
+
   complete: (token: string, id: string) =>
     call<StagedSubmission>(`/api/submissions/${id}/complete`, {
       method: 'POST',

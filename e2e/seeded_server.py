@@ -14,6 +14,9 @@ never be checked. This builds a small, fully synthetic dataset in
   tracker provenance and "Unclear" strokes;
 - one export-shaped match with every point confirmed but games that do not
   add up, so the review modal opens on its "Games & sets" step;
+- one export-shaped match still flagged, whose first point was read twice
+  by the footage check (both readings shown), with a stand-in video probed
+  as a rallies-only cut, so the footage panel offers that path;
 - one tracking job stopped part-way, so the progress panel and its Resume
   button render, and one whose match (the tracked Jordan match above) has
   been reviewed and finalized, so its card reads "Loaded" with no review
@@ -75,6 +78,10 @@ SLOW_STAGING_OPPONENT = "Casey"
 SLOW_STAGING_SECONDS = 15.0
 # The stand-in for a video picked from an iPhone's camera roll.
 IPHONE_CLIP = "IMG_4821_Saturday_singles_full_match_back_fence_recording.MOV"
+PRACTICE_CLIP = "IMG_0007.MOV"
+PRACTICE_CLIP_REPICKED = "trim.4F2A9C1E-77B0-4D1A-9E2B-0C5D7A13F6E2.MOV"
+UNICODE_CLIP = "壁打ち練習.MOV"
+PRACTICE_CLIP_IMPOSTOR = "IMG_0099.MOV"
 
 
 class _NoProcess:
@@ -468,6 +475,16 @@ def _phone_fixtures(folder: Path) -> None:
     # a long stem. Drawn from its own generator, so match_clip.mp4 is unchanged.
     camera = random.Random(11)
     (folder / IPHONE_CLIP).write_bytes(bytes(camera.getrandbits(8) for _ in range(300_000)))
+    # A practice video as first picked, and the same bytes under the name the
+    # Photos picker may give it on a second pick after a reload.
+    wall = random.Random(13)
+    practice_bytes = bytes(wall.getrandbits(8) for _ in range(360_000))
+    (folder / PRACTICE_CLIP).write_bytes(practice_bytes)
+    (folder / PRACTICE_CLIP_REPICKED).write_bytes(practice_bytes)
+    # A name with nothing ASCII in its stem: the phone must keep the extension.
+    (folder / UNICODE_CLIP).write_bytes(practice_bytes[:200_000])
+    # Same size as the practice clip, other bytes: a re-pick must not pass as it.
+    (folder / PRACTICE_CLIP_IMPOSTOR).write_bytes(bytes(b ^ 0x5A for b in practice_bytes))
 
 
 def _settle_games(record: MatchRecord) -> None:
@@ -513,6 +530,73 @@ def _games_record(folder: Path) -> MatchRecord:
     return record
 
 
+def _two_readings_record(folder: Path) -> MatchRecord:
+    """An export-shaped match still flagged, whose first point was read twice.
+
+    Its first flagged point carries a footage check with a second reading
+    (stills alone) that disagrees with the first on the winner, so the
+    review modal shows both readings side by side. Its media folder holds
+    a stand-in video that `rallies_only_probe` says is far shorter than
+    the sheet's times, so the footage panel offers the rallies-only path.
+
+    Args:
+        folder: Where the .xlsx is written.
+
+    Returns:
+        The staged record.
+    """
+    record = _export_record(13, folder, date="2026-09-09", opponent="Morgan")
+    for set_record in record.sets:
+        for point in set_record.points:
+            point.needs_review = True
+            point.confirmed_by = None
+    first = record.sets[0].points[0]
+    first.footage_check = {
+        "verdict": "inconclusive",
+        "point_end_type": first.point_end_type,
+        "point_won": first.point_won,
+        "winner": "tracked" if first.point_won else "opponent",
+        "confidence": "medium",
+        "reasoning": "The ball-path image shows the last ball landing inside the far baseline.",
+        "at_net": "no",
+        "server_seen": "tracked" if first.is_serving else "opponent",
+        "evidence": "stills_and_ball_path",
+        "second_reading": {
+            "point_end_type": "unclear",
+            "point_won": False,
+            "winner": "unclear",
+            "confidence": "medium",
+            "reasoning": "From the stills alone the landing is hidden behind the net tape.",
+            "evidence": "stills",
+        },
+    }
+    return record
+
+
+# The stand-in rallies-only video's name, and the length it is probed as:
+# shorter than the sheet's latest shot (~726 s), as a rallies-only cut is.
+RALLIES_ONLY_CLIP = "rallies_only.mp4"
+RALLIES_ONLY_SECONDS = 120.0
+
+
+def rallies_only_probe() -> None:
+    """Makes the stand-in rallies-only video probe as a short recording.
+
+    Its bytes are random (never footage), so the real ffmpeg cannot read a
+    duration from it; every other file is probed as usual.
+    """
+    from swingvision_import import footage
+
+    real = footage.probe_duration
+
+    def probe(video, ffmpeg=None):
+        if Path(video).name == RALLIES_ONLY_CLIP:
+            return RALLIES_ONLY_SECONDS
+        return real(video, ffmpeg)
+
+    footage.probe_duration = probe
+
+
 def slow_staging(opponent: str = SLOW_STAGING_OPPONENT, seconds: float = SLOW_STAGING_SECONDS):
     """Holds back staging of one opponent's phone submissions.
 
@@ -549,12 +633,17 @@ def build(seed_dir: Path) -> tuple[ImportConfig, WebAppConfig]:
     Returns:
         The configs that point the app at it.
     """
+    from ai.config import AICoachConfig  # after main() put the repo on sys.path
+
     shutil.rmtree(seed_dir, ignore_errors=True)
     imports = ImportConfig(pending_dir=seed_dir / "pending", db_path=seed_dir / "rallyai.db")
     web = WebAppConfig(
         uploads_dir=seed_dir / "uploads",
         media_dir=seed_dir / "media",
         submissions_dir=seed_dir / "submissions",
+        coach=AICoachConfig(
+            reports_dir=seed_dir / "ai_reports", journal_feedback_dir=seed_dir / "journal_feedback"
+        ),
     )
     connection = get_connection(imports.db_path, imports.schema_path)
     try:
@@ -577,6 +666,13 @@ def build(seed_dir: Path) -> tuple[ImportConfig, WebAppConfig]:
     sam = _tracked_record("2026-09-02", "Sam", True, 11)
     save_pending(sam, imports.pending_dir)
     save_pending(_games_record(web.uploads_dir), imports.pending_dir)
+    morgan = _two_readings_record(web.uploads_dir)
+    save_pending(morgan, imports.pending_dir)
+    from webapp.match_video import media_folder
+
+    clip = web.media_dir / media_folder(morgan) / RALLIES_ONLY_CLIP
+    clip.parent.mkdir(parents=True, exist_ok=True)
+    clip.write_bytes(bytes(random.Random(13).getrandbits(8) for _ in range(4096)))
     # Labelling is already started for Sam, so the tool opens on its samples
     # in every viewport the checks run in.
     from tracking import benchmark
@@ -638,6 +734,14 @@ def build(seed_dir: Path) -> tuple[ImportConfig, WebAppConfig]:
 
     court = render_court(make_camera(height=2.47, back=5.0, aim_y=6.0))
     cv2.imwrite(str(seed_dir / "setup_court.png"), court[:, :, ::-1])
+    # A tracked wall-practice session with a skeleton, for footage review.
+    from e2e.practice_review_seed import seed as seed_practice_review
+
+    seed_practice_review(web.media_dir)
+    # A staged tracked match with its recording, for match footage review.
+    from e2e.match_review_seed import seed as seed_match_review
+
+    seed_match_review(imports.pending_dir, web.media_dir)
     return imports, web
 
 
@@ -697,10 +801,12 @@ def main(argv: list[str] | None = None) -> int:
         BENCHMARK = BenchmarkConfig(labels_dir=args.seed_dir / "labels", ball_frames=24)
     imports, web = build(args.seed_dir)
     slow_staging()
+    rallies_only_probe()
     create_app(
         imports,
         web,
         tracking_launcher=NoLaunch(),
+        practice_launcher=NoLaunch(),
         benchmark_config=BENCHMARK,
         frame_reader=synthetic_frames,
     ).run(host="127.0.0.1", port=args.port, debug=False)

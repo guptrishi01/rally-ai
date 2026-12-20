@@ -79,12 +79,40 @@ export default function ShotMap() {
   const [hovered, setHovered] = useState<number | null>(null)
   const [spinning, setSpinning] = useState(true)
 
+  const [loadError, setLoadError] = useState<string | null>(null)
+  const [attempt, setAttempt] = useState(0)
+
   useEffect(() => {
-    api.shotEmbeddings().then(setRaw)
-  }, [])
+    let live = true
+    api
+      .shotEmbeddings()
+      .then((loaded) => live && setRaw(loaded))
+      .catch((err) => live && setLoadError(err instanceof Error ? err.message : 'Failed to load.'))
+    return () => {
+      live = false
+    }
+  }, [attempt])
 
   const points = useMemo(() => normalize(raw ?? []), [raw])
 
+  if (raw === null && loadError) {
+    return (
+      <div className="panel-sunk flex flex-wrap items-center gap-4 p-6 text-[14px]" role="alert">
+        <span className="text-[var(--color-dim)]">Could not load the shot map. {loadError}</span>
+        <button
+          type="button"
+          className="btn"
+          data-testid="shot-map-retry"
+          onClick={() => {
+            setLoadError(null)
+            setAttempt((n) => n + 1)
+          }}
+        >
+          Try again
+        </button>
+      </div>
+    )
+  }
   if (raw === null) {
     return <Skeleton className="h-[420px]" />
   }

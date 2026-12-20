@@ -23,8 +23,10 @@ from pathlib import Path
 import numpy as np
 
 from .. import models
+from ..ball import BallTrack
 from ..provenance import Provenance, provenance_counts
 from .events import PracticeEvent, SessionEvents
+from .player import PlayerSighting, PlayerTrack
 from .strokes import PracticeStroke, stroke_counts
 
 KIND = "practice_session"
@@ -200,6 +202,66 @@ def _hit_entry(
     return entry
 
 
+def tracks_dict(player: PlayerTrack, ball: BallTrack, size: Sequence[int]) -> dict:
+    """The per-frame tracks an overlay needs: the player's box and the ball.
+
+    Only what was tracked is kept - player detections (every n-th frame;
+    the box between two is interpolated on reading, never stored) and the
+    ball's known positions, each marked seen or bridged. Nothing here is a
+    speed or a world position: all of it is processed-frame pixels.
+
+    Args:
+        player: The player's track.
+        ball: The ball's track.
+        size: The processed frame's (width, height).
+
+    Returns:
+        A JSON-ready block; read back with `player_from_tracks`.
+    """
+    sightings = player.sightings
+    observations = ball.observations
+    return {
+        "frame_size": [int(size[0]), int(size[1])],
+        "clock": "the video's own presentation timestamps, seconds",
+        "player": {
+            "source": player.source,
+            "max_interpolation_seconds": player.max_interpolation_seconds,
+            "pts": [round(s.pts, 4) for s in sightings],
+            "box": [[round(float(v), 1) for v in s.box] for s in sightings],
+            "confidence": [round(s.confidence, 3) for s in sightings],
+        },
+        "ball": {
+            "source": ball.source,
+            "pts": [round(o.pts, 4) for o in observations],
+            "xy": [[round(float(v), 1) for v in o.image_xy] for o in observations],
+            "measured": [o.provenance is Provenance.MEASURED for o in observations],
+        },
+    }
+
+
+def player_from_tracks(tracks: Mapping) -> PlayerTrack:
+    """Reads the player's track back from a session's `tracks` block.
+
+    Args:
+        tracks: `session["tracks"]`, as `tracks_dict` wrote it.
+
+    Returns:
+        The track, interpolating between detections exactly as the run did.
+    """
+    block = tracks["player"]
+    sightings = tuple(
+        PlayerSighting(float(pts), tuple(float(v) for v in box), float(sure), Provenance.MEASURED)
+        for pts, box, sure in zip(block["pts"], block["box"], block["confidence"])
+    )
+    return PlayerTrack(
+        sightings=sightings,
+        detector_times=tuple(s.pts for s in sightings),
+        ignored=0,
+        source=str(block.get("source", "")),
+        max_interpolation_seconds=float(block["max_interpolation_seconds"]),
+    )
+
+
 def build_session(
     *,
     video: dict,
@@ -216,6 +278,7 @@ def build_session(
     max_hit_gap: float,
     unclassified_kept: int,
     bounce_positions: Mapping[int, dict] | None = None,
+    tracks: dict | None = None,
 ) -> dict:
     """Assembles the staged session.
 
@@ -235,6 +298,8 @@ def build_session(
         max_hit_gap: Longest hit-to-rebound time counted.
         unclassified_kept: Most unclassified turns whose reason is kept.
         bounce_positions: Bounce index to its tagged floor position.
+        tracks: The per-frame player and ball tracks (`tracks_dict`), kept
+            for overlays; left out of the file when None.
 
     Returns:
         The JSON-ready session.
@@ -262,7 +327,7 @@ def build_session(
     for item in events.unclassified:
         reasons[item.reason] = reasons.get(item.reason, 0) + 1
     calibrated = ground.get("plane") is not None
-    return {
+    session = {
         "kind": KIND,
         "format": FORMAT,
         "source": "practice-pipeline-v1",
@@ -296,6 +361,32 @@ def build_session(
             ),
         },
     }
+    if tracks is not None:
+        session["tracks"] = tracks
+    return session
+
+
+def session_text(session: Mapping) -> str:
+    """A session as JSON text: indented to read, the per-frame tracks on one line.
+
+    The tracks are tens of thousands of numbers for an hour; one per line
+    made the file several times larger and slower to parse on every status
+    poll, and nobody reads them by eye.
+
+    Args:
+        session: The session.
+
+    Returns:
+        The JSON text.
+    """
+    readable = {key: value for key, value in session.items() if key != "tracks"}
+    text = json.dumps(readable, indent=2)
+    if "tracks" not in session:
+        return text
+    tracks = json.dumps(session["tracks"], separators=(",", ":"))
+    if not readable:
+        return '{\n  "tracks": ' + tracks + "\n}"
+    return text[:-2] + ',\n  "tracks": ' + tracks + "\n}"
 
 
 def write_session(path: Path, session: dict) -> Path:
@@ -310,7 +401,7 @@ def write_session(path: Path, session: dict) -> Path:
     """
     path.parent.mkdir(parents=True, exist_ok=True)
     temporary = path.with_name(path.name + ".tmp")
-    temporary.write_text(json.dumps(session, indent=2), encoding="utf-8")
+    temporary.write_text(session_text(session), encoding="utf-8")
     os.replace(temporary, path)
     return path
 
